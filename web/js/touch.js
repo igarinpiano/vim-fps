@@ -178,6 +178,19 @@ export class TouchPad {
       },
       { passive: true },
     );
+    // Fast taps on the keys must not zoom the page. iOS Safari still zooms
+    // on a double tap now and then despite touch-action (also when the
+    // second tap lands in a gap between keys), so the touch end of every
+    // tap on the pad is cancelled: the keys work on pointer events, which
+    // have already fired by then.
+    const stop = (e) => {
+      if (e.cancelable) e.preventDefault();
+    };
+    root.addEventListener('touchend', stop, { passive: false });
+    root.addEventListener('dblclick', stop);
+    // Two fingers on the pad (two keys at once) must not pinch-zoom either.
+    root.addEventListener('touchmove', stop, { passive: false });
+    root.addEventListener('gesturestart', stop);
   }
 
   wanted() {
