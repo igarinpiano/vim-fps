@@ -294,13 +294,16 @@ body.uianim #ringwarn { animation: ringpulse 1s ease-in-out infinite alternate; 
 
 /* ---------- touch pad (phones, tablets) ---------- */
 #touchpad { position: absolute; left: 0; right: 0; bottom: 40px; z-index: 35; pointer-events: none; display: flex; justify-content: space-between; align-items: flex-end; padding: 0 10px; }
-#touchpad .pad { display: grid; gap: 6px; pointer-events: auto; }
+#touchpad .pad { display: grid; gap: 6px; pointer-events: auto; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+/* No double-tap zoom anywhere while the pad is up (fast taps on keys, or on
+   the gaps between them, zoomed the page on phones). Swipe scrolling stays. */
+body.touch, body.touch #app { touch-action: manipulation; }
 #touchpad .pad.left { grid-template-columns: repeat(var(--cols, 3), 56px); }
 #touchpad .pad.right { grid-template-columns: repeat(var(--cols, 3), 50px); }
 /* A key with a word under it (what it does in this scene). */
 #touchpad button.hinted { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px; padding: 0; line-height: 1.05; }
 #touchpad button small { font: 600 9px var(--font); opacity: 0.9; white-space: nowrap; }
-#touchpad button { height: 46px; border-radius: 8px; border: 1px solid #0b45b8; color: #fff; font: 700 16px var(--mono); touch-action: none; user-select: none; -webkit-user-select: none;
+#touchpad button { height: 46px; border-radius: 8px; border: 1px solid #0b45b8; color: #fff; font: 700 16px var(--mono); touch-action: none; user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent;
   background: linear-gradient(180deg, rgba(74,140,247,0.75), rgba(29,95,214,0.75)); }
 #touchpad .pad.left button { height: 56px; font-size: 20px; }
 #touchpad button.fire { background: linear-gradient(180deg, rgba(232,121,93,0.85), rgba(194,64,31,0.85)); }
