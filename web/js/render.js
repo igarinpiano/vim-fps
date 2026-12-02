@@ -3,6 +3,7 @@
 
 import * as THREE from '../vendor/three.module.min.js';
 import { PERSPECTIVE_MAX, isFisheye, lensStrength, lensScale, maxAngle } from './lens.js';
+import { cardboardGun } from './cardboard.js';
 
 const COLORS = {
   wall: 0xd9d0b8,
@@ -508,9 +509,7 @@ export class Renderer {
   /// One model per gun (and items), each with its own sight picture when
   /// aiming down sights.
   buildViewmodel() {
-    const dark = new THREE.MeshLambertMaterial({ color: 0x2b2f36 });
     const black = new THREE.MeshLambertMaterial({ color: 0x111316 });
-    const wood = new THREE.MeshLambertMaterial({ color: 0x7a4f2a });
     const glass = new THREE.MeshBasicMaterial({ color: 0x9fd0ff, transparent: true, opacity: 0.18, depthWrite: false });
     const red = new THREE.MeshBasicMaterial({ color: 0xff2a2a });
     const B = (w, h, d, mat, x = 0, y = 0, z = 0) => {
@@ -530,46 +529,47 @@ export class Renderer {
       return m;
     };
     const models = {};
-    // AR: long body, angled magazine, holographic sight (rectangular frame).
+    // The guns are the cardboard rubber-band gun (cardboard.js), long or
+    // short; each keeps its own sight on top of the tube.
+    const aniso = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
+    const muzzles = {};
+    const gun = (kind, opts) => {
+      const c = cardboardGun(opts, aniso);
+      muzzles[kind] = c.muzzle;
+      return c;
+    };
+    const kraftDark = new THREE.MeshLambertMaterial({ color: 0x9a7f57 });
+    // AR: holographic sight (rectangular frame) on a cardboard block.
     {
-      const g = new THREE.Group();
-      g.add(B(0.07, 0.09, 0.56, dark), B(0.035, 0.035, 0.3, black, 0, 0.015, -0.42));
-      const mag = B(0.05, 0.16, 0.07, black, 0, -0.11, -0.06);
-      mag.rotation.x = 0.25;
-      g.add(mag, B(0.055, 0.13, 0.06, dark, 0, -0.1, 0.12), B(0.06, 0.09, 0.18, dark, 0, -0.01, 0.34));
+      const { group: g, top } = gun('ar', { len: 0.74, r: 0.035, front: -0.6, con: 0.09, stock: 0.2, grip: 0.13, seed: 1 });
+      g.add(B(0.04, 0.042 - top + 0.004, 0.06, kraftDark, 0, (0.042 + top - 0.004) / 2, -0.05));
       // Holo frame: two posts and a hood around a window.
       g.add(B(0.006, 0.05, 0.05, black, -0.026, 0.075, -0.05), B(0.006, 0.05, 0.05, black, 0.026, 0.075, -0.05));
       g.add(B(0.058, 0.006, 0.05, black, 0, 0.1, -0.05), B(0.058, 0.012, 0.07, black, 0, 0.048, -0.05));
       g.add(B(0.046, 0.04, 0.002, glass, 0, 0.075, -0.05));
       models.ar = { group: g, sight: 0.075, ads: 'holo' };
     }
-    // SMG: short, straight magazine, ring sight.
+    // SMG: short, ring sight and a front post.
     {
-      const g = new THREE.Group();
-      g.add(B(0.065, 0.085, 0.36, dark), B(0.03, 0.03, 0.12, black, 0, 0.01, -0.24));
-      g.add(B(0.04, 0.2, 0.05, black, 0, -0.14, -0.05), B(0.05, 0.12, 0.06, dark, 0, -0.09, 0.1));
-      g.add(ring(0.018, 0.004, black, 0.075, -0.02), B(0.01, 0.03, 0.01, black, 0, 0.055, -0.02));
-      g.add(B(0.008, 0.02, 0.008, black, 0, 0.06, -0.19));
+      const { group: g, top } = gun('smg', { len: 0.5, r: 0.032, front: -0.38, con: 0.06, stock: 0.16, grip: 0.12, seed: 2 });
+      g.add(ring(0.018, 0.004, black, 0.075, -0.02), B(0.01, 0.057 - top + 0.003, 0.01, black, 0, (0.057 + top - 0.003) / 2, -0.02));
+      g.add(B(0.008, 0.07 - top + 0.003, 0.008, black, 0, (0.07 + top - 0.003) / 2, -0.33));
       models.smg = { group: g, sight: 0.075, ads: 'ring' };
     }
-    // SG: long tube, wooden pump and stock, bead sight.
+    // SG: bead sight on the muzzle.
     {
-      const g = new THREE.Group();
-      g.add(Cyl(0.022, 0.62, black, 0, 0.02, -0.18), Cyl(0.016, 0.5, black, 0, -0.02, -0.15));
-      g.add(B(0.06, 0.07, 0.16, wood, 0, -0.02, -0.18), B(0.07, 0.09, 0.22, dark, 0, 0, 0.1));
-      g.add(B(0.06, 0.1, 0.22, wood, 0, -0.03, 0.3));
+      const { group: g, top, muzzle } = gun('sg', { len: 0.7, r: 0.034, front: -0.56, con: 0.08, stock: 0.19, grip: 0.13, seed: 3 });
       const bead = new THREE.Mesh(new THREE.SphereGeometry(0.008, 8, 6), new THREE.MeshBasicMaterial({ color: 0xffe9a0 }));
-      bead.position.set(0, 0.048, -0.48);
-      g.add(bead);
+      bead.position.set(0, 0.048, muzzle + 0.03);
+      g.add(bead, B(0.006, 0.048 - top, 0.006, black, 0, (0.048 + top) / 2, muzzle + 0.03));
       models.sg = { group: g, sight: 0.048, ads: 'bead' };
     }
-    // SR: long barrel, big scope, bolt.
+    // SR: long, a big scope on two mounts.
     {
-      const g = new THREE.Group();
-      g.add(B(0.07, 0.08, 0.62, wood), Cyl(0.017, 0.5, black, 0, 0.02, -0.52));
+      const { group: g, top } = gun('sr', { len: 0.94, r: 0.034, front: -0.82, con: 0.07, stock: 0.18, grip: 0.13, seed: 4 });
       g.add(Cyl(0.03, 0.34, black, 0, 0.09, -0.02), Cyl(0.038, 0.06, black, 0, 0.09, -0.19), Cyl(0.036, 0.05, black, 0, 0.09, 0.15));
-      g.add(B(0.02, 0.04, 0.02, black, 0, 0.05, -0.1), B(0.02, 0.04, 0.02, black, 0, 0.05, 0.08));
-      g.add(B(0.05, 0.015, 0.015, black, 0.05, 0.03, 0.1));
+      const mount = 0.064 - top + 0.004;
+      g.add(B(0.02, mount, 0.02, black, 0, top - 0.004 + mount / 2, -0.1), B(0.02, mount, 0.02, black, 0, top - 0.004 + mount / 2, 0.08));
       models.sr = { group: g, sight: 0.09, ads: 'scope' };
     }
     // Items.
@@ -595,6 +595,7 @@ export class Renderer {
     vm.add(flash);
     vm.scale.setScalar(0.6);
     this.flash = flash;
+    this.muzzles = muzzles;
     this.models = models;
     this.viewmodel = vm;
     this.camera.add(vm);
@@ -608,8 +609,8 @@ export class Renderer {
     if (this.held === kind) return;
     this.held = kind;
     for (const [k, m] of Object.entries(this.models)) m.group.visible = k === kind;
-    const len = { ar: -0.72, smg: -0.42, sg: -0.66, sr: -1.0 }[kind];
-    this.flash.position.set(0, 0.02, len ?? -0.5);
+    const muzzle = this.muzzles[kind];
+    this.flash.position.set(0, 0, muzzle != null ? muzzle - 0.04 : -0.5);
   }
 
   /// Sight style of what is held while aiming (for the HUD reticle).
