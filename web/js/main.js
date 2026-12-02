@@ -306,6 +306,7 @@ const HELP = [
   '  :custom              カスタムマッチ   :botskill 1〜5 bot の強さ (練習のみ)',
   '  :net                 通信統計 (ping など)  :set netstat  常に右上に表示',
   '  :set nonameplates    頭上の名前を消す :set nohpbars  頭上の体力ゲージを消す',
+  '  :set nocardboard     段ボールの銃を自分 (と観戦中の選手) の手の中だけにする (地面の銃・他の選手の銃は元の箱)',
   '  :texture             自分の画像を地面・壁などに貼る (:texture だけで使い方と一覧)',
   '  :sounds              起動音・エラー音・終了音のファイルの状態',
   '  :speakers            サラウンド (5.1 / 7.1 など) の設定とスピーカーのテスト (:speakers test)',
@@ -2751,6 +2752,8 @@ settings.onChange((k, v) => {
   if (k === 'uianim') document.body.classList.toggle('uianim', v);
   if (k === 'showfps') show('fps', v);
   if (k === 'name' && vim.mode === 'menu') renderMenu();
+  // Guns on the ground change at once (players' guns on the next frame).
+  if (k === 'cardboard' && renderer) renderer.setPickups(lastPickups);
 });
 document.body.classList.toggle('uianim', settings.get('uianim'));
 show('fps', settings.get('showfps'));

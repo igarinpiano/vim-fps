@@ -3,6 +3,7 @@
 
 import * as THREE from '../vendor/three.module.min.js';
 import { PERSPECTIVE_MAX, isFisheye, lensStrength, lensScale, maxAngle } from './lens.js';
+import { cardboardGun } from './cardboard.js';
 
 const COLORS = {
   wall: 0xd9d0b8,
@@ -57,6 +58,63 @@ const PICKUP_STYLE = {
   grenade: [0x3f7d2c, 'G'],
   ammo: [0xc9a227, '弾'],
 };
+
+/// The cardboard guns seen in the world (other players' hands, the ground):
+/// how much smaller than the one in your hands, and from how far away they
+/// are a plain box.
+const WORLD_GUN = { hands: 0.6, ground: 0.85, far: 60 };
+
+/// Every mesh under `root` merged into a few meshes, for the copies of a gun
+/// in the world (a few draw calls instead of one per part). Plain coloured
+/// Lambert parts become one vertex-coloured mesh (per side); the rest, one
+/// mesh per material.
+function mergeByMaterial(root) {
+  root.updateMatrixWorld(true);
+  const inv = new THREE.Matrix4().copy(root.matrixWorld).invert();
+  const buckets = new Map();
+  const solid = {};
+  const bucketOf = (mat) => {
+    let key = mat;
+    if (mat.isMeshLambertMaterial && !mat.map && !mat.transparent) {
+      key = `solid${mat.side}`;
+      solid[key] ||= new THREE.MeshLambertMaterial({ vertexColors: true, side: mat.side });
+    }
+    if (!buckets.has(key)) buckets.set(key, { mat: solid[key] || mat, pos: [], nor: [], uv: [], col: [], colored: !!solid[key] });
+    return buckets.get(key);
+  };
+  const m4 = new THREE.Matrix4();
+  root.traverse((o) => {
+    if (!o.isMesh) return;
+    const geo = (o.geometry.index ? o.geometry.toNonIndexed() : o.geometry.clone()).applyMatrix4(m4.multiplyMatrices(inv, o.matrixWorld));
+    const mats = Array.isArray(o.material) ? o.material : [o.material];
+    const n = geo.attributes.position.count;
+    const ranges = Array.isArray(o.material) && geo.groups.length ? geo.groups : [{ start: 0, count: n, materialIndex: 0 }];
+    for (const r of ranges) {
+      const mat = mats[r.materialIndex];
+      if (!mat) continue;
+      const b = bucketOf(mat);
+      const end = Math.min(n, r.start + r.count);
+      for (let i = r.start; i < end; i++) {
+        b.pos.push(geo.attributes.position.getX(i), geo.attributes.position.getY(i), geo.attributes.position.getZ(i));
+        b.nor.push(geo.attributes.normal.getX(i), geo.attributes.normal.getY(i), geo.attributes.normal.getZ(i));
+        b.uv.push(geo.attributes.uv ? geo.attributes.uv.getX(i) : 0, geo.attributes.uv ? geo.attributes.uv.getY(i) : 0);
+        if (b.colored) b.col.push(mat.color.r, mat.color.g, mat.color.b);
+      }
+    }
+    geo.dispose();
+  });
+  const out = new THREE.Group();
+  for (const b of buckets.values()) {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(b.pos, 3));
+    geo.setAttribute('normal', new THREE.Float32BufferAttribute(b.nor, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(b.uv, 2));
+    if (b.colored) geo.setAttribute('color', new THREE.Float32BufferAttribute(b.col, 3));
+    geo.computeBoundingSphere();
+    out.add(new THREE.Mesh(geo, b.mat));
+  }
+  return out;
+}
 
 function playerColor(id) {
   const hues = [0.0, 0.58, 0.12, 0.33, 0.8, 0.5, 0.05, 0.68, 0.22, 0.9];
@@ -508,9 +566,7 @@ export class Renderer {
   /// One model per gun (and items), each with its own sight picture when
   /// aiming down sights.
   buildViewmodel() {
-    const dark = new THREE.MeshLambertMaterial({ color: 0x2b2f36 });
     const black = new THREE.MeshLambertMaterial({ color: 0x111316 });
-    const wood = new THREE.MeshLambertMaterial({ color: 0x7a4f2a });
     const glass = new THREE.MeshBasicMaterial({ color: 0x9fd0ff, transparent: true, opacity: 0.18, depthWrite: false });
     const red = new THREE.MeshBasicMaterial({ color: 0xff2a2a });
     const B = (w, h, d, mat, x = 0, y = 0, z = 0) => {
@@ -530,46 +586,47 @@ export class Renderer {
       return m;
     };
     const models = {};
-    // AR: long body, angled magazine, holographic sight (rectangular frame).
+    // The guns are the cardboard rubber-band gun (cardboard.js), long or
+    // short; each keeps its own sight on top of the tube.
+    const aniso = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
+    const muzzles = {};
+    const gun = (kind, opts) => {
+      const c = cardboardGun(opts, aniso);
+      muzzles[kind] = c.muzzle;
+      return c;
+    };
+    const kraftDark = new THREE.MeshLambertMaterial({ color: 0x9a7f57 });
+    // AR: holographic sight (rectangular frame) on a cardboard block.
     {
-      const g = new THREE.Group();
-      g.add(B(0.07, 0.09, 0.56, dark), B(0.035, 0.035, 0.3, black, 0, 0.015, -0.42));
-      const mag = B(0.05, 0.16, 0.07, black, 0, -0.11, -0.06);
-      mag.rotation.x = 0.25;
-      g.add(mag, B(0.055, 0.13, 0.06, dark, 0, -0.1, 0.12), B(0.06, 0.09, 0.18, dark, 0, -0.01, 0.34));
+      const { group: g, top } = gun('ar', { len: 0.74, r: 0.035, front: -0.6, con: 0.09, stock: 0.2, grip: 0.13, seed: 1 });
+      g.add(B(0.04, 0.042 - top + 0.004, 0.06, kraftDark, 0, (0.042 + top - 0.004) / 2, -0.05));
       // Holo frame: two posts and a hood around a window.
       g.add(B(0.006, 0.05, 0.05, black, -0.026, 0.075, -0.05), B(0.006, 0.05, 0.05, black, 0.026, 0.075, -0.05));
       g.add(B(0.058, 0.006, 0.05, black, 0, 0.1, -0.05), B(0.058, 0.012, 0.07, black, 0, 0.048, -0.05));
       g.add(B(0.046, 0.04, 0.002, glass, 0, 0.075, -0.05));
       models.ar = { group: g, sight: 0.075, ads: 'holo' };
     }
-    // SMG: short, straight magazine, ring sight.
+    // SMG: short, ring sight and a front post.
     {
-      const g = new THREE.Group();
-      g.add(B(0.065, 0.085, 0.36, dark), B(0.03, 0.03, 0.12, black, 0, 0.01, -0.24));
-      g.add(B(0.04, 0.2, 0.05, black, 0, -0.14, -0.05), B(0.05, 0.12, 0.06, dark, 0, -0.09, 0.1));
-      g.add(ring(0.018, 0.004, black, 0.075, -0.02), B(0.01, 0.03, 0.01, black, 0, 0.055, -0.02));
-      g.add(B(0.008, 0.02, 0.008, black, 0, 0.06, -0.19));
+      const { group: g, top } = gun('smg', { len: 0.5, r: 0.032, front: -0.38, con: 0.06, stock: 0.16, grip: 0.12, seed: 2 });
+      g.add(ring(0.018, 0.004, black, 0.075, -0.02), B(0.01, 0.057 - top + 0.003, 0.01, black, 0, (0.057 + top - 0.003) / 2, -0.02));
+      g.add(B(0.008, 0.07 - top + 0.003, 0.008, black, 0, (0.07 + top - 0.003) / 2, -0.33));
       models.smg = { group: g, sight: 0.075, ads: 'ring' };
     }
-    // SG: long tube, wooden pump and stock, bead sight.
+    // SG: bead sight on the muzzle.
     {
-      const g = new THREE.Group();
-      g.add(Cyl(0.022, 0.62, black, 0, 0.02, -0.18), Cyl(0.016, 0.5, black, 0, -0.02, -0.15));
-      g.add(B(0.06, 0.07, 0.16, wood, 0, -0.02, -0.18), B(0.07, 0.09, 0.22, dark, 0, 0, 0.1));
-      g.add(B(0.06, 0.1, 0.22, wood, 0, -0.03, 0.3));
+      const { group: g, top, muzzle } = gun('sg', { len: 0.7, r: 0.034, front: -0.56, con: 0.08, stock: 0.19, grip: 0.13, seed: 3 });
       const bead = new THREE.Mesh(new THREE.SphereGeometry(0.008, 8, 6), new THREE.MeshBasicMaterial({ color: 0xffe9a0 }));
-      bead.position.set(0, 0.048, -0.48);
-      g.add(bead);
+      bead.position.set(0, 0.048, muzzle + 0.03);
+      g.add(bead, B(0.006, 0.048 - top, 0.006, black, 0, (0.048 + top) / 2, muzzle + 0.03));
       models.sg = { group: g, sight: 0.048, ads: 'bead' };
     }
-    // SR: long barrel, big scope, bolt.
+    // SR: long, a big scope on two mounts.
     {
-      const g = new THREE.Group();
-      g.add(B(0.07, 0.08, 0.62, wood), Cyl(0.017, 0.5, black, 0, 0.02, -0.52));
+      const { group: g, top } = gun('sr', { len: 0.94, r: 0.034, front: -0.82, con: 0.07, stock: 0.18, grip: 0.13, seed: 4 });
       g.add(Cyl(0.03, 0.34, black, 0, 0.09, -0.02), Cyl(0.038, 0.06, black, 0, 0.09, -0.19), Cyl(0.036, 0.05, black, 0, 0.09, 0.15));
-      g.add(B(0.02, 0.04, 0.02, black, 0, 0.05, -0.1), B(0.02, 0.04, 0.02, black, 0, 0.05, 0.08));
-      g.add(B(0.05, 0.015, 0.015, black, 0.05, 0.03, 0.1));
+      const mount = 0.064 - top + 0.004;
+      g.add(B(0.02, mount, 0.02, black, 0, top - 0.004 + mount / 2, -0.1), B(0.02, mount, 0.02, black, 0, top - 0.004 + mount / 2, 0.08));
       models.sr = { group: g, sight: 0.09, ads: 'scope' };
     }
     // Items.
@@ -595,6 +652,7 @@ export class Renderer {
     vm.add(flash);
     vm.scale.setScalar(0.6);
     this.flash = flash;
+    this.muzzles = muzzles;
     this.models = models;
     this.viewmodel = vm;
     this.camera.add(vm);
@@ -608,8 +666,42 @@ export class Renderer {
     if (this.held === kind) return;
     this.held = kind;
     for (const [k, m] of Object.entries(this.models)) m.group.visible = k === kind;
-    const len = { ar: -0.72, smg: -0.42, sg: -0.66, sr: -1.0 }[kind];
-    this.flash.position.set(0, 0.02, len ?? -0.5);
+    const muzzle = this.muzzles[kind];
+    this.flash.position.set(0, 0, muzzle != null ? muzzle - 0.04 : -0.5);
+  }
+
+  /// Where a gun's model reaches (in the units of the one in your hands):
+  /// rear (z of the end of the stock), lie (how high it must be lifted to
+  /// lie on its right side on the ground).
+  worldGunInfo(kind) {
+    this.gunInfo ||= {};
+    if (!this.gunInfo[kind]) {
+      const src = this.models[kind].group;
+      const box = new THREE.Box3();
+      const flat = mergeByMaterial(src);
+      box.setFromObject(flat);
+      // Lying on its right side: x goes down (y' = -x).
+      this.gunInfo[kind] = { rear: box.max.z, lie: box.max.x, merged: flat, box };
+    }
+    return this.gunInfo[kind];
+  }
+
+  /// A copy of the cardboard gun of `kind` to put in the world, `scale`
+  /// times the size of the one in your hands: merged into a few meshes,
+  /// and a plain box (kraft) when farther than WORLD_GUN.far.
+  worldGun(kind, scale) {
+    const info = this.worldGunInfo(kind);
+    if (!info.far) {
+      const b = info.box;
+      const geo = new THREE.BoxGeometry(0.07, 0.08, b.max.z - b.min.z);
+      geo.translate(0, -0.01, (b.max.z + b.min.z) / 2);
+      info.far = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ color: 0xc4a77b }));
+    }
+    const lod = new THREE.LOD();
+    lod.addLevel(info.merged.clone(), 0);
+    lod.addLevel(info.far.clone(), WORLD_GUN.far);
+    lod.scale.setScalar(scale);
+    return lod;
   }
 
   /// Sight style of what is held while aiming (for the HUD reticle).
@@ -630,7 +722,8 @@ export class Renderer {
     body.position.y = 0.725;
     const head = new THREE.Mesh(new THREE.SphereGeometry(0.25, 12, 8), new THREE.MeshLambertMaterial({ color: 0xf0c9a0 }));
     head.position.y = 1.67;
-    const gun = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.1, 0.6), new THREE.MeshLambertMaterial({ color: 0x222222 }));
+    // What is in it (the cardboard gun or a plain box) is set by setPlayer.
+    const gun = new THREE.Group();
     gun.position.set(0.25, 1.25, -0.35);
     group.add(body, head, gun);
     const label = makePlate();
@@ -641,7 +734,7 @@ export class Renderer {
     marker.visible = false;
     group.add(marker);
     this.scene.add(group);
-    p = { group, body, head, gun, label, name: name || `#${id}`, marker };
+    p = { group, body, head, gun, gunKey: null, label, name: name || `#${id}`, marker };
     this.players.set(id, p);
     return p;
   }
@@ -663,8 +756,26 @@ export class Renderer {
     if (!p.label.userData.base) p.label.userData.base = p.label.scale.clone();
     p.label.scale.copy(p.label.userData.base).multiplyScalar(ls);
     if (mark) p.marker.material.color.setHex(mark === 'spotted' ? 0xffd400 : 0xff3030);
-    const len = { ar: 0.6, smg: 0.4, sg: 0.65, sr: 0.9 }[st.gun] || 0.5;
-    p.gun.scale.z = len / 0.6;
+    // The cardboard gun of their kind (:set cardboard), or a box as long
+    // as the gun.
+    const key = this.s.get('cardboard') && this.muzzles[st.gun] != null ? st.gun : 'plain';
+    if (p.gunKey !== key) {
+      p.gun.clear();
+      if (key === 'plain') {
+        this.plainGun ||= { geo: new THREE.BoxGeometry(0.08, 0.1, 0.6), mat: new THREE.MeshLambertMaterial({ color: 0x222222 }) };
+        p.gun.add(new THREE.Mesh(this.plainGun.geo, this.plainGun.mat));
+      } else {
+        const c = this.worldGun(key, WORLD_GUN.hands);
+        // Its stock where the box ended (at the shoulder).
+        c.position.z = 0.3 - this.worldGunInfo(key).rear * WORLD_GUN.hands;
+        p.gun.add(c);
+      }
+      p.gunKey = key;
+    }
+    if (key === 'plain') {
+      const len = { ar: 0.6, smg: 0.4, sg: 0.65, sr: 0.9 }[st.gun] || 0.5;
+      p.gun.children[0].scale.z = len / 0.6;
+    }
     // Inside a tank there is no body to see.
     p.group.visible = st.alive && st.tank == null;
     p.group.position.set(st.x, st.y, st.z);
@@ -681,16 +792,34 @@ export class Renderer {
 
   setPickups(list) {
     const seen = new Set();
+    const cardboard = !!this.s.get('cardboard');
     for (const pk of list) {
       seen.add(pk.id);
-      if (this.pickups.has(pk.id)) continue;
+      const had = this.pickups.get(pk.id);
+      // Kept, unless :set cardboard changed what a gun on the ground is.
+      if (had && (had.userData.cardboard === cardboard || this.muzzles[pk.kind] == null)) continue;
+      if (had) this.scene.remove(had);
       const [col, text] = PICKUP_STYLE[pk.kind] || [0xffffff, '?'];
       const g = new THREE.Group();
-      const m = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.35, 0.5), new THREE.MeshLambertMaterial({ color: col }));
-      m.position.y = 0.25;
+      g.userData.cardboard = cardboard;
+      if (cardboard && this.muzzles[pk.kind] != null) {
+        // The cardboard gun lying on its right side (the words up), turned
+        // its own way.
+        const c = this.worldGun(pk.kind, WORLD_GUN.ground);
+        c.rotation.set(0, 0, -Math.PI / 2);
+        c.position.y = this.worldGunInfo(pk.kind).lie * WORLD_GUN.ground;
+        const turn = new THREE.Group();
+        turn.rotation.y = (pk.id * 2.399963) % (Math.PI * 2);
+        turn.add(c);
+        g.add(turn);
+      } else {
+        const m = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.35, 0.5), new THREE.MeshLambertMaterial({ color: col }));
+        m.position.y = 0.25;
+        g.add(m);
+      }
       const label = labelSprite(text, '#ffffff', 'rgba(0,0,0,0.5)', 0.9);
       label.position.y = 0.85;
-      g.add(m, label);
+      g.add(label);
       g.position.set(pk.x, 0, pk.z);
       this.scene.add(g);
       this.pickups.set(pk.id, g);
