@@ -37,6 +37,7 @@ export const OPTIONS = {
   autopip: { type: 'bool', def: true, desc: '自動カメラ中、追っている選手の視点を小窓 (ワイプ) で表示 (画面が広いときだけ)' },
   dmgnum: { type: 'bool', def: true, desc: '当てたダメージを数字で表示' },
   nameplates: { type: 'bool', def: true, desc: '頭上に名前を表示' },
+  cardboard: { type: 'bool', def: true, desc: '段ボールの銃を、地面に落ちている銃と他の選手が持つ銃 (観戦や上から見下ろす視点で見えるもの) にも使う (off: 自分や観戦中の選手が手に持つ銃だけ)' },
   hpbars: { type: 'bool', def: true, desc: '頭上に体力ゲージ (観戦中・オフライン練習で表示)' },
   netstat: { type: 'bool', def: false, desc: '通信統計 (ping・受信間隔・通信量) を表示' },
   // ---- smoothing: `:set nosmooth` turns all of these off ----

@@ -14,3 +14,9 @@ test('the print of the sender is there, as text', () => {
   assert.ok(TUBE_PRINT.includes('長野県剣道連盟'));
   for (const line of [...TUBE_PRINT, STAMP_TEXT]) assert.ok(typeof line === 'string' && line.length > 0);
 });
+
+test(':set cardboard is on by default', async () => {
+  const { OPTIONS } = await import('../../web/js/settings.js');
+  assert.equal(OPTIONS.cardboard.type, 'bool');
+  assert.equal(OPTIONS.cardboard.def, true);
+});

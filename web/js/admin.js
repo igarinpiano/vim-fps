@@ -363,7 +363,7 @@ async function buildRenderer() {
   if (!renderer) {
     try {
       const { Renderer } = await import('./render.js');
-      const settings = { get: (k) => ({ nameplates: true, hpbars: true, uianim: false })[k] };
+      const settings = { get: (k) => ({ nameplates: true, hpbars: true, cardboard: true, uianim: false })[k] };
       renderer = new Renderer($('gl'), settings);
       // The canvas covers the monitor, not the window.
       renderer.resize = () => {
