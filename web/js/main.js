@@ -1967,6 +1967,8 @@ function onMessage(m) {
         sound.event('error');
         showBsod(self ? null : nameOf(m.killer), `${how}${m.head ? ' · ヘッドショット' : ''}${dist}`, m.cause);
         if (vim.mode === 'view' || vim.mode === 'inventory' || vim.mode === 'map') vim.setMode('normal');
+        // Nothing held goes on while dead or into the next life.
+        releaseInputs();
         if (!game.respawnMode) {
           // Out of the round: after the stop screen, watch through the
           // killer's eyes (or a free camera with :set nokillcam).
@@ -2018,7 +2020,7 @@ function onMessage(m) {
       game.tankView = null;
       hideDeath();
       if (game.watching) stopWatching();
-      resetControls(false);
+      resetControls();
       sound.event('startup');
       break;
     case 'match_end':
@@ -2030,7 +2032,7 @@ function onMessage(m) {
     case 'match_start':
       show('resultwin', false);
       showLobby(false);
-      resetControls(true);
+      resetControls();
       if (m.respawn !== undefined) game.respawnMode = m.respawn !== false;
       balloon(
         '試合が始まりました',
@@ -2175,25 +2177,34 @@ function layoutHud(force = false) {
 window.addEventListener('resize', () => layoutHud(true));
 
 /// A fresh start (a respawn, a new match): nothing carries over from the
-/// life before — not VIEW (aiming), not an open inventory or map, and for a
-/// new match not sneaking either (the touch pad's Shift is a toggle).
-function resetControls(newMatch) {
+/// life before — not VIEW (aiming), not an open inventory or map, no key
+/// still held and not sneaking (the touch pad's Shift is a toggle).
+function resetControls() {
   if (['view', 'inventory', 'map'].includes(vim.mode) && !game.watching) vim.setMode('normal');
   // Typing a command or reading a message: do not come back to VIEW.
   if (['view', 'inventory', 'map'].includes(cmdReturn)) cmdReturn = 'normal';
   if (['view', 'inventory', 'map'].includes(msgReturn)) msgReturn = 'normal';
   game.ads = false;
   game.zoom = 0;
+  game.turnLeft = 0;
+  releaseInputs();
+  syncMode();
+}
+
+/// Let go of everything held: walking, looking, firing, sneaking, on the
+/// keyboard and on the touch pad. Killed, respawned, or the page left: a
+/// key that was down then must be pressed again (on a phone its "up" may
+/// never come, and the Shift toggle would keep sneaking into the next life).
+function releaseInputs() {
+  vim.releaseAll();
+  touch.releaseAll();
+  touch.releaseShift();
+  game.shiftDown = false;
+  if (vim.mode !== 'view') game.sneak = false;
+  game.held = { fwd: false, back: false, left: false, right: false, up: false, down: false, tiltUp: false, tiltDown: false };
   game.fire = false;
   game.timed = null;
-  game.turnLeft = 0;
   aim.clear();
-  if (newMatch) {
-    touch.releaseShift();
-    game.shiftDown = false;
-  }
-  game.sneak = game.shiftDown;
-  syncMode();
 }
 
 /// Keep the key mode in step with what is on screen: watching is always
@@ -2472,6 +2483,7 @@ function onSnap(m) {
       game.alive = true;
       game.pos = { x: mine.x, y: mine.y, z: mine.z };
       hideDeath();
+      resetControls();
     }
     if (mine.alive && game.alive) {
       // Reconcile the predicted position with the server's.
@@ -2716,11 +2728,12 @@ window.addEventListener('keyup', (e) => {
   vim.key({ type: 'up', key: e.key, code: e.code, shift: e.shiftKey, ctrl: e.ctrlKey });
 });
 
-window.addEventListener('blur', () => {
-  // Losing focus: nothing stays held.
-  vim.releaseAll();
-  game.shiftDown = false;
-  if (vim.mode !== 'view') game.sneak = false;
+// Losing focus, or the page hidden (a phone switching apps or locking,
+// where blur does not always come): nothing stays held.
+window.addEventListener('blur', () => releaseInputs());
+window.addEventListener('pagehide', () => releaseInputs());
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) releaseInputs();
 });
 
 let mouseNote = 0;

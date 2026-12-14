@@ -148,6 +148,62 @@ export function keysOf(token) {
   return [{ key: token }];
 }
 
+/// The pad keys held down, one per finger (pointer id). A key is let go
+/// however its finger leaves: lifted anywhere on the screen, cancelled by
+/// the system, the page hidden, or its button taken off the pad (a new
+/// scene, such as being killed). Without this, a key whose button vanished
+/// under the finger never got its "up": walking went on after the respawn.
+export class HeldKeys {
+  constructor(send) {
+    this.send = send;
+    this.byPointer = new Map(); // pointer id -> { key, up }
+  }
+
+  /// A finger pressed `key`; `up` is the event that lets it go.
+  press(pointerId, key, up) {
+    this.release(pointerId);
+    this.byPointer.set(pointerId, { key, up });
+  }
+
+  /// The finger left: send its key's "up" (once). True if it held one.
+  release(pointerId) {
+    const h = this.byPointer.get(pointerId);
+    if (!h) return false;
+    this.byPointer.delete(pointerId);
+    this.send(h.up);
+    return true;
+  }
+
+  /// Let go of every key not in `keys` (the buttons still on the pad).
+  keep(keys) {
+    for (const [id, h] of [...this.byPointer]) {
+      if (!keys.has(h.key)) this.release(id);
+    }
+  }
+
+  releaseAll() {
+    for (const id of [...this.byPointer.keys()]) this.release(id);
+  }
+
+  has(key) {
+    for (const h of this.byPointer.values()) if (h.key === key) return true;
+    return false;
+  }
+
+  get size() {
+    return this.byPointer.size;
+  }
+}
+
+/// What a side of a scene looks like: a side is only rebuilt when this
+/// changes, so a key held on the left pad survives the right pad changing
+/// (walking up to a tank swaps ⏎ for e).
+export function sideLayout(scene, side) {
+  const rows = scene[side] || [];
+  const hints = rows.flat().map((k) => (k && scene.hint && scene.hint[k]) || '');
+  return JSON.stringify([rows, hints]);
+}
+
 export class TouchPad {
   constructor(root, settings, send) {
     this.root = root;
@@ -156,6 +212,9 @@ export class TouchPad {
     this.active = false;
     this.shiftOn = false;
     this.scene = null;
+    this.held = new HeldKeys(send);
+    this.pads = { left: null, right: null };
+    this.layout = { left: null, right: null };
     this.setScene('menu');
     this.update();
     settings.onChange((k) => {
@@ -191,6 +250,20 @@ export class TouchPad {
     // Two fingers on the pad (two keys at once) must not pinch-zoom either.
     root.addEventListener('touchmove', stop, { passive: false });
     root.addEventListener('gesturestart', stop);
+    // A finger lifted (or cancelled) somewhere else than on its key still
+    // lets the key go.
+    const lifted = (e) => {
+      if (this.held.release(e.pointerId)) this.markDown();
+    };
+    window.addEventListener('pointerup', lifted, true);
+    window.addEventListener('pointercancel', lifted, true);
+    // Every finger off the screen: nothing can still be held. (On some
+    // phones the touch of a button taken off the page never reports back.)
+    const allUp = (e) => {
+      if (e.touches && e.touches.length === 0 && this.held.size) this.releaseAll();
+    };
+    window.addEventListener('touchend', allUp, { capture: true, passive: true });
+    window.addEventListener('touchcancel', allUp, { capture: true, passive: true });
   }
 
   wanted() {
@@ -206,8 +279,8 @@ export class TouchPad {
     document.body.classList.toggle('touch', this.active);
   }
 
-  /// Show the keys of a scene (a name in SCENES). Keys held on the old pad
-  /// are let go by the key machine when the mode changes.
+  /// Show the keys of a scene (a name in SCENES). A held key whose button
+  /// is not on the new pad is let go here.
   setScene(name) {
     if (!SCENES[name]) name = 'combat';
     if (name === this.scene) return;
@@ -216,7 +289,23 @@ export class TouchPad {
     this.build();
   }
 
-  /// Turn the Shift toggle off (a new match starts without sneaking).
+  /// Let go of every key a finger holds (killed, respawned, the page left).
+  releaseAll() {
+    this.held.releaseAll();
+    this.markDown();
+  }
+
+  /// Show as pressed exactly the keys a finger holds.
+  markDown() {
+    for (const b of this.root.querySelectorAll('button[data-key]')) {
+      const key = b.dataset.key;
+      // Shift is a toggle and dd / gt light up only while touched.
+      if (key !== 'Shift' && key.length !== 2) b.classList.toggle('down', this.held.has(key));
+    }
+  }
+
+  /// Turn the Shift toggle off (a respawn or a new match starts without
+  /// sneaking).
   releaseShift() {
     if (!this.shiftOn) return;
     this.shiftOn = false;
@@ -232,8 +321,9 @@ export class TouchPad {
 
   build() {
     const scene = SCENES[this.scene];
-    this.root.textContent = '';
     for (const side of ['left', 'right']) {
+      const layout = sideLayout(scene, side);
+      if (this.pads[side] && this.layout[side] === layout && this.pads[side].parentNode === this.root) continue;
       const pad = document.createElement('div');
       pad.className = `pad ${side}`;
       const rows = scene[side] || [];
@@ -266,8 +356,17 @@ export class TouchPad {
           pad.appendChild(b);
         }
       }
-      this.root.appendChild(pad);
+      if (this.pads[side] && this.pads[side].parentNode === this.root) this.root.replaceChild(pad, this.pads[side]);
+      else if (side === 'left') this.root.prepend(pad);
+      else this.root.appendChild(pad);
+      this.pads[side] = pad;
+      this.layout[side] = layout;
     }
+    // Keys whose buttons are gone are let go now: their fingers' "up"
+    // would never come.
+    const keys = new Set([...(scene.left || []), ...(scene.right || [])].flat().filter(Boolean));
+    this.held.keep(keys);
+    this.markDown();
   }
 
   bind(b, key) {
@@ -275,7 +374,6 @@ export class TouchPad {
     const down = (e) => {
       e.preventDefault();
       e.stopPropagation();
-      b.classList.add('down');
       if (key === 'Shift') {
         // A toggle: sneak stays on until pressed again.
         this.shiftOn = !this.shiftOn;
@@ -285,6 +383,7 @@ export class TouchPad {
       }
       if (combo) {
         // Two keys in a row (dd, gt, gg) or Ctrl with a letter (^d).
+        b.classList.add('down');
         for (const k of keysOf(key)) {
           this.send(this.ev('down', k.key, !!k.ctrl));
           this.send(this.ev('up', k.key, !!k.ctrl));
@@ -294,14 +393,19 @@ export class TouchPad {
       // Shift on while fighting: hjkl become HJKL (fast look in VIEW).
       const shifted = SCENES[this.scene].shiftCase && this.shiftOn && /^[hjkl]$/.test(key);
       const k = shifted ? key.toUpperCase() : key;
+      // The "up" is made now, so it matches this press whatever happens
+      // to the pad before the finger leaves.
+      this.held.press(e.pointerId, key, { ...this.ev('up', key), code: `Touch-${key}` });
       this.send({ ...this.ev('down', k), code: `Touch-${key}` });
+      this.markDown();
     };
     const up = (e) => {
       e.preventDefault();
       e.stopPropagation();
-      b.classList.remove('down');
+      if (combo) b.classList.remove('down');
       if (key === 'Shift' || combo) return;
-      this.send({ ...this.ev('up', key), code: `Touch-${key}` });
+      this.held.release(e.pointerId);
+      this.markDown();
     };
     b.addEventListener('pointerdown', down);
     b.addEventListener('pointerup', up);
