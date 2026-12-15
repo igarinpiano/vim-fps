@@ -13,6 +13,7 @@ import { parseRc, applyRc, buildRc, customCommand, tokenize, isRcName, CUSTOM_DE
 import { SkinStore, skinLayer, skinName, readBundle, readZip, writeZip, filesFromDrop, UI_VARS } from './skin.js';
 import { VERSION } from './version.js';
 import { halfWidth } from './lens.js';
+import { BOOT_TIME, deathScreen } from './death.js';
 import { EQ_PRESETS, EQ_TYPE_NAMES, parseEq, formatEq, eqGraph, apoToEq, looksLikeApo } from './eq.js';
 
 const $ = (id) => document.getElementById(id);
@@ -2026,6 +2027,9 @@ function onMessage(m) {
     case 'match_end':
       // A host's admin starts the next match: back to waiting, not "next match".
       game.toLobby = !!m.to_lobby;
+      // The match is over now, not at the next snapshot: the death screen
+      // must not come back over the results in between.
+      game.intermission = m.next_in;
       showResult(m);
       sound.event('shutdown');
       break;
@@ -2221,8 +2225,7 @@ function syncMode() {
 // ---------------------------------------------------------------- death screen
 
 /// The stop screen shown when you are killed. It "reboots" (boot screen)
-/// for the last BOOT_TIME seconds before the respawn.
-const BOOT_TIME = 0.8;
+/// for the last BOOT_TIME seconds before the respawn (death.js).
 let bsodState = { killer: null, how: '' };
 
 function bsodCode(name) {
@@ -2268,15 +2271,24 @@ function renderBsod(left) {
 
 function updateDeath(serverLeft) {
   // Until the first snapshot after the kill arrives, the last one still says
-  // "alive, 0 s": count from the moment of death instead.
-  const total = (game.specs && game.specs.respawn) || 3;
-  const local = total - (performance.now() - (bsodState.at || 0)) / 1000;
-  const left = serverLeft > 0 ? serverLeft : Math.max(0, local);
-  if (left > BOOT_TIME) {
-    // Once rebooting, stay there until the respawn.
-    if (!$('boot').classList.contains('hidden')) return;
+  // "alive, 0 s": count from the moment of death instead. Once the match is
+  // over the results come first: no stop or boot screen over them (the
+  // respawn waits for the next match).
+  const booting = !$('boot').classList.contains('hidden');
+  const { screen, left } = deathScreen({
+    alive: game.alive,
+    respawnMode: game.respawnMode,
+    intermission: game.intermission,
+    serverLeft,
+    since: (performance.now() - (bsodState.at || 0)) / 1000,
+    total: (game.specs && game.specs.respawn) || 3,
+    booting,
+  });
+  if (screen == null) {
+    if (booting || !$('bsod').classList.contains('hidden')) hideDeath();
+  } else if (screen === 'bsod') {
     renderBsod(left);
-  } else if ($('boot').classList.contains('hidden')) {
+  } else if (!booting) {
     show('bsod', false);
     show('boot');
   }

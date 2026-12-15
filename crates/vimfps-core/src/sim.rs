@@ -4383,6 +4383,62 @@ mod tests {
     }
 
     #[test]
+    fn killed_when_the_match_ends_waits_through_the_results() {
+        // The kill that ends the match leaves b dead with its respawn still
+        // counting. The results come first: b stays dead (no respawn, the
+        // countdown held) until the next match starts everyone again.
+        let mut r = Room::new(Config {
+            seed: 3,
+            frag_limit: 1,
+            ..Default::default()
+        });
+        let (a, b) = duel(&mut r);
+        r.give(a, Gun::Sr);
+        r.handle(a, input(true, (0.07f32).atan2(10.0)));
+        r.handle(a, ClientMsg::Trigger);
+        r.tick(1.0 / 60.0);
+        assert!(!r.players[&b].alive);
+        r.tick(1.0 / 60.0);
+        let out = r.drain();
+        assert!(
+            out.iter()
+                .any(|(_, m)| matches!(m, ServerMsg::MatchEnd { .. }))
+        );
+        assert_eq!(r.phase(), Phase::Results);
+        let held = r.players[&b].respawn;
+        assert!(held > 0.0);
+        let mut out = Vec::new();
+        for _ in 0..((INTERMISSION - 0.5) * 60.0) as usize {
+            r.tick(1.0 / 60.0);
+            out.extend(r.drain());
+        }
+        assert!(!r.players[&b].alive, "no respawn during the results");
+        assert_eq!(r.players[&b].respawn, held, "the countdown is held");
+        assert!(
+            !out.iter()
+                .any(|(t, m)| *t == Target::One(b) && matches!(m, ServerMsg::Respawn { .. }))
+        );
+        // Every snapshot to b in the meantime says the match is over.
+        assert!(out.iter().all(|(t, m)| match m {
+            ServerMsg::Snap { intermission, .. } if *t == Target::One(b) => intermission.is_some(),
+            _ => true,
+        }));
+        // The next match starts b again (the client takes the death screen
+        // down on this respawn).
+        let mut out = Vec::new();
+        for _ in 0..60 {
+            r.tick(1.0 / 60.0);
+            out.extend(r.drain());
+        }
+        assert_eq!(r.phase(), Phase::Live);
+        assert!(r.players[&b].alive);
+        assert!(
+            out.iter()
+                .any(|(t, m)| *t == Target::One(b) && matches!(m, ServerMsg::Respawn { .. }))
+        );
+    }
+
+    #[test]
     fn firing_range_has_dummies_and_endless_ammo() {
         let mut r = Room::new(Config {
             range: true,
