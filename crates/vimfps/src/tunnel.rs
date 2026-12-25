@@ -17,6 +17,18 @@ pub fn find_url(line: &str) -> Option<&str> {
     url.ends_with(".trycloudflare.com").then_some(url)
 }
 
+/// The QR code of a text, a string of 0 and 1 (dark) for each row (empty
+/// when it is too long for one).
+pub fn qr_rows(text: &str) -> Vec<String> {
+    let Ok(code) = QrCode::new(text.as_bytes()) else {
+        return Vec::new();
+    };
+    code.to_colors()
+        .chunks(code.width())
+        .map(|row| row.iter().map(|c| c.select('1', '0')).collect())
+        .collect()
+}
+
 /// Starts the tunnel. The child is killed when the returned value is
 /// dropped (i.e. when the host exits). `label` names it in what is printed;
 /// `qr`: print a QR code of the URL. Returns the child and the tunnel's URL
@@ -104,6 +116,17 @@ pub async fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qr_is_square_with_its_corners() {
+        let rows = qr_rows("http://192.168.1.5:7777/#pw=abc");
+        assert!(rows.len() >= 21);
+        assert!(rows.iter().all(|r| r.len() == rows.len()));
+        // The finder pattern at the top left: 7 dark, 1 light.
+        assert!(rows[0].starts_with("11111110"), "{}", rows[0]);
+        assert!(rows[1].starts_with("10000010"), "{}", rows[1]);
+        assert!(qr_rows(&"x".repeat(5000)).is_empty(), "too long");
+    }
 
     #[test]
     fn finds_the_url() {

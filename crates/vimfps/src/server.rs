@@ -16,7 +16,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
-use vimfps_core::protocol::{AdminMsg, AdminOut, Specs};
+use vimfps_core::protocol::{AdminMsg, AdminOut, JoinUrl, Reach, Specs};
 use vimfps_core::{ClientId, ClientMsg, Config, Room, ServerMsg, Target, sim::TICK_RATE};
 
 #[derive(clap::Args, Clone)]
@@ -190,6 +190,10 @@ struct AppState {
 
 type Status = Arc<std::sync::RwLock<Arc<str>>>;
 
+/// Where players join, for the admin page (known once the tunnel is up,
+/// before anybody is let in).
+type Join = Arc<std::sync::OnceLock<(Vec<JoinUrl>, Option<String>)>>;
+
 /// The skin folder: resolved, with a readable skin.json. Returns (folder,
 /// the skin's name).
 fn open_skin(dir: &std::path::Path) -> Result<(std::path::PathBuf, String), String> {
@@ -348,7 +352,15 @@ async fn host(args: HostArgs) -> i32 {
         status: status.clone(),
     };
     let server_name = args.name.clone();
-    tokio::spawn(game_loop(cfg.clone(), ev_rx, server_name, status, web));
+    let join = Join::default();
+    tokio::spawn(game_loop(
+        cfg.clone(),
+        ev_rx,
+        server_name,
+        status,
+        web,
+        join.clone(),
+    ));
 
     let app = Router::new()
         .route("/ws", get(ws_handler))
@@ -378,16 +390,36 @@ async fn host(args: HostArgs) -> i32 {
         .map(|p| format!("#pw={}", url_encode(p)))
         .unwrap_or_default();
     println!("  このPC:   http://localhost:{}/{pw_frag}", args.port);
-    if args.bind.is_unspecified()
-        && let Some(ip) = lan_ip()
-    {
-        println!("  LAN:      http://{ip}:{}/{pw_frag}", args.port);
+    let lan = match args.bind {
+        ip if ip.is_unspecified() => lan_ip(),
+        ip => (!ip.is_loopback()).then_some(ip),
+    }
+    .map(|ip| format!("http://{}/{pw_frag}", SocketAddr::new(ip, args.port)));
+    if let Some(url) = &lan {
+        println!("  LAN:      {url}");
     }
     let tunnel = if args.tunnel {
         crate::tunnel::start(args.port, pw_frag.clone(), "インターネット", true).await
     } else {
         None
     };
+    let internet = tunnel.as_ref().and_then(|(_, url)| url.clone());
+    let mut addresses = Vec::new();
+    for (reach, url) in [
+        (Reach::Internet, internet.map(|u| format!("{u}/{pw_frag}"))),
+        (Reach::Lan, lan),
+        (
+            Reach::Local,
+            Some(format!("http://localhost:{}/{pw_frag}", args.port)),
+        ),
+    ] {
+        if let Some(url) = url {
+            let qr = crate::tunnel::qr_rows(&url);
+            addresses.push(JoinUrl { reach, url, qr });
+        }
+    }
+    let here = admin_port.is_none().then(|| format!("/{pw_frag}"));
+    let _ = join.set((addresses, here));
     // Where the admin page is.
     let mut admin_bases: Vec<String> = Vec::new();
     match admin_port {
@@ -948,6 +980,7 @@ async fn game_loop(
     server_name: String,
     status: Status,
     web: crate::webclient::Shared,
+    join: Join,
 ) {
     let mut room = Room::new(cfg);
     let mut clients: HashMap<ClientId, mpsc::Sender<Arc<str>>> = HashMap::new();
@@ -989,6 +1022,7 @@ async fn game_loop(
                     Event::AdminJoin { name, tx, reply } => {
                         let aid = next_admin;
                         next_admin += 1;
+                        let (addresses, here) = join.get().cloned().unwrap_or_default();
                         let welcome = AdminOut::AdminWelcome {
                             name: name.clone(),
                             server: server_name.clone(),
@@ -996,6 +1030,8 @@ async fn game_loop(
                             map: Box::new(room.map.clone()),
                             specs: Box::new(Specs::current()),
                             max_bots: vimfps_core::sim::MAX_BOTS,
+                            join: addresses,
+                            join_here: here,
                         };
                         if let Some(m) = json(&welcome) {
                             let _ = tx.try_send(m);
