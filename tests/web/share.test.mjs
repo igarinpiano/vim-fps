@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { Settings, OPTIONS, SMOOTH_GROUP } from '../../web/js/settings.js';
+import { mergeSkins } from '../../web/js/skin.js';
 import { optionsJson } from '../../scripts/options.mjs';
 
 /// A browser's storage, and settings read from it.
@@ -108,6 +109,36 @@ test('smooth and nosmooth: the group, but for what one can stand to look at', ()
   assert.equal(s.get('smooth'), false);
   s.command('smooth');
   assert.equal(s.get('smooth'), true);
+});
+
+test('skins: over the theme of the one who chose it; one\'s own kept out where the host says so', () => {
+  const layer = (name, slots, sounds) => ({
+    name,
+    textures: Object.fromEntries(slots.map((s) => [s, { src: name }])),
+    sounds: Object.fromEntries(sounds.map((s) => [s, name])),
+    ui: { window: name },
+  });
+  const site = layer('site', ['ground', 'sky'], ['startup', 'error', 'shutdown']);
+  const host = layer('host', ['ground', 'wall'], ['startup', 'error']);
+  const mine = layer('mine', ['ground'], ['startup']);
+  const theme = { name: '95', textures: { ground: { paint: 'x' }, roof: { paint: 'y' } }, sounds: { startup: { notes: [] } }, ui: {} };
+  const from = (layers, how) => {
+    const m = mergeSkins({ site: null, host: null, theme: null, mine: null, ...layers }, how);
+    const t = (s) => (m.textures[s] ? m.textures[s].from : '-');
+    return `${['ground', 'wall', 'roof', 'sky'].map(t).join(' ')} | ${['startup', 'error', 'shutdown'].map((e) => m.from.sounds[e] || '-').join(' ')} | ${m.from.ui.window || '-'}`;
+  };
+  assert.equal(from({ site, host, mine }), 'mine host - site | mine host site | mine');
+  // A theme of one's own: a look of its own, under one's own skin.
+  assert.equal(from({ site, host, theme, mine }), 'mine - theme - | mine host site | mine');
+  assert.equal(from({ site, host, theme }), 'theme - theme - | theme host site | -');
+  assert.equal(from({ site, host, theme }, { world: false }), 'theme host theme site | theme host site | -');
+  // :set nouserskin: only one's own skin goes.
+  assert.equal(from({ site, host, mine }, { own: false }), 'host host - site | host host site | host');
+  assert.equal(from({ site, host, theme, mine }, { own: false }), 'theme - theme - | theme host site | -');
+  // The host's theme: its skin over it, and nothing of one's own.
+  assert.equal(from({ site, host, theme, mine }, { hostTheme: true, own: false }), 'host host theme - | host host site | host');
+  assert.equal(from({ site, theme, mine }, { hostTheme: true, own: false }), 'theme - theme - | theme site site | -');
+  assert.equal(from({ site, host, mine }, { hostTheme: true, own: false }), 'host host - site | host host site | host', 'xp: no layer');
 });
 
 test('a theme tried on while the host sets one does not stay', () => {

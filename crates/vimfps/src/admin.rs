@@ -211,6 +211,8 @@ pub const HELP: &str = "\
   set theme=95 ...    全員の設定をすぐそろえる (ゲームの :set と同じ書き方。
                       例 set fov=90 nocompass。theme& でそれぞれの設定に戻す、
                       all& で全部。set だけで今の内容と使える名前)
+  set nouserskin      各自のスキンと :texture を使わせない (見た目も効果音も。
+                      theme をそろえている間は、これが無くても使いません)
   bots 数             bot の数をすぐ変える (0〜500。増えた bot は全体の強さ)
   bots 5:5 4:2 ...    強さごとの数ですぐそろえる (強さ 5 を 5 体、4 を 2 体、ほかは 0)
   order strong|weak|random   bot の番号の振り方 (強い順・弱い順・ランダム)

@@ -75,9 +75,9 @@ const S = {
   countdown: 5,
   /// The rules being edited (null: the host's).
   draft: null,
-  /// The theme picked for everyone, to be saved with them (null: the
-  /// host's; '': each their own).
-  look: null,
+  /// What was picked for everyone, to be saved with them: { theme ('': each
+  /// their own), userskin (whether players may use skins of their own) }.
+  look: {},
   history: [],
   /// The last command sent (its answer may come in a window).
   asked: '',
@@ -654,34 +654,48 @@ function editRule(fn) {
 }
 
 /// Whether there is anything to save.
-const edited = () => !!S.draft || S.look != null;
+const edited = () => !!S.draft || Object.keys(S.look).length > 0;
 
 /// The settings everyone has from the host (`set theme=95 fov=90` in its
-/// terminal): the theme to pick here, the others by the command. Not of a
+/// terminal): the look to pick here, the others by the command. Not of a
 /// host that does not know of them.
 function sharedRows() {
   const { shared } = S.state;
   if (!shared) return [];
-  const now = (shared.find((w) => w.startsWith('theme=')) || '').slice(6);
+  const isLook = (w) => w.startsWith('theme=') || w === 'nouserskin';
+  const now = { theme: (shared.find((w) => w.startsWith('theme=')) || '').slice(6), userskin: !shared.includes('nouserskin') };
+  const pick = { ...now, ...S.look };
+  const set = (k, v) => {
+    const { [k]: _, ...rest } = S.look;
+    S.look = v === now[k] ? rest : { ...rest, [k]: v };
+    renderRules();
+  };
   const names = ['', ...THEMES.map((t) => t.name)];
-  const pick = S.look ?? now;
-  const theme = THEMES.find((t) => t.name === pick);
-  const others = shared.filter((w) => !w.startsWith('theme='));
+  const theme = THEMES.find((t) => t.name === pick.theme);
   return [
     {
       label: '全員のテーマ',
-      val: theme ? theme.title : pick || 'それぞれの設定',
-      dirty: S.look != null,
+      val: theme ? theme.title : pick.theme || 'それぞれの設定',
+      dirty: 'theme' in S.look,
       sep: true,
-      adj: (d) => {
-        const n = names.length;
-        const next = names[(((names.indexOf(pick) + d) % n) + n) % n];
-        S.look = next === now ? null : next;
-        renderRules();
-      },
+      adj: (d) => set('theme', names[(((names.indexOf(pick.theme) + d) % names.length) + names.length) % names.length]),
     },
-    { label: '全員のほかの設定…', val: others.join(' ') || 'なし', long: true, run: () => openCommand('set ') },
+    {
+      label: '各自のスキン',
+      val: pick.theme ? '使わない (テーマと一緒)' : pick.userskin ? '使える' : '使わない',
+      dirty: 'userskin' in S.look,
+      ok: !pick.theme,
+      adj: () => set('userskin', !pick.userskin),
+      toggle: true,
+    },
+    { label: '全員のほかの設定…', val: shared.filter((w) => !isLook(w)).join(' ') || 'なし', long: true, run: () => openCommand('set ') },
   ];
+}
+
+/// ... and the command that puts what was picked there into force.
+function lookCommand({ theme, userskin }) {
+  const words = [theme != null && (theme ? `theme=${theme}` : 'theme&'), userskin != null && (userskin ? 'userskin&' : 'nouserskin')];
+  return `set ${words.filter(Boolean).join(' ')}`;
 }
 
 function ruleRows() {
@@ -717,7 +731,7 @@ function renderRules() {
   const now = prematch();
   setText($('rules-title'), now ? 'この試合のルール' : '次の試合のルール');
   $('rules-note').textContent = edited()
-    ? `変更があります: Enter (保存の行) か :w で保存 · u で元に戻す${S.draft && now ? ' · 保存するとこれから始まる試合にすぐ反映' : ''}${S.look != null ? ' · テーマは保存するとすぐ全員に反映' : ''}`
+    ? `変更があります: Enter (保存の行) か :w で保存 · u で元に戻す${S.draft && now ? ' · 保存するとこれから始まる試合にすぐ反映' : ''}${Object.keys(S.look).length ? ' · テーマとスキンは保存するとすぐ全員に反映' : ''}`
     : now
       ? st.phase === 'countdown'
         ? 'まもなく始まる試合のルールです。秒読み中も変えられます'
@@ -731,7 +745,7 @@ function setText(el, text) {
   if (el && el.textContent !== text) el.textContent = text;
 }
 
-/// Saves the rules and the theme. When the bots' skill changes and some bots
+/// Saves the rules and the look. When the bots' skill changes and some bots
 /// already there play at another skill, asks whether they take the new one
 /// too.
 function saveRules() {
@@ -739,9 +753,9 @@ function saveRules() {
   const { draft, look } = S;
   const save = (relevel) => {
     if (draft) send({ t: 'settings', settings: { ...draft, bots: S.state.next.bots }, relevel });
-    if (look != null) send({ t: 'command', line: look ? `set theme=${look}` : 'set theme&' });
+    if (Object.keys(look).length) send({ t: 'command', line: lookCommand(look) });
     if (S.draft === draft) S.draft = null;
-    if (S.look === look) S.look = null;
+    if (S.look === look) S.look = {};
     renderRules();
   };
   if (!draft || draft.bot_skill === S.state.next.bot_skill) return save(false);
@@ -1669,8 +1683,9 @@ F            モニターを全画面に (もう一度でもとに戻す。Enter
 6 ルール     h / l で変更 · Enter / :w 保存 · u 元に戻す
              待機中・秒読み中はこれから始まる試合、試合中・結果は次の試合のルール
              bot の強さを変えると、いる bot も変えるか聞きます (y 変える · n そのまま)
-             全員のテーマ: 参加者全員の画面をそろえる (保存するとすぐ反映。
-             参加者がこのサーバーにいる間だけ) · ほかの設定は Enter でコマンド :set
+             全員のテーマ: 参加者全員の画面と効果音をそろえる (保存するとすぐ反映。
+             参加者がこのホストにいる間だけ) · 各自のスキン: 使わせるかどうか
+             ほかの設定は Enter でコマンド :set
 7 ログ       j / k スクロール
 
 コマンド (:)
@@ -1986,7 +2001,7 @@ function windowKey(key, n, count) {
     if (r && r.reset) r.reset();
   } else if (key === 'u' && w === 'rules') {
     S.draft = null;
-    S.look = null;
+    S.look = {};
     note('ルールの変更を取り消しました');
   } else return false;
   render();

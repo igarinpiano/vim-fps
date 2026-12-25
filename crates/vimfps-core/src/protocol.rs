@@ -542,8 +542,9 @@ pub enum Phase {
     Results,
 }
 
-/// What anyone may know about the host's match (`/match.json`): a page
-/// practising offline watches it to join when the admin starts a match.
+/// What anyone may know about the host's match (`/match.json`): the host's
+/// page watches it on its title, for what is set for everyone, and when
+/// practising offline, to join when the admin starts a match.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MatchStatus {
     pub phase: Phase,
@@ -555,6 +556,9 @@ pub struct MatchStatus {
     pub players: u32,
     /// Matches wait for an admin.
     pub managed: bool,
+    /// What the host sets for everyone, see `ServerMsg::Shared`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared: Vec<String>,
 }
 
 /// Everything about one player, for the admin.

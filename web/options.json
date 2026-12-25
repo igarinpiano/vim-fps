@@ -3,6 +3,7 @@
 {"name":"name","type":"own"},
 {"name":"theme","type":"enum","values":[["xp","winxp","windowsxp","luna","default"],["95","win95","windows95","w95"],["7","win7","windows7","aero","vista"],["gta6","gta","gtavi","vice","グラセフ","グラセフ6"],["vim","terminal","term","tty","cui","ascii","端末"],["mac","macintosh","classicmac","system6","1bit"],["gameboy","gb","dmg","ゲームボーイ"],["minecraft","mc","craft","マイクラ","マインクラフト"],["rpg","dq","famicom","fc","8bit","ファミコン","ドラクエ"],["excel","xls","xlsx","sheet","work","表計算","仕事"]]},
 {"name":"worldtheme","type":"bool"},
+{"name":"userskin","type":"bool"},
 {"name":"minimap","type":"enum","values":[["auto"],["on"],["off"]]},
 {"name":"forward","type":"own"},
 {"name":"sensitivity","alias":["sens"],"type":"number","min":0.5,"max":1440},

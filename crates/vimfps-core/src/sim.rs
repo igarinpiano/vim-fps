@@ -2692,6 +2692,7 @@ impl Room {
                 .filter(|p| p.bot.is_none() && !p.spectator)
                 .count() as u32,
             managed: self.cfg.managed,
+            shared: self.cfg.shared.clone(),
         }
     }
 
@@ -5750,6 +5751,8 @@ mod tests {
             )]
         );
         assert_eq!(r.admin_state().shared, words(&["theme=95", "nocompass"]));
+        // (And whoever is at the host's page, not in the match.)
+        assert_eq!(r.match_status().shared, words(&["theme=95", "nocompass"]));
         // The same again is no news.
         r.share(words(&["theme=95", "nocompass"]));
         assert!(r.drain().is_empty());

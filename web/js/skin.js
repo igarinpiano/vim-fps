@@ -15,6 +15,7 @@
 //   2. the host's (`vimfps host --skin DIR`, served at skin/),
 //   3. yours (kept in this browser; `:skin`),
 //   4. single textures set with `:texture` (textures only).
+// Where a theme goes in: mergeSkins.
 //
 // Pure where it can be (the manifest, zip files) so it is testable with
 // node --test; the store takes `indexedDB` as an argument.
@@ -205,6 +206,33 @@ export function skinLayer(manifest, resolve, fallbackName) {
     if (src) layer.sounds[ev] = src;
   }
   return layer;
+}
+
+/// The stack merged, item by item: { textures, sounds, ui }, with the layer
+/// it came from on each texture (`from`) and in `from` for the rest.
+///
+/// layers: { site, host, theme, mine }, each a skinLayer or null. A theme is
+/// a whole look of its own, so of the layers under it only the sounds are
+/// left (`world`: whether it is on the world too; if not, their textures
+/// are left as well). A skin goes over the theme of the one who chose it:
+/// yours over your own; the host's over the one that it has on everyone
+/// (`hostTheme`), and then yours is not used. `own`: whether it is at all.
+export function mergeSkins(layers, { world = true, hostTheme = false, own = true } = {}) {
+  const out = { textures: {}, sounds: {}, ui: {}, from: { sounds: {}, ui: {} } };
+  const order = hostTheme ? ['site', 'theme', 'host'] : ['site', 'host', 'theme', ...(own ? ['mine'] : [])];
+  order.forEach((key, i) => {
+    const layer = layers[key];
+    if (!layer) return;
+    const under = !!layers.theme && i < order.indexOf('theme');
+    if (!under || !world) for (const [slot, t] of Object.entries(layer.textures)) out.textures[slot] = { ...t, from: key };
+    for (const part of under ? ['sounds'] : ['sounds', 'ui']) {
+      for (const [k, v] of Object.entries(layer[part])) {
+        out[part][k] = v;
+        out.from[part][k] = key;
+      }
+    }
+  });
+  return out;
 }
 
 // ---------------------------------------------------------------- zip

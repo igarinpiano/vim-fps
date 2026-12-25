@@ -1,10 +1,11 @@
 //! Settings for everyone: `vimfps host --set theme=95 fov=90 nocompass`.
 //!
 //! They are options of the browser's `:set`, in the same words. Every player
-//! has them while on this host, over settings of their own (which they get
-//! back when they leave); an admin changes them at any time with `set`
-//! (admin.rs), for everyone at once. What goes by the person or their device
-//! (name, volume, which key is forward ...) is not the host's to set.
+//! has them while on this host, over settings of their own: in its match, and
+//! on its page before and after (the title, practice; `/match.json` tells it).
+//! An admin changes them at any time with `set` (admin.rs), for everyone at
+//! once. What goes by the person or their device (name, volume, which key is
+//! forward ...) is not the host's to set.
 //!
 //! Which options there are is up to the web client: `options.json`, made
 //! from web/js/settings.js (scripts/options.mjs). The one of the client being

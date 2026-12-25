@@ -77,8 +77,8 @@ pub struct HostArgs {
     #[arg(long, value_name = "DIR")]
     pub skin: Option<std::path::PathBuf>,
     /// 参加者全員の設定をそろえる: ゲームの :set と同じ書き方で、
-    /// --set theme=95 fov=90 nocompass のようにいくつでも。このサーバーにいる間だけで、
-    /// 各自の設定は変わりません。起動した後は管理コマンドの set で変えられます
+    /// --set theme=95 fov=90 nocompass のようにいくつでも。このホストのページか試合に
+    /// いる間だけで、各自の設定は変わりません。起動した後は管理コマンドの set で変えられます
     #[arg(long, value_name = "設定", num_args = 1..)]
     pub set: Vec<String>,
     /// 設定ファイル (既定: ~/.vimfpsrc)。host の行をオプションとして読む
@@ -430,7 +430,7 @@ async fn host(args: HostArgs) -> i32 {
     }
     if !cfg.shared.is_empty() {
         println!(
-            "  全員の設定: {} (参加者がこのサーバーにいる間だけ。set で変えられます)",
+            "  全員の設定: {} (参加者がこのホストのページか試合にいる間だけ。set で変えられます)",
             crate::shared::text(&cfg.shared)
         );
     }
@@ -569,17 +569,22 @@ pub fn url_encode(s: &str) -> String {
         .collect()
 }
 
+/// What the host is. This and the skin may be read by other pages too: from
+/// there (`:connect`) players find the host's skin.
 async fn server_info(State(st): State<AppState>) -> Response {
     (
-        [(header::CACHE_CONTROL, "no-store")],
-        [(header::CONTENT_TYPE, "application/json")],
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::CONTENT_TYPE, "application/json"),
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+        ],
         st.info.to_string(),
     )
         .into_response()
 }
 
-/// The match's phase, for pages practising offline (they join when the
-/// admin starts a match).
+/// The match's phase, and what is set for everyone, for the host's own page
+/// when it is not in the match: on the title or practising offline.
 async fn match_status(State(st): State<AppState>) -> Response {
     let body = st.status.read().map(|s| s.to_string()).unwrap_or_default();
     (
@@ -626,6 +631,7 @@ async fn skin_file(
         [
             (header::CONTENT_TYPE, mime),
             (header::CACHE_CONTROL, "no-cache".into()),
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".into()),
         ],
         data,
     )

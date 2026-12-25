@@ -320,7 +320,7 @@ pub const TEMPLATE: &str = r#"" vim-fps の設定ファイル (.vimfpsrc)。Vim 
 " host admin-port=7778                   " 管理ページを別のポートに (Codespaces ではこのポートを非公開のままにする)
 " host name=vim-fps\ サーバー           " 空白は \ を前に付ける
 " host skin=./my-skin                    " 全員に配るスキン (skin.json のあるフォルダー。このファイルからの相対パス)
-" host set theme=95 fov=90 nocompass     " 全員の設定をそろえる (:set と同じ書き方。参加者がこのサーバーにいる間だけ)
+" host set theme=95 fov=90 nocompass     " 全員の設定をそろえる (:set と同じ書き方。参加者がこのホストにいる間だけ)
 "#;
 
 #[derive(clap::Args)]

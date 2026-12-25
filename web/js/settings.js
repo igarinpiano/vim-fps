@@ -45,6 +45,7 @@ export const OPTIONS = {
     desc: '見た目のテーマ。窓・HUD・3D の世界・効果音がまとめて変わる (:theme で試しながら選ぶ、:theme 95 で直接)',
   },
   worldtheme: { type: 'bool', def: true, desc: 'テーマを 3D の世界にも使う (off: 窓・HUD・音だけ。遠くの敵が見づらいテーマで)' },
+  userskin: { type: 'bool', def: true, desc: '自分のスキン (:skin) と :texture の画像を使う (off: 見た目も効果音も、ホストと同梱の分だけ)' },
   minimap: { type: 'enum', values: ['auto', 'on', 'off'], def: 'auto', desc: 'ミニマップ (m のマップと同じ内容。auto: テーマが使うときだけ)' },
   forward: { own: true, type: 'enum', values: ['k', 'j'], def: 'k', desc: '前進キー (もう一方が後退)' },
   sensitivity: { type: 'number', def: 12, min: 0.5, max: 1440, alias: ['sens'], desc: 'スコープ (VIEW の 2 段階目) で長押ししたときの初速 (度/秒)。この速さで微調整' },
@@ -127,7 +128,7 @@ export class Settings {
     this.store = toStore(storage);
     this.values = {};
     for (const [k, o] of Object.entries(OPTIONS)) this.values[k] = o.def;
-    // What the host of the match sets for everyone (share).
+    // What the host sets for everyone (share).
     this.shared = {};
     this.listeners = [];
     // What was set here since the last save.
@@ -157,7 +158,7 @@ export class Settings {
     if (!this.isShared(k)) for (const fn of this.listeners) fn(k, v);
   }
 
-  /// What the host of a match has set for everyone, as words of `:set`
+  /// What a host has set for everyone, as words of `:set`
   /// (['theme=95', 'nocompass']; none: nothing). It goes over what is set
   /// here, which stays as it is underneath: in `values`, in the storage, in
   /// .vimfpsrc; and it is in force again once this is called without it.
