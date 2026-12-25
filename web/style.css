@@ -100,7 +100,9 @@ kbd { font-family: var(--mono); background: #fff; border: 1px solid #aaa; border
 /* While playing: to the side, so the world behind it can be seen. */
 body[data-scene="game"] #themewin { left: calc(var(--bar-left) + 12px); top: var(--mid); transform: translateY(-50%); width: min(360px, calc(100vw - var(--bar-left) - 24px)); }
 @media (max-height: 760px) { #themewin { top: var(--mid); } }
-body.touch #themewin { top: calc(var(--bar-top) + 8px); transform: translateX(-50%); max-height: calc(100vh - var(--bar) - var(--bar-top) - 160px); }
+/* Touch: from the top down to the keys (which stay in one place here, see
+   #touchpad below: 118 px of them, 50 px up). */
+body.touch #themewin { top: calc(var(--bar-top) + 8px); transform: translateX(-50%); max-height: calc(100vh - var(--bar-top) - 184px); max-height: calc(100dvh - var(--bar-top) - 184px); }
 body.touch[data-scene="game"] #themewin { transform: none; }
 #result-banner div { font-weight: 700; margin: 0 0 6px; }
 /* What is what on the map, in a theme's colours (mapview.js: mapLegend). */
@@ -362,6 +364,9 @@ body.uianim #ringwarn { animation: ringpulse 1s ease-in-out infinite alternate; 
 
 /* ---------- touch pad (phones, tablets) ---------- */
 #touchpad { position: absolute; left: 0; right: 0; bottom: calc(var(--bar) + 6px); z-index: 35; pointer-events: none; display: flex; justify-content: space-between; align-items: flex-end; padding: 0 10px; }
+/* Trying themes on: k and j stay under the thumb from one theme to the next,
+   whatever the height of its task bar (the tallest is 44 px). */
+#touchpad[data-scene="theme"] { bottom: 50px; }
 #touchpad .pad { display: grid; gap: 6px; pointer-events: auto; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
 /* No double-tap zoom anywhere while the pad is up (fast taps on keys, or on
    the gaps between them, zoomed the page on phones). Swipe scrolling stays. */
@@ -396,6 +401,8 @@ body.touch #balloons { bottom: 380px; }
   body.touch :is(#rank, #netstat) { right: 192px; }
   /* (Notices too: main.js, layoutHud.) */
   body.touch #balloons { right: 188px; bottom: calc(var(--bar) + 8px); }
+  /* The list of themes has its place between the two hands. */
+  body.touch #themewin { left: 200px; right: 126px; width: auto; transform: none; max-height: calc(100vh - var(--bar) - var(--bar-top) - 16px); }
 }
 /* Held upright, the keys have the bottom of the screen and the title
    window what is over them. */

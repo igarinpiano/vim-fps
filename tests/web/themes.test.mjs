@@ -18,6 +18,7 @@ import { lettering } from '../../web/js/themedeco.js';
 
 const page = readFileSync(new URL('../../web/index.html', import.meta.url), 'utf8');
 const css = readFileSync(new URL('../../web/themes.css', import.meta.url), 'utf8');
+const baseCss = readFileSync(new URL('../../web/style.css', import.meta.url), 'utf8');
 const own = THEMES.filter((t) => t.name !== DEFAULT_THEME);
 
 function mem(init = {}) {
@@ -343,6 +344,24 @@ test('the theme picker: moving tries one on, Enter keeps it, Esc does not', () =
   assert.deepEqual(press(':'), [['themeCancel'], ['command']]);
   // Keys that mean nothing here do nothing.
   assert.deepEqual(press('f'), []);
+});
+
+test('the theme picker on a phone: k and j are in one place in every theme', () => {
+  // The keys stand over the task bar, which is as high as the theme has it:
+  // here they stand clear of the highest one instead.
+  const bars = [...(baseCss + css).matchAll(/--bar:\s*(\d+)px/g)].map((m) => Number(m[1]));
+  assert.ok(bars.length > 5 && Math.max(...bars) > 0);
+  const up = /#touchpad\[data-scene="theme"\]\s*\{\s*bottom:\s*(\d+)px;?\s*\}/.exec(baseCss);
+  assert.ok(up, 'a place of its own');
+  assert.ok(Number(up[1]) > Math.max(...bars), `${up[1]} px, over ${Math.max(...bars)} px`);
+  // And no theme moves or resizes the pad or its keys: they only paint them.
+  const rules = [...css.matchAll(/([^{};]*#touchpad[^{}]*)\{([^{}]*)\}/g)];
+  assert.ok(rules.length > 10);
+  for (const [, sel, body] of rules) {
+    for (const p of body.split(';').map((d) => d.split(':')[0].trim()).filter(Boolean)) {
+      assert.match(p, /^(border(-.*)?|background|color|box-shadow|text-shadow|font-family|font-weight)$/, `${sel.trim()}: ${p}`);
+    }
+  }
 });
 
 test('trees: a trunk ends inside its crown', () => {
