@@ -626,6 +626,29 @@ pub struct AdminState {
     pub ring: Option<RingState>,
 }
 
+/// An address players join at.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JoinUrl {
+    pub reach: Reach,
+    /// All of it, the password too.
+    pub url: String,
+    /// Its QR code, a string of 0 and 1 (dark) for each row.
+    #[serde(default)]
+    pub qr: Vec<String>,
+}
+
+/// Who gets to an address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reach {
+    /// Anyone (a tunnel).
+    Internet,
+    /// The same network.
+    Lan,
+    /// This computer alone.
+    Local,
+}
+
 /// To the admin page (besides every message sent to all players).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
@@ -640,6 +663,14 @@ pub enum AdminOut {
         /// Most bots the host takes.
         #[serde(default)]
         max_bots: u32,
+        /// Where players join, to show to people.
+        #[serde(default)]
+        join: Vec<JoinUrl>,
+        /// What to add to the address of the admin page itself for one more
+        /// (`/#pw=...`): it may have come by a way the host does not know
+        /// (a forwarded port). None when the page has a port of its own.
+        #[serde(default)]
+        join_here: Option<String>,
     },
     AdminState {
         #[serde(flatten)]

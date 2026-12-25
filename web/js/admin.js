@@ -1,192 +1,47 @@
-// The admin page: watch everyone at once (each player's view as a little
-// window on the monitor, a map, the ranking with health and ping) and run
-// the matches and the bots. XP windows like the game, worked with Vim keys
-// (the mouse works too):
+// The admin page: what a host does through an evening of matches, in two
+// screens. 準備 (rules, bots, everyone's screen, how to join) is there while
+// people gather, モニター once the match is on; the match itself, who is in
+// it and what happened stay on the right.
 //
-//   gt / gT / {n}gt, Tab, Ctrl-w w / h j k l   go to another window
-//   j / k  h / l  Enter  gg / G  {count}        inside a window
-//   :  command line (the host terminal's commands, :w saves the rules)
-//   i  message to everyone   ?  keys   m  views / map   Esc  back
+// Vim's keys and the mouse work the same things: the cursor is the
+// browser's focus (Tab moves it too), every button says its key, and the
+// line at the bottom holds the keys that mean something where the cursor
+// is, as buttons. What is changed counts at once, and `u` takes it back.
 //
-// The connection opens with the admin key; the host refuses anything
-// else. The key comes from the URL (#key=...), is kept for this tab only,
-// and is taken out of the address bar at once (the page may be on a
-// stream).
+// The connection opens with the admin key; the host refuses anything else.
+// The key comes from the URL (#key=...), is kept for this tab only, and is
+// taken out of the address bar at once (the page may be on a stream).
 
-import { GUNS, TANK, World, eyeHeight, wrapAngle } from './world.js';
-import { Director } from './director.js';
-import { THEMES } from './themes.js';
+import { OPTIONS } from './settings.js';
+import { THEMES, DEFAULT_THEME, findTheme } from './themes.js';
 import { VERSION } from './version.js';
+import { SHARED, candidates, fullName, optionOf } from './admincmd.js';
+import { rows, paintChips } from './adminform.js';
+import { $, S, SKILLS, own, keep, bots, byName, clamp, emit, esc, fmtTime, gunName, hpClass, nameOf, on, person, phase, pingClass, players, setText, waiting, watchers } from './adminstate.js';
+import { CAM, MAP, birdsEye, layoutTiles, setCam, startWatch, takeMap, toggleSolo, updateTiles, watchKey, watchMessage, watchState, watchTitle, wearTheme } from './adminwatch.js';
 
-const $ = (id) => document.getElementById(id);
+// ---------------------------------------------------------------- log on
+
 const KEY_STORE = 'vimfps-admin-key';
-const SKILL_NAMES = ['とても弱い', '弱い', '普通', '強い', 'とても強い'];
-const WINDOWS = ['monitor', 'match', 'map', 'rank', 'bots', 'rules', 'log'];
+let ws = null;
+let key = null;
+let refused = false;
+let retry = null;
 
-// ---------------------------------------------------------------- state
-
-const S = {
-  ws: null,
-  key: null,
-  name: '',
-  map: null,
-  specs: null,
-  state: null,
-  /// id -> {x, y, z, yaw, pitch} drawn (smoothed toward the latest state).
-  view: new Map(),
-  roster: new Map(),
-  pickups: [],
-  /// id -> time of the last shot fired or hit taken (red title bars).
-  action: new Map(),
-  /// id -> time of the last shot (muzzle flash and kick in their view).
-  muzzle: new Map(),
-  /// The view shown alone on the monitor, or null.
-  solo: null,
-  /// The player picked (monitor, map and ranking share it).
-  sel: null,
-  /// Monitor: 'tiles' (everyone's view) or 'map'.
-  mode: 'tiles',
-  showBots: false,
-  /// Tiles in ranking order ('rank') or by name ('name': kana in 五十音
-  /// order, letters A–Z, numbers by value).
-  order: 'rank',
-  /// Views on the monitor at once (0: as many as fit the screen),
-  /// the page shown, and seconds between pages (0: no cycling).
-  perPage: 0,
-  page: 0,
-  cycle: 0,
-  cycleAt: 0,
-  /// The camera tile: 'auto' (the director, as spectators see it),
-  /// 'free' (moved by hand) or 'off'. `free` is where the hand-moved camera
-  /// is; `held` the keys holding it in motion; `out` the director's last
-  /// pick ({subject, rival}).
-  cam: { mode: 'auto', free: { x: 0, y: 60, z: 120, yaw: 0, pitch: -0.4 }, held: new Map(), director: null, out: null },
-  world: null,
-  /// The monitor fills the page (F).
-  max: false,
-  retry: null,
-  refused: false,
-  // Keys.
-  focus: 0,
-  vmode: 'normal',
-  count: '',
-  pending: '',
-  cur: { match: 0, bots: 0, rules: 0 },
-  countdown: 5,
-  /// The rules being edited (null: the host's).
-  draft: null,
-  /// What was picked for everyone, to be saved with them: { theme ('': each
-  /// their own), userskin (whether players may use skins of their own) }.
-  look: {},
-  history: [],
-  /// The last command sent (its answer may come in a window).
-  asked: '',
-  histAt: 0,
-  msgClose: null,
-  msgYes: null,
-};
-
-let renderer = null;
-let mapImage = null;
-
-/// How the monitor is laid out is this viewer's own (kept in this browser).
-const VIEW_STORE = 'vimfps-admin-view';
-/// Most views a page may be set to hold.
-const MAX_PER_PAGE = 64;
-const CYCLES = [0, 5, 10, 20, 30];
-
-function loadView() {
+function keptKey(v) {
   try {
-    const v = JSON.parse(localStorage.getItem(VIEW_STORE) || '{}');
-    if (Number.isInteger(v.perPage) && v.perPage >= 0 && v.perPage <= MAX_PER_PAGE) S.perPage = v.perPage;
-    if (v.order === 'rank' || v.order === 'name') S.order = v.order;
-    if (CYCLES.includes(v.cycle)) S.cycle = v.cycle;
-    if (v.cam === 'auto' || v.cam === 'off') S.cam.mode = v.cam;
-    if (typeof v.showBots === 'boolean') S.showBots = v.showBots;
-  } catch {
-    // No storage: the defaults.
-  }
-}
-
-function saveView() {
-  try {
-    localStorage.setItem(VIEW_STORE, JSON.stringify({ perPage: S.perPage, cycle: S.cycle, showBots: S.showBots, order: S.order, cam: S.cam.mode === 'off' ? 'off' : 'auto' }));
-  } catch {
-    // Not kept: fine for this visit.
-  }
-}
-
-function storeGet() {
-  try {
-    return sessionStorage.getItem(KEY_STORE);
-  } catch {
-    return null;
-  }
-}
-function storeSet(v) {
-  try {
+    if (v === undefined) return sessionStorage.getItem(KEY_STORE);
     if (v) sessionStorage.setItem(KEY_STORE, v);
     else sessionStorage.removeItem(KEY_STORE);
   } catch {
     // Private window: the key is only in memory.
   }
+  return null;
 }
 
-function esc(s) {
-  return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
-}
-
-function fmtTime(s) {
-  const t = Math.max(0, Math.ceil(s));
-  return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}`;
-}
-
-function clamp(v, lo, hi) {
-  return Math.max(lo, Math.min(hi, v));
-}
-
-/// Names in the order a Japanese reader looks them up: kana by 五十音,
-/// letters A–Z (either case), numbers by value (bot-2 before bot-10).
-const byName = new Intl.Collator('ja', { numeric: true, sensitivity: 'base' });
-
-function nameOf(id) {
-  const p = S.state && S.state.players.find((q) => q.id === id);
-  if (p) return p.name;
-  const r = S.roster.get(id);
-  return r ? r.name : `#${id}`;
-}
-
-function gunName(g) {
-  return (GUNS[g] || { name: g || '—' }).name;
-}
-
-function pingClass(ms) {
-  if (ms == null) return '';
-  return ms < 60 ? 'ok' : ms < 150 ? 'mid' : 'bad';
-}
-
-function hpClass(hp) {
-  return hp <= 25 ? 'low' : hp <= 50 ? 'mid' : '';
-}
-
-/// Players on the field (not spectators), ranked.
-function players() {
-  return S.state ? S.state.players.filter((p) => !p.spectator) : [];
-}
-
-/// The bots by their numbers (bot-1, bot-2 ...; not by score: rows stay
-/// put during a match, where the numbers do not change).
-function bots() {
-  return players()
-    .filter((p) => p.bot)
-    .sort((a, b) => byName.compare(a.name, b.name) || a.id - b.id);
-}
-
-// ---------------------------------------------------------------- log on
-
-function signIn(key) {
-  S.key = key;
-  S.refused = false;
+function signIn(k) {
+  key = k;
+  refused = false;
   connect();
 }
 
@@ -197,17 +52,12 @@ function showSignin(error) {
   $('signin-key').focus();
 }
 
-$('signin-form').addEventListener('submit', (e) => {
-  e.preventDefault();
-  const key = $('signin-key').value.trim();
-  if (key) signIn(key);
-});
-
 function signOut() {
-  storeSet(null);
-  S.refused = true;
-  S.key = null;
-  if (S.ws) S.ws.close();
+  keptKey(null);
+  refused = true;
+  key = null;
+  if (ws) ws.close();
+  ws = null;
   S.map = null;
   $('signin-key').value = '';
   showSignin('ログオフしました');
@@ -216,19 +66,22 @@ function signOut() {
 // ---------------------------------------------------------------- connection
 
 function connect() {
-  clearTimeout(S.retry);
+  clearTimeout(retry);
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  let ws;
+  let sock;
   try {
-    ws = new WebSocket(`${proto}//${location.host}/admin/ws`);
+    sock = new WebSocket(`${proto}//${location.host}/admin/ws`);
   } catch (e) {
     showSignin(`接続できません: ${e.message || e}`);
     return;
   }
-  S.ws = ws;
+  ws = sock;
+  asked.length = 0;
+  sent.clear();
   setLink('接続中…', false);
-  ws.onopen = () => ws.send(JSON.stringify({ t: 'hello', key: S.key }));
-  ws.onmessage = (ev) => {
+  sock.onopen = () => sock.send(JSON.stringify({ t: 'hello', key }));
+  sock.onmessage = (ev) => {
+    if (ws !== sock) return;
     let m;
     try {
       m = JSON.parse(ev.data);
@@ -237,28 +90,41 @@ function connect() {
     }
     onMessage(m);
   };
-  ws.onclose = () => {
-    if (S.ws !== ws) return;
-    S.ws = null;
-    if (S.refused) return;
+  sock.onclose = () => {
+    if (ws !== sock) return;
+    ws = null;
+    if (refused) return;
     if (!S.map) {
       showSignin('ホストに接続できません。ホストが動いているか、このページのアドレスを確かめてください');
       return;
     }
-    setLink('切断 · 再接続中…', true);
-    S.retry = setTimeout(connect, 2500);
+    setLink('切断。再接続中…', true);
+    retry = setTimeout(connect, 2500);
   };
 }
 
-function send(msg) {
-  if (S.ws && S.ws.readyState === WebSocket.OPEN) S.ws.send(JSON.stringify(msg));
-  else note('E: ホストにつながっていません', true);
+/// What was asked of the host and not answered yet, in order: it answers
+/// each message once. `quiet`: the page has said it itself; `of`: the
+/// changes it carries (see `expect`); `line`, the command as typed, and
+/// `before`, what it may change.
+const asked = [];
+
+function send(msg, how = {}) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    note('ホストにつながっていません', true);
+    return false;
+  }
+  ws.send(JSON.stringify(msg));
+  asked.push({ ...how, changes: (how.of || []).map((name) => sent.get(name)).filter(Boolean) });
+  return true;
 }
 
+const command = (line, how = {}) => send({ t: 'command', line }, how);
+
 function setLink(text, down) {
-  const el = $('link');
-  el.textContent = text;
-  el.classList.toggle('down', !!down);
+  setText($('link'), text);
+  $('link').hidden = !text;
+  $('link').classList.toggle('down', !!down);
 }
 
 function onMessage(m) {
@@ -270,1977 +136,1837 @@ function onMessage(m) {
       onState(m);
       break;
     case 'admin_reply':
-      if (!m.ok && !S.map) {
-        // The key was refused.
-        S.refused = true;
-        storeSet(null);
-        showSignin(m.text);
-        return;
-      }
-      if (m.text.includes('\n')) showMessage(`:${S.asked}`, m.text);
-      else if (m.text) {
-        note(m.ok ? m.text : `E: ${m.text}`, !m.ok);
-        log(m.text, m.ok ? 'admin' : 'err');
-      }
+      onReply(m);
       break;
     case 'roster':
       S.roster = new Map(m.players.map((p) => [p.id, p]));
       break;
-    case 'pickups':
-      S.pickups = m.list;
-      if (renderer) renderer.setPickups(m.list);
-      break;
-    case 'shot':
-      S.action.set(m.id, performance.now());
-      S.muzzle.set(m.id, performance.now());
-      if (S.cam.director) S.cam.director.note('shot', m.id);
-      if (renderer) renderer.tracer(m.from, m.to, false, m.vel, S.specs && S.specs.gravity);
-      break;
-    case 'shell':
-      S.action.set(m.id, performance.now());
-      if (renderer) renderer.shell(m.from, m.to, m.vel, S.specs && S.specs.gravity);
-      break;
-    case 'explode':
-      if (renderer) renderer.explosion(m.pos);
-      break;
-    case 'hit':
-      S.action.set(m.attacker, performance.now());
-      S.action.set(m.victim, performance.now());
-      // As in the player's own view: a mark when they hit, red edges when
-      // they are hit.
-      if (S.cam.director && m.victim) S.cam.director.note('hit', m.attacker, m.victim);
-      if (m.victim && m.attacker !== m.victim) {
-        flashTile(m.attacker, m.head ? 'hithead' : 'hit', 160);
-        flashTile(m.victim, 'hurt', 350);
-      }
-      break;
     case 'kill': {
-      if (S.cam.director) S.cam.director.note('kill', m.killer, m.victim);
-      const how = m.cause === 'grenade' ? 'グレネード' : m.cause === 'tank' ? '戦車' : m.cause === 'ring' ? 'リングの外' : gunName(m.cause && m.cause.gun);
-      const dist = m.killer !== m.victim && m.dist ? ` · ${Math.round(m.dist)} m` : '';
-      const text =
-        m.killer === m.victim
-          ? `<b>${esc(nameOf(m.victim))}</b> が倒れました (${how})`
-          : `<b>${esc(nameOf(m.killer))}</b> ▶ ${esc(nameOf(m.victim))} · ${how}${m.head ? ' · ヘッドショット' : ''}${dist}`;
-      log(text, 'kill', true);
+      watchMessage(m);
+      const how = m.cause === 'grenade' ? 'グレネード' : m.cause === 'tank' ? '戦車' : m.cause === 'ring' ? 'リングの外' : esc(gunName(m.cause && m.cause.gun));
+      const far = m.killer !== m.victim && m.dist ? ` ${Math.round(m.dist)} m` : '';
+      log(m.killer === m.victim ? `<b>${esc(nameOf(m.victim))}</b> が倒れました <i>${how}</i>` : `<b>${esc(nameOf(m.killer))}</b> が ${esc(nameOf(m.victim))} を倒しました <i>${how}${m.head ? ' 頭' : ''}${far}</i>`, 'kill');
       break;
     }
     case 'chat':
-      log(`<b>${esc(m.name)}</b>: ${esc(m.text)}`, m.from === 0 ? 'admin' : '', true);
+      log(`<b>${esc(m.name)}</b> ${esc(m.text)}`, m.from === 0 ? 'mine' : 'chat');
       break;
     case 'sys':
-      log(m.text, 'sys');
+      log(esc(m.text), 'sys');
       break;
     case 'match_end':
-      log(`試合終了 · 1 位 ${esc(m.ranking[0] ? m.ranking[0].name : '—')}`, 'admin', true);
+      log(m.ranking[0] ? `試合が終わりました。1 位は <b>${esc(m.ranking[0].name)}</b> (${m.ranking[0].kills} キル)` : '試合が終わりました', 'mine');
       break;
     default:
+      watchMessage(m);
       break;
   }
 }
 
-async function onWelcome(m) {
-  storeSet(S.key);
+function onReply(m) {
+  if (!m.ok && !S.map) {
+    // The key was refused.
+    refused = true;
+    keptKey(null);
+    showSignin(m.text);
+    return;
+  }
+  const how = asked.shift() || {};
+  for (const c of how.changes || []) c.answered = true;
+  if (m.ok && how.before) typed = { before: how.before, text: m.text };
+  if (!m.text) return;
+  if (m.text.includes('\n')) tell(`:${how.line || 'status'}`, m.text);
+  else {
+    if (!m.ok || !how.quiet) note(m.text, !m.ok);
+    // The log is of the match (which the host tells everyone of), and of
+    // what was typed.
+    if (!m.ok || how.line) log(esc(m.text), m.ok ? 'mine' : 'err');
+  }
+}
+
+function onWelcome(m) {
+  keptKey(key);
   S.name = m.name;
+  S.server = m.server;
   S.specs = m.specs;
   S.maxBots = m.max_bots || 500;
-  $('signin').hidden = true;
-  $('desk').hidden = false;
-  $('admin-name').textContent = m.name;
-  document.title = `${m.server} の管理 — vim-fps`;
-  setLink(m.version === VERSION ? '接続中' : `ホスト v${m.version} / ページ v${VERSION}`, false);
-  if (document.activeElement === $('signin-key')) $('signin-key').blur();
-  const fresh = !S.map || S.map.seed !== m.map.seed;
-  S.map = m.map;
-  if (fresh) {
-    S.world = new World(m.map);
-    S.cam.director = null;
-  }
-  S.server = m.server;
-  if (fresh) {
-    mapImage = null;
-    await buildRenderer();
-  }
-  setFocus(S.focus);
-  layoutTiles(true);
+  S.join = joinUrls(m);
+  setText($('stage-title'), `${m.server}${/[\x21-\x7e]$/.test(m.server) ? ' ' : ''}の管理`);
+  setLink(m.version === VERSION ? '' : `ホストは v${m.version}、このページは v${VERSION}`, false);
+  if (!S.map || S.map.seed !== m.map.seed) takeMap(m.map);
+  renderJoin();
 }
 
-async function buildRenderer() {
-  if (!renderer) {
-    try {
-      const { Renderer } = await import('./render.js');
-      const settings = { get: (k) => ({ nameplates: true, hpbars: true, cardboard: true, uianim: false })[k] };
-      renderer = new Renderer($('gl'), settings);
-      // (The canvas covers the monitor, not the window.)
-      new ResizeObserver(() => {
-        renderer.resize();
-        layoutTiles(true);
-      }).observe($('screens'));
-    } catch (e) {
-      note(`E: 視点の表示 (WebGL) を開始できません: ${e.message || e}`, true);
-      renderer = null;
-    }
-  }
-  if (renderer) {
-    renderer.buildMap(S.map);
-    renderer.setPickups(S.pickups);
-  }
+/// The addresses to join at: those the host knows, and the one this page
+/// itself came by when it is another (a forwarded port).
+function joinUrls(m) {
+  const known = m.join || [];
+  const here = /^(localhost|127\.|\[::1\])/.test(location.hostname) ? null : m.join_here !== undefined ? m.join_here && location.origin + m.join_here : `${location.origin}/`;
+  const urls = known.filter((j) => j.reach !== 'local');
+  if (here && !known.some((j) => j.url === here)) urls.push({ reach: 'page', url: here, qr: [] });
+  return urls.length ? urls : known;
 }
-
-// ---------------------------------------------------------------- state
-
-const PHASE_NAMES = { lobby: '待機中', countdown: 'まもなく開始', live: '試合中', results: '結果' };
 
 function onState(st) {
   const prev = S.state;
   S.state = st;
+  // The state after an answer has the change in it.
+  for (const [name, c] of sent) if (c.answered || performance.now() - c.at > 5000) sent.delete(name);
+  if ($('desk').hidden) {
+    // Now there is something to work with.
+    $('signin').hidden = true;
+    $('desk').hidden = false;
+    goTab(st.phase === 'lobby' || st.phase === 'countdown' ? 'setup' : 'watch', true);
+  }
   document.body.dataset.phase = st.phase;
-  $('phase-name').textContent = PHASE_NAMES[st.phase] || st.phase;
-  const clock =
-    st.phase === 'countdown'
-      ? `${st.countdown ?? 0} 秒`
-      : st.phase === 'results'
-        ? fmtTime(st.intermission ?? 0)
-        : st.phase === 'lobby'
-          ? fmtTime(st.next.time_limit * 60)
-          : fmtTime(st.left);
-  $('phase-clock').textContent = clock;
-  $('phase-clock').classList.toggle('low', st.phase === 'live' && st.left <= 60);
-  $('clock').textContent = `${PHASE_NAMES[st.phase]} ${clock}`;
-
-  // Smoothing starts from the first position seen (and from a respawn).
-  for (const p of st.players) {
-    const was = prev && prev.players.find((q) => q.id === p.id);
-    if (!S.view.has(p.id) || (was && !was.alive && p.alive)) S.view.set(p.id, { x: p.x, y: p.y, z: p.z, yaw: p.yaw, pitch: p.pitch });
-  }
-  for (const id of [...S.view.keys()]) if (!st.players.some((p) => p.id === id)) S.view.delete(id);
-  if (S.sel != null && S.sel !== CAM && !players().some((p) => p.id === S.sel)) S.sel = null;
-
+  if (!prev || prev.phase !== st.phase) onPhase(st.phase, prev && prev.phase);
+  if (S.sel != null && S.sel !== CAM && S.sel !== MAP && S.sel !== 'bots' && !person(S.sel)) S.sel = null;
+  if (typed) rememberTyped();
+  watchState(st, prev);
   renderAll();
-  if (renderer) {
-    renderer.setGrenades(st.grenades);
-    renderer.setRing(st.ring);
-  }
+}
+
+/// The page goes with the match: setting up while people gather, watching
+/// once it is on. Not away from what is being typed, nor from a monitor
+/// that fills the screen (a room may be looking at it).
+function onPhase(now, was) {
+  if (!was) return;
+  if (now === 'live') log('試合が始まりました', 'mine');
+  if (now === 'lobby' && was !== 'countdown') log('待機に戻りました', 'mine');
+  if (S.max || (typing() && $('setup').contains(document.activeElement))) return;
+  else if (now === 'live' && was !== 'results') goTab('watch');
+  else if (now === 'lobby') goTab('setup');
 }
 
 function renderAll() {
   if (!S.state) return;
   renderMatch();
-  renderRank();
-  renderBots();
-  renderRules();
-  layoutTiles(false);
+  for (const r of made) r.render();
+  renderCaptions();
+  renderPeople();
+  renderHints();
 }
 
-function rulesText(s) {
-  if (!s) return '';
-  return `${s.time_limit} 分 · ${s.respawn ? `${s.frag_limit} キル先取` : '復活なし'} · 強さ ${s.bot_skill} · リング${s.ring ? 'あり' : 'なし'} · 戦車${s.tanks ? 'あり' : 'なし'}`;
-}
+// ---------------------------------------------------------------- changes
 
-/// Waiting or counting down: the rules edited are those of the match
-/// about to start (they apply at once). During a match and its results:
-/// the next one's.
-function prematch() {
-  return !!S.state && (S.state.phase === 'lobby' || S.state.phase === 'countdown');
-}
+/// What was changed here and has not come back in a state yet: name ->
+/// { value, at, answered }. The page shows it at once.
+const sent = new Map();
 
-const ORDER_NAMES = { strong: '強い順', weak: '弱い順', random: 'ランダム' };
-const ORDERS = ['strong', 'weak', 'random'];
+const current = (name, host) => (sent.has(name) ? sent.get(name).value : host);
+const expect = (name, value) => sent.set(name, { value, at: performance.now(), answered: false });
 
-// ---------------------------------------------------------------- list windows
-
-/// Draws rows into a list (only when something changed, so a click is
-/// never lost to a redraw). Row: {label, sub, val, ok, danger, dirty}, and
-/// `long` for a value that may take several lines.
-function renderList(ol, rows, cur) {
-  const key = JSON.stringify([rows.map((r) => [r.label, r.sub, r.val, r.ok, r.danger, r.dirty, r.sep]), cur]);
-  if (ol._key === key) return;
-  ol._key = key;
-  ol.innerHTML = '';
-  rows.forEach((r, i) => {
-    const li = document.createElement('li');
-    li.className = [i === cur ? 'sel' : '', r.ok === false ? 'disabled' : '', r.danger ? 'danger' : '', r.dirty ? 'dirty' : '', r.sep ? 'sep' : '', r.long ? 'long' : ''].join(' ');
-    li.innerHTML = `${esc(r.label)}${r.sub ? `<span class="sub">${esc(r.sub)}</span>` : ''}${
-      r.val != null ? `<span class="val">${r.adj ? '<a data-d="-1">◀</a>' : ''}${esc(r.val)}${r.adj ? '<a data-d="1">▶</a>' : ''}</span>` : ''
-    }`;
-    li.dataset.i = i;
-    ol.appendChild(li);
-  });
-  // A list that scrolls (hundreds of bots) keeps the cursor in sight.
-  const sel = ol.children[cur];
-  if (sel && ol.scrollHeight > ol.clientHeight) {
-    if (sel.offsetTop < ol.scrollTop) ol.scrollTop = sel.offsetTop;
-    else if (sel.offsetTop + sel.offsetHeight > ol.scrollTop + ol.clientHeight) ol.scrollTop = sel.offsetTop + sel.offsetHeight - ol.clientHeight;
-  }
-}
-
-// 2: the match
-
-function matchRows() {
-  const st = S.state;
-  const ph = st ? st.phase : 'none';
-  return [
-    {
-      label: ph === 'countdown' ? `開始まで ${st.countdown ?? 0} 秒` : ph === 'live' ? '試合中' : '試合を開始',
-      val: `秒読み ${S.countdown} 秒`,
-      ok: ph === 'lobby' || ph === 'results',
-      adj: (d) => {
-        S.countdown = clamp(S.countdown + d, 0, 60);
-        renderMatch();
-      },
-      run: () => send({ t: 'start', countdown: S.countdown }),
-    },
-    { label: '開始を取り消す', ok: ph === 'countdown', run: () => send({ t: 'cancel' }) },
-    { label: '試合を終了', sub: '結果を出して待機へ', ok: ph === 'live', danger: true, run: () => ask('試合を終了して結果を出しますか？', () => send({ t: 'end' })) },
-    {
-      label: '待機に戻す',
-      sub: '結果なし',
-      ok: ph !== 'lobby' && ph !== 'none',
-      danger: true,
-      run: () => (ph === 'live' ? ask('結果を出さずに試合を中止して、待機に戻しますか？', () => send({ t: 'lobby' })) : send({ t: 'lobby' })),
-    },
-    {
-      label: '結果のあと次の試合へ',
-      val: st && st.auto ? '自動で始める' : '管理者が始める',
-      ok: !!st,
-      adj: () => send({ t: 'auto', on: !(st && st.auto) }),
-      run: () => send({ t: 'auto', on: !(st && st.auto) }),
-    },
-  ];
-}
-
-function renderMatch() {
-  renderList($('match-list'), matchRows(), S.cur.match);
-}
-
-// 4: ranking
-
-function renderRank() {
-  const body = $('ranking').querySelector('tbody');
-  const rows = players();
-  const st = S.state;
-  const key = JSON.stringify([rows.map((p) => [p.id, p.name, p.alive, Math.round(p.hp), p.kills, p.deaths, p.ping, p.out]), S.sel]);
-  if (body._key !== key) {
-    body._key = key;
-    body.innerHTML = '';
-    rows.forEach((p, i) => {
-      const tr = document.createElement('tr');
-      tr.className = [!p.alive ? 'dead' : '', p.bot ? 'bot' : '', p.id === S.sel ? 'sel' : ''].join(' ');
-      const hp = p.alive ? Math.max(0, Math.round(p.hp)) : !st.settings.respawn && p.out ? '敗退' : '—';
-      const ping = p.bot ? `強さ ${p.level ?? ''}` : p.ping != null ? `${p.ping} ms` : '—';
-      tr.innerHTML = `<td>${i + 1}</td><td class="name" title="#${p.id}">${esc(p.name)}</td><td>${hp}</td><td>${p.kills}</td><td>${p.deaths}</td><td class="ping ${pingClass(p.ping)}">${ping}</td>`;
-      tr.dataset.id = p.id;
-      body.appendChild(tr);
-    });
-    if (!rows.length) body.innerHTML = '<tr><td colspan="6">まだ誰も参加していません</td></tr>';
-  }
-  const w = st.players.filter((p) => p.spectator);
-  $('watchers').textContent = w.length ? `観戦: ${w.map((p) => p.name).join('、')}` : '';
-}
-
-// 5: bots
-
-/// Values sent but not yet back in a state (keys pressed quickly in a
-/// row build on them): 'bots' -> count, bot id -> level.
-const pending = new Map();
-
-function pendingOr(key, host) {
-  const v = pending.get(key);
-  if (v == null) return host;
-  if (v.value === host || performance.now() - v.at > 1500) {
-    pending.delete(key);
-    return host;
-  }
-  return v.value;
-}
-
-function sendPending(key, value, msg) {
-  pending.set(key, { value, at: performance.now() });
-  send(msg);
-  renderBots();
-}
-
-/// How many bots of each skill: [skill 1, ..., skill 5].
-function botMix() {
-  const st = S.state;
-  if (st && Array.isArray(st.bot_mix) && st.bot_mix.length === 5) return st.bot_mix;
-  const mix = [0, 0, 0, 0, 0];
-  for (const b of bots()) mix[(b.level || 3) - 1] += 1;
-  return mix;
-}
-
-function botRows() {
-  const st = S.state;
-  const max = S.maxBots || 500;
-  const host = botMix();
-  const mix = JSON.parse(pendingOr('mix', JSON.stringify(host)));
-  const total = mix.reduce((a, n) => a + n, 0);
-  const skill = st ? st.settings.bot_skill : 3;
-  const setMix = (lv, n) => {
-    const next = mix.slice();
-    next[lv - 1] = Math.max(0, n);
-    const sum = next.reduce((a, v) => a + v, 0);
-    if (sum > max) next[lv - 1] -= sum - max;
-    if (next[lv - 1] === mix[lv - 1]) return;
-    pending.delete('bots');
-    sendPending('mix', JSON.stringify(next), { t: 'bot_mix', counts: next });
-  };
-  const rows = [];
-  // Strongest first, as the counts are usually thought of.
-  for (let lv = 5; lv >= 1; lv--) {
-    rows.push({
-      label: `強さ ${lv}`,
-      sub: SKILL_NAMES[lv - 1],
-      val: `${mix[lv - 1]} 体`,
-      adj: (d) => setMix(lv, mix[lv - 1] + d),
-      group: true,
-    });
-  }
-  const n = pending.has('mix') ? total : pendingOr('bots', total);
-  rows.push({
-    label: '合計',
-    sub: n > 150 ? '多いとホストが追いつかず試合が遅くなります' : `増やすと強さ ${skill} (全体) で加わります`,
-    val: `${n} 体`,
-    adj: (d) => {
-      pending.delete('mix');
-      sendPending('bots', clamp(n + d, 0, max), { t: 'bots', n: clamp(n + d, 0, max) });
-    },
-    sep: true,
-  });
-  const order = st ? st.bot_order || 'strong' : 'strong';
-  rows.push({
-    label: '番号の振り方',
-    sub: prematch() ? '' : '次の試合の開始時に振り直します',
-    val: ORDER_NAMES[order],
-    adj: (d) => send({ t: 'bot_order', order: ORDERS[(ORDERS.indexOf(order) + (d > 0 ? 1 : 2)) % 3] }),
-    run: () => send({ t: 'bot_order', order: ORDERS[(ORDERS.indexOf(order) + 1) % 3] }),
-  });
-  const list = bots();
-  list.forEach((b, i) => {
-    const l = pendingOr(b.id, b.level || 3);
-    const set = (v) => sendPending(b.id, v, { t: 'bot_level', id: b.id, level: v });
-    rows.push({
-      label: b.name,
-      sub: b.own_level ? '' : '全体の設定',
-      val: `${l} ${SKILL_NAMES[l - 1]}`,
-      adj: (d) => set(clamp(l + Math.sign(d) * Math.min(4, Math.abs(d)), 1, 5)),
-      reset: () => send({ t: 'bot_level', id: b.id, level: null }),
-      id: b.id,
-      sep: i === 0,
-    });
-  });
-  if (!list.length) rows.push({ label: 'bot はいません (強さの行で h / l)', ok: false, sep: true });
-  return rows;
-}
-
-function renderBots() {
-  const rows = botRows();
-  S.cur.bots = clamp(S.cur.bots, 0, rows.length - 1);
-  renderList($('bot-list'), rows, S.cur.bots);
-}
-
-// 6: rules of the match about to start (or of the next one)
-
-function rules() {
-  return S.draft || (S.state ? S.state.next : null);
-}
-
-function editRule(fn) {
-  const base = rules();
-  if (!base) return;
-  S.draft = { ...base };
-  fn(S.draft);
-  renderRules();
-}
-
-/// Whether there is anything to save.
-const edited = () => !!S.draft || Object.keys(S.look).length > 0;
-
-/// The settings everyone has from the host (`set theme=95 fov=90` in its
-/// terminal): the look to pick here, the others by the command. Not of a
-/// host that does not know of them.
-function sharedRows() {
-  const { shared } = S.state;
-  if (!shared) return [];
-  const isLook = (w) => w.startsWith('theme=') || w === 'nouserskin';
-  const now = { theme: (shared.find((w) => w.startsWith('theme=')) || '').slice(6), userskin: !shared.includes('nouserskin') };
-  const pick = { ...now, ...S.look };
-  const set = (k, v) => {
-    const { [k]: _, ...rest } = S.look;
-    S.look = v === now[k] ? rest : { ...rest, [k]: v };
-    renderRules();
-  };
-  const names = ['', ...THEMES.map((t) => t.name)];
-  const theme = THEMES.find((t) => t.name === pick.theme);
-  return [
-    {
-      label: '全員のテーマ',
-      val: theme ? theme.title : pick.theme || 'それぞれの設定',
-      dirty: 'theme' in S.look,
-      sep: true,
-      adj: (d) => set('theme', names[(((names.indexOf(pick.theme) + d) % names.length) + names.length) % names.length]),
-    },
-    {
-      label: '各自のスキン',
-      val: pick.theme ? '使わない (テーマと一緒)' : pick.userskin ? '使える' : '使わない',
-      dirty: 'userskin' in S.look,
-      ok: !pick.theme,
-      adj: () => set('userskin', !pick.userskin),
-      toggle: true,
-    },
-    { label: '全員のほかの設定…', val: shared.filter((w) => !isLook(w)).join(' ') || 'なし', long: true, run: () => openCommand('set ') },
-  ];
-}
-
-/// ... and the command that puts what was picked there into force.
-function lookCommand({ theme, userskin }) {
-  const words = [theme != null && (theme ? `theme=${theme}` : 'theme&'), userskin != null && (userskin ? 'userskin&' : 'nouserskin')];
-  return `set ${words.filter(Boolean).join(' ')}`;
-}
-
-function ruleRows() {
-  const r = rules();
-  if (!r) return [];
-  const host = S.state.next;
-  const dirty = (k) => !!S.draft && S.draft[k] !== host[k];
-  const yes = (v) => (v ? 'あり' : 'なし');
-  return [
-    { label: '時間', val: `${r.time_limit} 分`, dirty: dirty('time_limit'), adj: (d) => editRule((s) => (s.time_limit = clamp(Math.round(s.time_limit) + d, 1, 120))) },
-    {
-      label: '終了キル数',
-      val: r.respawn ? `${r.frag_limit} キル` : '— (復活なし)',
-      ok: r.respawn,
-      dirty: dirty('frag_limit'),
-      adj: (d) => editRule((s) => (s.frag_limit = clamp(s.frag_limit + d, 1, 999))),
-    },
-    { label: 'bot の強さ (全体)', val: `${r.bot_skill} ${SKILL_NAMES[r.bot_skill - 1]}`, dirty: dirty('bot_skill'), adj: (d) => editRule((s) => (s.bot_skill = clamp(s.bot_skill + Math.sign(d), 1, 5))) },
-    { label: '復活', val: r.respawn ? 'あり' : 'なし (最後の 1 人が勝ち)', dirty: dirty('respawn'), adj: () => editRule((s) => (s.respawn = !s.respawn)), toggle: true },
-    { label: 'リング', val: yes(r.ring), dirty: dirty('ring'), adj: () => editRule((s) => (s.ring = !s.ring)), toggle: true },
-    { label: '戦車', val: yes(r.tanks), dirty: dirty('tanks'), adj: () => editRule((s) => (s.tanks = !s.tanks)), toggle: true },
-    ...sharedRows(),
-    { label: edited() ? '保存する (:w)' : '保存済み', ok: edited(), run: saveRules },
-  ];
-}
-
-function renderRules() {
-  const rows = ruleRows();
-  S.cur.rules = clamp(S.cur.rules, 0, Math.max(0, rows.length - 1));
-  renderList($('rules-list'), rows, S.cur.rules);
-  const st = S.state;
-  if (!st) return;
-  const now = prematch();
-  setText($('rules-title'), now ? 'この試合のルール' : '次の試合のルール');
-  $('rules-note').textContent = edited()
-    ? `変更があります: Enter (保存の行) か :w で保存 · u で元に戻す${S.draft && now ? ' · 保存するとこれから始まる試合にすぐ反映' : ''}${Object.keys(S.look).length ? ' · テーマとスキンは保存するとすぐ全員に反映' : ''}`
-    : now
-      ? st.phase === 'countdown'
-        ? 'まもなく始まる試合のルールです。秒読み中も変えられます'
-        : '「試合を開始」でこのルールの試合が始まります。変えるとすぐ反映されます'
-      : JSON.stringify({ ...st.next, bots: 0 }) !== JSON.stringify({ ...st.settings, bots: 0 })
-        ? `いまの試合: ${rulesText(st.settings)}`
-        : '変更は次の試合から反映されます';
-}
-
-function setText(el, text) {
-  if (el && el.textContent !== text) el.textContent = text;
-}
-
-/// Saves the rules and the look. When the bots' skill changes and some bots
-/// already there play at another skill, asks whether they take the new one
-/// too.
-function saveRules() {
-  if (!edited() || !S.state) return;
-  const { draft, look } = S;
-  const save = (relevel) => {
-    if (draft) send({ t: 'settings', settings: { ...draft, bots: S.state.next.bots }, relevel });
-    if (Object.keys(look).length) send({ t: 'command', line: lookCommand(look) });
-    if (S.draft === draft) S.draft = null;
-    if (S.look === look) S.look = {};
-    renderRules();
-  };
-  if (!draft || draft.bot_skill === S.state.next.bot_skill) return save(false);
-  if (!bots().some((b) => (b.level || 3) !== draft.bot_skill)) return save(false);
-  const lv = draft.bot_skill;
-  const n = bots().length;
-  ask(
-    `bot の強さ (全体) を ${lv} (${SKILL_NAMES[lv - 1]}) にします。\nすでにいる bot ${n} 体も ${lv} にしますか？\n\nはい: ${n} 体ともすぐ ${lv} にする\nいいえ: いまの強さのまま (これから加わる bot だけ ${lv})`,
-    () => save(true),
-    () => save(false),
+/// Runs `act` once things have been quiet for a moment: a held button is
+/// one change, not twenty.
+const waitingFor = new Map();
+function soon(name, act, ms = 300) {
+  clearTimeout(waitingFor.get(name));
+  waitingFor.set(
+    name,
+    setTimeout(() => {
+      waitingFor.delete(name);
+      act();
+    }, ms),
   );
 }
 
-// ---------------------------------------------------------------- monitor
+const undone = [];
+const done = [];
 
-let tileKey = '';
-const tileEls = new Map();
-let tileCols = 1;
-
-/// Everyone whose view may be on the monitor (bots if asked for), in
-/// ranking order or by name.
-function viewable() {
-  const list = players().filter((p) => S.showBots || !p.bot);
-  if (S.order === 'name') list.sort((a, b) => byName.compare(a.name, b.name) || a.id - b.id);
-  return list;
+/// A change that can be taken back. More of the same within a moment is one
+/// change.
+function remember(name, text, redo, undo) {
+  const now = performance.now();
+  const top = done[done.length - 1];
+  if (top && top.name === name && now - top.at < 1500) Object.assign(top, { redo, at: now });
+  else done.push({ name, redo, undo, at: now });
+  if (done.length > 100) done.shift();
+  undone.length = 0;
+  note(text, false, true);
 }
 
-function setOrder(order) {
-  S.order = order;
-  saveView();
-  note(order === 'name' ? 'タイルの並び: 名前順 (五十音・ABC)' : 'タイルの並び: 順位');
-  layoutTiles(true);
+function takeBack(from, to, way, none) {
+  const c = from.pop();
+  if (!c) return note(none);
+  c.at = 0;
+  c[way]();
+  to.push(c);
+  for (const r of made) r.render();
+  return note(way === 'undo' ? '元に戻しました。Ctrl-r でやり直せます' : 'やり直しました');
 }
+const undo = () => takeBack(done, undone, 'undo', '元に戻すものはありません');
+const redo = () => takeBack(undone, done, 'redo', 'やり直すものはありません');
 
-/// A view is not drawn narrower than this when the number is automatic:
-/// past it, the rest go onto pages.
-const MIN_TILE = 240;
-/// Title bar and status bar of a tile (px).
-const TILE_BARS = 20 + 22 + 2;
-const TILE_GAP = 6;
-
-/// The largest tiles that fit `n` of them in W × H: {cols, w}.
-function bestGrid(n, W, H) {
-  let best = { cols: 1, w: 0 };
-  for (let cols = 1; cols <= n; cols++) {
-    const rows = Math.ceil(n / cols);
-    let w = (W - TILE_GAP * (cols - 1)) / cols;
-    const h = w * (9 / 16) + TILE_BARS;
-    if (h * rows + TILE_GAP * (rows - 1) > H) w = ((H - TILE_GAP * (rows - 1)) / rows - TILE_BARS) * (16 / 9);
-    if (w > best.w) best = { cols, w };
-  }
-  return best;
-}
-
-let autoKey = '';
-let autoPer = 0;
-
-/// Automatic: everyone, while all of them fit at least MIN_TILE wide;
-/// otherwise as many as fill the screen at that size, row after full row
-/// (whatever the number: 15, 28, 42 ...). 0: everyone.
-function autoPerPage() {
-  const box = $('tiles');
-  const W = Math.max(1, box.clientWidth - 12);
-  const H = Math.max(1, box.clientHeight - 12);
-  const cam = camOn() ? 1 : 0;
-  const n = viewable().length;
-  const key = `${W}x${H}:${cam}:${n}`;
-  if (key === autoKey) return autoPer;
-  autoKey = key;
-  const min = Math.min(MIN_TILE, W);
-  if (bestGrid(n + cam, W, H).w >= min - 0.5) {
-    autoPer = 0;
-    return 0;
-  }
-  const cols = Math.max(1, Math.floor((W + TILE_GAP) / (min + TILE_GAP)));
-  const w = (W - TILE_GAP * (cols - 1)) / cols;
-  const rows = Math.max(1, Math.floor((H + TILE_GAP) / (w * (9 / 16) + TILE_BARS + TILE_GAP)));
-  autoPer = Math.max(1, cols * rows - cam);
-  return autoPer;
-}
-
-/// Views a page holds: the chosen number, or as many as fit (automatic).
-/// 0: all of them.
-function perPage() {
-  if (S.perPage > 0) return S.perPage;
-  return autoPerPage();
-}
-
-function pageCount() {
-  const per = perPage();
-  return per > 0 ? Math.max(1, Math.ceil(viewable().length / per)) : 1;
-}
-
-/// The camera tile's id (players' tiles go by their numbers).
-const CAM = 'cam';
-
-function camOn() {
-  return S.cam.mode !== 'off';
-}
-
-/// The tiles on the monitor now: the camera (when on), then one page of
-/// players.
-function tileIds() {
-  if (S.solo === CAM) return [CAM];
-  const ps = shown().map((p) => p.id);
-  return S.solo == null && camOn() ? [CAM, ...ps] : ps;
-}
-
-/// Whose views are on the monitor now (one page of them).
-function shown() {
-  const all = viewable();
-  if (S.solo === CAM) return [];
-  if (S.solo != null) return all.filter((p) => p.id === S.solo);
-  const per = perPage();
-  if (per <= 0) return all;
-  S.page = clamp(S.page, 0, pageCount() - 1);
-  return all.slice(S.page * per, (S.page + 1) * per);
-}
-
-/// More or fewer views at once (`+` / `-`), or sized to fit (`=`).
-function setPerPage(v) {
-  const sel = S.sel;
-  S.perPage = v;
-  S.page = 0;
-  if (sel != null && v > 0) {
-    const i = viewable().findIndex((p) => p.id === sel);
-    if (i >= 0) S.page = Math.floor(i / v);
-  }
-  saveView();
-  note(v > 0 ? `表示数: ${v}` : '表示数: 自動 (画面に入るだけ)');
-  layoutTiles(true);
-}
-
-/// One more or fewer at a time, any number (from automatic: from what it
-/// shows now).
-function stepPerPage(d) {
-  const now = S.perPage > 0 ? S.perPage : perPage() || viewable().length;
-  const v = now + d;
-  setPerPage(v < 1 ? 0 : Math.min(MAX_PER_PAGE, v));
-}
-
-function turnPage(d) {
-  const n = pageCount();
-  if (n <= 1) {
-    note('ページは 1 つだけです (表示数を減らすとページに分かれます)');
-    return;
-  }
-  S.page = (((S.page + d) % n) + n) % n;
-  S.cycleAt = performance.now() + S.cycle * 1000;
-  layoutTiles(true);
-}
-
-function stepCycle(d) {
-  const i = CYCLES.indexOf(S.cycle);
-  S.cycle = CYCLES[clamp((i < 0 ? 0 : i) + d, 0, CYCLES.length - 1)];
-  S.cycleAt = performance.now() + S.cycle * 1000;
-  saveView();
-  renderMonitorBar();
-}
-
-function setShowBots(on) {
-  S.showBots = on;
-  saveView();
-  layoutTiles(true);
-}
-
-/// The toolbar over the monitor (◀ ▶ work with a click or a tap).
-function renderMonitorBar() {
-  const bar = $('monitor-bar');
-  const n = viewable().length;
-  const pages = pageCount();
-  const auto = S.perPage > 0 ? 0 : perPage();
-  const items = [
-    ['per', '表示数', S.perPage > 0 ? `${S.perPage}` : auto > 0 ? `自動 (${auto} ずつ)` : `自動 (${n})`, false],
-    ['sort', '並び', S.order === 'name' ? '名前順' : '順位', false],
-    ['page', 'ページ', S.solo != null ? '1 人' : `${S.page + 1} / ${pages}`, pages <= 1 || S.solo != null],
-    ['cycle', '巡回', S.cycle > 0 ? `${S.cycle} 秒ごと` : 'しない', pages <= 1],
-    ['bots', 'bot', S.showBots ? '出す' : '出さない', false],
-    ['cam', 'カメラ', { auto: '自動', free: '手動', off: '出さない' }[S.cam.mode], false],
-  ];
-  const key = JSON.stringify(items);
-  if (bar._key === key) return;
-  bar._key = key;
-  bar.innerHTML = items
-    .map(([k, label, val, off]) => `<span class="${off ? 'off' : ''}" data-k="${k}"><b>${label}</b><a data-d="-1">◀</a><i>${esc(val)}</i><a data-d="1">▶</a></span>`)
-    .join('');
-}
-
-$('monitor-bar').addEventListener('click', (e) => {
-  const a = e.target.closest('a[data-d]');
-  const item = e.target.closest('[data-k]');
-  if (!a || !item) return;
-  const d = Number(a.dataset.d);
-  ({
-    per: () => stepPerPage(d),
-    sort: () => setOrder(S.order === 'name' ? 'rank' : 'name'),
-    page: () => turnPage(d),
-    cycle: () => stepCycle(d),
-    bots: () => setShowBots(!S.showBots),
-    cam: () => stepCam(d),
-  })[item.dataset.k]();
+/// All that is set up, by name, and the way to put some of it back.
+const setup = () => ({
+  ...Object.fromEntries(RULE_KEYS.map((k) => [`rule.${k}`, rule(k)])),
+  ...Object.fromEntries(SHARED.map((k) => [`shared.${k}`, sharedWord(k)])),
+  mix: JSON.stringify(mix()),
+  auto: auto(),
+  order: order(),
 });
 
-/// Lays the tiles out so all of them fit, each a 16:9 picture with its
-/// title and status bars.
-function layoutTiles(force) {
-  if (!S.state) return;
-  const box = $('tiles');
-  const map = S.mode === 'map';
-  box.hidden = map;
-  $('gl').hidden = map;
-  $('bigmap').hidden = !map;
-  if (S.solo != null && S.solo !== CAM && !players().some((p) => p.id === S.solo)) S.solo = null;
-  if (S.solo === CAM && !camOn()) S.solo = null;
-  const ids = tileIds();
-  const pages = pageCount();
-  $('monitor-title').textContent = map
-    ? 'モニター — マップ'
-    : S.solo === CAM
-      ? 'モニター — カメラ'
-      : S.solo != null
-        ? `モニター — ${nameOf(S.solo)} の視点`
-        : `モニター — 視点 (${viewable().length})${pages > 1 ? ` · ${S.page + 1} / ${pages} ページ` : ''}`;
-  renderMonitorBar();
-  if (map) return;
-  const key = JSON.stringify([ids, S.solo, S.mode, S.perPage, perPage()]);
-  if (force || key !== tileKey) {
-    tileKey = key;
-    const W = box.clientWidth - 12;
-    const H = box.clientHeight - 12;
-    const bars = TILE_BARS;
-    // A fixed number of views keeps one size from page to page.
-    const n = S.solo != null ? 1 : Math.max(1, (perPage() > 0 ? perPage() : shown().length) + (camOn() ? 1 : 0));
-    const best = bestGrid(n, W, H);
-    tileCols = best.cols;
-    const w = Math.max(80, Math.floor(best.w));
-    box.style.gridTemplateColumns = `repeat(${best.cols}, ${w}px)`;
-    box.style.gridAutoRows = `${Math.floor(w * (9 / 16)) + bars}px`;
-    for (const [id, el] of tileEls) {
-      if (!ids.includes(id)) {
-        el.remove();
-        tileEls.delete(id);
-      }
-    }
-    for (const id of ids) {
-      let el = tileEls.get(id);
-      if (!el) {
-        el = id === CAM ? camTile() : playerTile(id);
-        tileEls.set(id, el);
-      }
-      box.appendChild(el);
-    }
-    let empty = box.querySelector('.empty');
-    if (!ids.length) {
-      if (!empty) {
-        empty = document.createElement('p');
-        empty.className = 'empty';
-        box.appendChild(empty);
-      }
-      empty.textContent = players().length
-        ? 'bot だけが参加しています。b で bot の視点も出せます'
-        : '参加者が入ると、ここに一人ずつの視点が並びます。参加者は管理者が試合を開始するまで待機します';
-    } else if (empty) empty.remove();
+function putBack(names, all) {
+  const rules = {};
+  for (const name of names) {
+    const [kind, k] = name.split('.');
+    if (kind === 'rule') rules[k] = all[name];
+    else if (kind === 'shared') putShared(k, all[name]);
+    else if (kind === 'mix') putMix(JSON.parse(all[name]));
+    else if (kind === 'auto') putAuto(all[name]);
+    else putOrder(all[name]);
   }
-  updateTiles();
+  if (Object.keys(rules).length) putRules(rules);
 }
 
-function playerTile(id) {
-  const el = document.createElement('div');
-  el.className = 'tile';
-  el.innerHTML =
-    '<div class="ttl"><span></span><em></em></div><div class="pic"><i class="xh"></i><i class="hm">✕</i><div class="over" hidden></div></div>' +
-    '<div class="sbar"><span class="hpp"><span class="xpbar"><div></div></span><b class="hpn"></b></span><span class="kd"></span><span class="ping"></span></div>';
-  el.addEventListener('click', () => {
-    setFocus(0);
-    S.sel = id;
-    toggleSolo(id);
-  });
-  return el;
+/// A line typed at `:` may change any of it. What it has changed is seen in
+/// the state that follows the answer: { before, text }.
+let typed = null;
+
+function rememberTyped() {
+  const { before, text } = typed;
+  typed = null;
+  const after = setup();
+  const names = Object.keys(after).filter((k) => after[k] !== before[k]);
+  if (names.length) remember(`typed ${performance.now()}`, text, () => putBack(names, after), () => putBack(names, before));
 }
 
-/// The camera's tile: the automatic camera (or the hand-moved one), with
-/// both sides of the fight it shows under it.
-function camTile() {
-  const el = document.createElement('div');
-  el.className = 'tile cam';
-  const side = (c) => `<span class="${c}"><b></b><span class="xpbar"><div></div></span><i></i></span>`;
-  el.innerHTML =
-    '<div class="ttl"><span>カメラ</span><em></em></div><div class="pic"><div class="pad"><a data-m="up">▲</a><a data-m="fwd">前</a><a data-m="back">後</a><a data-m="down">▼</a></div></div>' +
-    `<div class="sbar vs">${side('a')}<span class="vsx">vs</span>${side('b')}</div>`;
-  const pic = el.querySelector('.pic');
-  // Drag to look around (the camera goes to hand control); wheel: forward.
-  let drag = null;
-  pic.addEventListener('pointerdown', (e) => {
-    if (e.target.closest('.pad')) return;
-    drag = { x: e.clientX, y: e.clientY, moved: 0 };
-    pic.setPointerCapture(e.pointerId);
+// The rules: of the match about to start, or (during one) of the next.
+
+const RULE_KEYS = ['time_limit', 'frag_limit', 'respawn', 'ring', 'tanks'];
+const rule = (k) => current(`rule.${k}`, S.state ? S.state.next[k] : null);
+
+function putRules(patch) {
+  for (const [k, v] of Object.entries(patch)) expect(`rule.${k}`, v);
+  soon('rules', () => {
+    const settings = { ...S.state.next, bots: mix().reduce((a, n) => a + n, 0) };
+    for (const k of RULE_KEYS) settings[k] = rule(k);
+    send({ t: 'settings', settings, relevel: false }, { quiet: true, of: RULE_KEYS.map((k) => `rule.${k}`) });
   });
-  pic.addEventListener('pointermove', (e) => {
-    if (!drag) return;
-    const dx = e.clientX - drag.x;
-    const dy = e.clientY - drag.y;
-    drag.moved += Math.abs(dx) + Math.abs(dy);
-    drag.x = e.clientX;
-    drag.y = e.clientY;
-    if (drag.moved < 6) return;
-    if (S.cam.mode !== 'free') setCam('free');
-    const f = S.cam.free;
-    f.yaw = wrapAngle(f.yaw - dx * 0.006);
-    f.pitch = clamp(f.pitch - dy * 0.006, -1.5, 1.2);
-  });
-  pic.addEventListener('pointerup', () => {
-    el._dragged = drag && drag.moved >= 6;
-    drag = null;
-  });
-  pic.addEventListener(
-    'wheel',
-    (e) => {
-      e.preventDefault();
-      if (S.cam.mode !== 'free') setCam('free');
-      moveFree(-Math.sign(e.deltaY) * 4, 0, 0);
+}
+
+function setRule(k, v, text) {
+  const was = rule(k);
+  putRules({ [k]: v });
+  remember(`rule.${k}`, text, () => putRules({ [k]: v }), () => putRules({ [k]: was }));
+}
+
+// The bots: how many of each skill.
+
+function mix() {
+  const st = S.state;
+  let host = st && st.bot_mix;
+  if (!host || host.length !== 5) {
+    host = [0, 0, 0, 0, 0];
+    for (const b of bots()) host[(b.level || 3) - 1] += 1;
+  }
+  return JSON.parse(current('mix', JSON.stringify(host)));
+}
+
+function putMix(counts) {
+  expect('mix', JSON.stringify(counts));
+  soon('mix', () => send({ t: 'bot_mix', counts: mix() }, { quiet: true, of: ['mix'] }));
+}
+
+function setMix(counts, text, name = 'mix') {
+  const was = mix();
+  putMix(counts);
+  remember(name, text, () => putMix(counts), () => putMix(was));
+}
+
+function setSkill(level, n) {
+  const counts = mix();
+  const others = counts.reduce((a, c, i) => a + (i === level - 1 ? 0 : c), 0);
+  counts[level - 1] = clamp(n, 0, S.maxBots - others);
+  setMix(counts, `「${SKILLS[level - 1]}」の bot を ${counts[level - 1]} 体にしました`, `mix.${level}`);
+}
+
+const order = () => current('order', (S.state && S.state.bot_order) || 'strong');
+
+function putOrder(v) {
+  expect('order', v);
+  send({ t: 'bot_order', order: v }, { quiet: true, of: ['order'] });
+}
+
+const auto = () => current('auto', !!(S.state && S.state.auto));
+
+function putAuto(v) {
+  expect('auto', v);
+  send({ t: 'auto', on: v }, { quiet: true, of: ['auto'] });
+}
+
+// What everyone's screen has from the host: words of :set (settings.js).
+
+const sharedWord = (k) => current(`shared.${k}`, ((S.state && S.state.shared) || []).find((w) => optionOf(w) === k) || null);
+const shared = () => SHARED.map(sharedWord).filter(Boolean);
+
+function putShared(k, word, ms = 0) {
+  expect(`shared.${k}`, word);
+  soon(`shared.${k}`, () => command(`set ${sharedWord(k) || `${k}&`}`, { quiet: true, of: [`shared.${k}`] }), ms);
+}
+
+function setShared(k, word, text, ms) {
+  const was = sharedWord(k);
+  if (word === was) return;
+  putShared(k, word, ms);
+  remember(`shared.${k}`, text, () => putShared(k, word), () => putShared(k, was));
+}
+
+// ---------------------------------------------------------------- the rows
+
+const YES_NO = [[true, 'あり'], [false, 'なし']];
+
+const rulesDefs = [
+  { id: 'time', label: '時間', kind: 'number', unit: '分', min: 1, max: 120, get: () => rule('time_limit'), set: (v) => setRule('time_limit', v, `時間を ${v} 分にしました`) },
+  {
+    id: 'frags',
+    label: '終了キル数',
+    kind: 'number',
+    unit: 'キル',
+    min: 1,
+    max: 999,
+    get: () => rule('frag_limit'),
+    set: (v) => setRule('frag_limit', v, `${v} キルで終わるようにしました`),
+    off: () => (rule('respawn') === false ? '復活なしでは、最後の 1 人になるまで続きます' : ''),
+  },
+  { id: 'respawn', label: '復活', kind: 'choice', options: YES_NO, get: () => rule('respawn'), set: (v) => setRule('respawn', v, v ? '倒されても復活するようにしました' : '復活なしにしました。最後の 1 人が勝ちです') },
+  { id: 'ring', label: 'リング', kind: 'choice', options: YES_NO, get: () => rule('ring'), set: (v) => setRule('ring', v, `リングを${v ? 'あり' : 'なし'}にしました`) },
+  { id: 'tanks', label: '戦車', kind: 'choice', options: YES_NO, get: () => rule('tanks'), set: (v) => setRule('tanks', v, `戦車を${v ? 'あり' : 'なし'}にしました`) },
+];
+
+const ORDERS = [['strong', '強い順'], ['weak', '弱い順'], ['random', 'ばらばら']];
+const botDefs = [
+  // Strongest first, as the numbers are usually thought of.
+  ...[5, 4, 3, 2, 1].map((level) => ({ id: `bot${level}`, label: SKILLS[level - 1], kind: 'number', unit: '体', min: 0, max: 500, get: () => mix()[level - 1], set: (n) => setSkill(level, n) })),
+  {
+    id: 'order',
+    label: '番号',
+    title: 'bot-1、bot-2 … の振り方。試合中に変えた分は、次の試合から',
+    kind: 'choice',
+    options: ORDERS,
+    get: order,
+    set: (v) => {
+      const was = order();
+      putOrder(v);
+      remember('order', `bot の番号を${ORDERS.find(([o]) => o === v)[1]}に振ります`, () => putOrder(v), () => putOrder(was));
     },
-    { passive: false },
-  );
-  // On a touch screen: held buttons move the hand camera.
-  for (const a of el.querySelectorAll('.pad a')) {
-    const on = (v) => (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      if (v && S.cam.mode !== 'free') setCam('free');
-      if (v) S.cam.held.set(`pad-${a.dataset.m}`, a.dataset.m);
-      else S.cam.held.delete(`pad-${a.dataset.m}`);
-    };
-    a.addEventListener('pointerdown', on(true));
-    a.addEventListener('pointerup', on(false));
-    a.addEventListener('pointerleave', on(false));
-    a.addEventListener('click', (e) => e.stopPropagation());
+  },
+];
+
+const EACH = '各自';
+/// Each their own, on for everyone, or off for everyone.
+const threeWay = (id, label, title) => ({
+  id,
+  label,
+  title: title || OPTIONS[id].desc,
+  kind: 'choice',
+  options: [[null, EACH], [true, 'あり'], [false, 'なし']],
+  get: () => {
+    const w = sharedWord(id);
+    return w == null ? null : !/^no|=off$/.test(w);
+  },
+  set: (v) => setShared(id, v == null ? null : OPTIONS[id].type === 'bool' ? `${v ? '' : 'no'}${id}` : `${id}=${v ? 'on' : 'off'}`, v == null ? `${label}は、それぞれの設定に戻しました` : `全員の${label}を${v ? 'あり' : 'なし'}にしました`),
+});
+const themeNow = () => findTheme((sharedWord('theme') || '').slice(6));
+
+const lookDefs = [
+  {
+    id: 'theme',
+    label: 'テーマ',
+    kind: 'list',
+    text: () => (themeNow() ? themeNow().title : EACH),
+    chips: () => themeNow() && themeNow().chips,
+    get: () => sharedWord('theme'),
+    step: (n) => {
+      const list = [null, ...THEMES];
+      const at = list.indexOf(themeNow());
+      // (Going past one after the other is not for everybody to see.)
+      setTheme(list[(((at + n) % list.length) + list.length) % list.length], 700);
+    },
+    open: () =>
+      pick({
+        title: '全員のテーマ',
+        lead: '参加者全員の画面と効果音が、すぐに変わります。',
+        items: [{ value: null, label: EACH, sub: 'それぞれが選んだテーマのまま' }, ...THEMES.map(themeItem)],
+        value: themeNow() ? themeNow().name : null,
+        done: (v) => setTheme(findTheme(v)),
+      }),
+  },
+  {
+    id: 'userskin',
+    label: '各自のスキン',
+    title: '参加者が自分で入れたスキンと :texture の画像。使わせないと、見た目も効果音もそろいます',
+    kind: 'choice',
+    options: [[true, '使える'], [false, '使わない']],
+    get: () => sharedWord('userskin') !== 'nouserskin' && !themeNow(),
+    set: (v) => setShared('userskin', v ? null : 'nouserskin', v ? '各自のスキンを使えるようにしました' : '各自のスキンを使わないようにしました'),
+    off: () => (themeNow() ? 'テーマをそろえている間は使いません' : ''),
+  },
+  {
+    id: 'fov',
+    label: '視野角',
+    title: OPTIONS.fov.desc,
+    kind: 'number',
+    unit: '度',
+    min: OPTIONS.fov.min,
+    max: OPTIONS.fov.max,
+    none: EACH,
+    from: OPTIONS.fov.def,
+    get: () => (sharedWord('fov') ? Number(sharedWord('fov').slice(4)) : null),
+    set: (v) => setShared('fov', v == null ? null : `fov=${v}`, v == null ? '視野角は、それぞれの設定に戻しました' : `全員の視野角を ${v} 度にしました`, 300),
+  },
+  threeWay('minimap', 'ミニマップ', 'テーマに関係なく、いつも出すか、出さないか'),
+  threeWay('compass', 'コンパス'),
+  threeWay('markers', '敵の印 ▼'),
+  threeWay('nameplates', '頭上の名前'),
+  threeWay('hpbars', '体力ゲージ'),
+  {
+    id: 'more',
+    label: 'ほかの設定',
+    title: '照準の速さなど。:set で、ゲームと同じ書き方',
+    kind: 'button',
+    text: () => {
+      const more = shared().filter((w) => !lookDefs.some((d) => d.id === optionOf(w)));
+      return more.length ? more.join('  ') : '追加…';
+    },
+    run: () => openCommand('set '),
+  },
+];
+
+function setTheme(t, ms) {
+  setShared('theme', t ? `theme=${t.name}` : null, t ? `全員のテーマを「${t.title}」にしました` : 'テーマは、それぞれの設定に戻しました', ms);
+}
+
+const matchDefs = [
+  {
+    id: 'countdown',
+    label: '秒読み',
+    kind: 'number',
+    unit: '秒',
+    min: 0,
+    max: 60,
+    get: () => own.countdown,
+    set: (v) => {
+      const was = own.countdown;
+      keep('countdown', v);
+      remember('countdown', v ? `秒読みを ${v} 秒にしました` : '秒読みなしで始めるようにしました', () => keep('countdown', v), () => keep('countdown', was));
+    },
+  },
+  {
+    id: 'auto',
+    label: '結果のあと',
+    kind: 'choice',
+    options: [[false, '待機に戻る'], [true, '次の試合へ']],
+    get: auto,
+    set: (v) => {
+      const was = auto();
+      putAuto(v);
+      remember('auto', v ? '結果のあと、自動で次の試合を始めます' : '結果のあと、待機に戻ります', () => putAuto(v), () => putAuto(was));
+    },
+  },
+];
+
+/// Every row of the page.
+let made = [];
+
+function makeRows() {
+  made = [
+    ...rows($('rules-rows'), rulesDefs),
+    ...rows($('bots-rows'), botDefs),
+    ...rows($('look-rows'), lookDefs),
+    ...rows($('match-rows'), matchDefs),
+  ];
+}
+
+/// The words over the groups.
+function renderCaptions() {
+  setText($('rules-cap'), waiting() ? 'この試合のルール' : '次の試合のルール');
+  const n = mix().reduce((a, c) => a + c, 0);
+  setText($('bots-cap'), n ? `bot ${n} 体` : 'bot');
+  $('bots-none').hidden = !n;
+  setText($('bots-note'), n > 150 ? '150 体を超えると、ホストが追いつかず試合が遅くなります' : '');
+  $('g-look').classList.toggle('old', !S.state.shared);
+}
+
+// ---------------------------------------------------------------- how to join
+
+const REACH = { internet: 'インターネットから', lan: '同じネットワークから', local: 'このパソコンから', page: 'このページと同じアドレス' };
+let qrOf = 0;
+
+/// `http://192.168.1.5:7777/#pw=abc` without what is after the address: a
+/// password is not for the screen.
+const plainUrl = (url) => url.replace(/\/(#.*)?$/, '');
+
+function renderJoin() {
+  const box = $('join-rows');
+  box.innerHTML = '';
+  $('join-none').hidden = S.join.length > 0;
+  $('join-lead').hidden = !S.join.length;
+  S.join.forEach((j, i) => {
+    const row = document.createElement('div');
+    row.className = 'joinrow stop';
+    row.tabIndex = 0;
+    row._enter = () => copyUrl(i);
+    row.innerHTML = `<span class="reach">${REACH[j.reach] || ''}</span><b class="url">${esc(plainUrl(j.url).replace(/^https?:\/\//, ''))}</b><button type="button" class="xpbtn" tabindex="-1">コピー(<u>y</u>)</button>`;
+    row.querySelector('button').addEventListener('click', () => copyUrl(i));
+    row.addEventListener('focus', () => showQr(i));
+    box.append(row);
+  });
+  setText($('join-pw'), S.join.some(secret) ? '合言葉は、コピーした URL と QR に入っています。' : '');
+  showQr(0);
+}
+
+/// Whether the address has the password in it: then its code is shown only
+/// when asked for (the page may be on a stream).
+const secret = (j) => j.url.includes('#pw=');
+
+function showQr(i) {
+  qrOf = i;
+  const j = S.join[i];
+  const has = !!(j && j.qr && j.qr.length);
+  $('qr').hidden = !has;
+  $('qr').classList.toggle('veiled', has && secret(j));
+  if (has && !secret(j)) paintQr($('qr').querySelector('canvas'), j.qr);
+}
+
+/// A QR code, with the margin that readers want around it.
+function paintQr(canvas, code) {
+  const n = code.length + 8;
+  const px = Math.max(1, Math.floor(1024 / n));
+  canvas.width = canvas.height = n * px;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = '#000';
+  code.forEach((line, y) => {
+    for (let x = 0; x < line.length; x++) if (line[x] === '1') ctx.fillRect((x + 4) * px, (y + 4) * px, px, px);
+  });
+}
+
+async function copyUrl(i = qrOf) {
+  const j = S.join[i];
+  if (!j) return note('参加用の URL は、ホストの端末に出ています');
+  if (await copy(j.url)) return note(`URL をコピーしました: ${plainUrl(j.url)}`);
+  return tell('参加用の URL', j.url);
+}
+
+/// Into the clipboard; on a page that is not secure (http on the network)
+/// the old way, which is still there.
+async function copy(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const el = document.createElement('textarea');
+    el.value = text;
+    el.style.cssText = 'position: fixed; opacity: 0';
+    const back = document.activeElement;
+    document.body.append(el);
+    el.select();
+    const done = document.execCommand('copy');
+    el.remove();
+    if (back) back.focus();
+    return done;
   }
-  el.addEventListener('click', () => {
-    if (el._dragged) {
-      el._dragged = false;
+}
+
+/// The code large enough for a room.
+function bigQr() {
+  const j = S.join[qrOf];
+  if (!j || !j.qr || !j.qr.length) {
+    note('この URL の QR はありません', true);
+    return;
+  }
+  const c = document.createElement('canvas');
+  paintQr(c, j.qr);
+  const url = document.createElement('p');
+  url.className = 'bigurl';
+  url.textContent = plainUrl(j.url).replace(/^https?:\/\//, '');
+  const box = document.createElement('div');
+  box.className = 'bigqr';
+  box.append(c, url);
+  dialog({ title: '参加のしかた', body: box, wide: true, buttons: [{ label: '閉じる', key: 'Enter' }] });
+}
+
+// ---------------------------------------------------------------- the match
+
+const PHASES = { lobby: '待機中', countdown: 'まもなく開始', live: '試合中', results: '結果' };
+
+function renderMatch() {
+  const st = S.state;
+  const ph = st.phase;
+  const now = st.settings;
+  const total = now.time_limit * 60;
+  const [clock, part] = {
+    lobby: [fmtTime(rule('time_limit') * 60), 1],
+    countdown: [`${st.countdown ?? 0}`, (st.countdown ?? 0) / Math.max(1, own.countdown)],
+    live: [fmtTime(st.left), st.left / Math.max(1, total)],
+    results: [`${Math.ceil(st.intermission ?? 0)}`, (st.intermission ?? 0) / 10],
+  }[ph] || ['--:--', 0];
+  setText($('phase-name'), PHASES[ph] || ph);
+  setText($('phase-clock'), clock);
+  $('phase-clock').classList.toggle('low', ph === 'live' && st.left <= 60);
+  $('phase-bar').firstElementChild.style.width = `${clamp(part, 0, 1) * 100}%`;
+  const go = { lobby: '試合を開始', countdown: '開始を取り消す', live: '試合を終える', results: '次の試合を開始' }[ph];
+  setText($('go-text'), go || '');
+  $('go').dataset.does = { countdown: 'cancel', live: 'end' }[ph] || 'start';
+  const people = players().filter((p) => !p.bot).length;
+  setText(
+    $('phase-note'),
+    ph === 'lobby'
+      ? people || bots().length
+        ? ''
+        : 'まだ誰もいません'
+      : ph === 'live'
+        ? `${now.respawn ? `${now.frag_limit} キルで終わり` : '最後の 1 人が勝ち'}${now.ring ? '、リングあり' : ''}`
+        : ph === 'results'
+          ? st.auto
+            ? 'このあと、次の試合が始まります'
+            : 'このあと、待機に戻ります'
+          : '',
+  );
+  $('to-lobby').hidden = ph !== 'results';
+  $('match-rows').classList.toggle('on', ph === 'live' || ph === 'countdown');
+  const solo = watchTitle();
+  document.title = `${PHASES[ph] || ''} ${clock}  ${S.server}`;
+  setText($('max-title'), `${PHASES[ph] || ''} ${clock}${solo ? `  ${solo}` : ''}`);
+}
+
+/// The one large button (S).
+function go() {
+  switch (phase()) {
+    case 'countdown':
+      return send({ t: 'cancel' });
+    case 'live':
+      return askEnd();
+    case 'lobby':
+    case 'results':
+      return send({ t: 'start', countdown: own.countdown });
+    default:
+      return false;
+  }
+}
+
+/// Ways out of a match, as one leaves Windows.
+function askEnd() {
+  const choice = (cls, label, k, what) => ({ cls, label, key: k, run: () => send({ t: what }) });
+  dialog({
+    title: '試合を終える',
+    cls: 'power',
+    text: 'どう終わりますか？',
+    buttons: [choice('stop', '結果を出して終える', 'e', 'end'), choice('wait', '結果を出さずに終える', 'x', 'lobby')],
+    esc: '試合を続ける',
+  });
+}
+
+// ---------------------------------------------------------------- the people
+
+/// Letters of the name looked for (`/`).
+let find = '';
+/// Before a match the bots are one line, unless opened.
+let botsOpen = false;
+
+/// Who is in the list now, in its order: ids, and 'bots' for the line that
+/// stands for all of them.
+function listed() {
+  const has = (p) => !find || p.name.toLowerCase().includes(find.toLowerCase());
+  if (!waiting()) return [...players().filter(has).map((p) => p.id), ...watchers().filter(has).map((p) => p.id)];
+  const people = players().filter((p) => !p.bot && has(p));
+  const others = bots().filter(has).sort((a, b) => byName.compare(a.name, b.name) || a.id - b.id);
+  return [...people.map((p) => p.id), ...watchers().filter(has).map((p) => p.id), ...(others.length && !find ? ['bots'] : []), ...(botsOpen || find ? others.map((p) => p.id) : [])];
+}
+
+const personRows = new Map();
+
+function personRow(id) {
+  let tr = personRows.get(id);
+  if (!tr) {
+    tr = document.createElement('tr');
+    tr.dataset.id = id;
+    tr.setAttribute('role', 'option');
+    tr.innerHTML = '<td class="rank"></td><td class="name"></td><td class="hp"><span class="xpbar"><div></div></span><b></b></td><td class="n k"></td><td class="n d"></td><td class="ping"></td>';
+    personRows.set(id, tr);
+  }
+  return tr;
+}
+
+function renderPeople() {
+  const ids = listed();
+  const body = $('people').tBodies[0];
+  const before = waiting();
+  $('people').classList.toggle('before', before);
+  const ranked = players().map((p) => p.id);
+  ids.forEach((id) => {
+    const tr = personRow(id);
+    const [rank, name, hp, k, d, ping] = tr.children;
+    const picked = id === S.sel;
+    tr.classList.toggle('sel', picked);
+    tr.setAttribute('aria-selected', picked ? 'true' : 'false');
+    if (id === 'bots') {
+      tr.className = `fold${picked ? ' sel' : ''}`;
+      setText(rank, botsOpen ? '−' : '+');
+      setText(name, `bot ${bots().length} 体`);
       return;
     }
-    setFocus(0);
-    S.sel = CAM;
-    toggleSolo(CAM);
-  });
-  return el;
-}
-
-/// One step of the tile cursor (h j k l). Alone on the monitor (Enter),
-/// it goes to the previous / next tile and shows that one alone.
-function moveTile(key) {
-  const back = key === 'h' || key === 'k';
-  if (S.solo != null) {
-    const all = [...(camOn() ? [CAM] : []), ...viewable().map((p) => p.id)];
-    const i = all.indexOf(S.solo);
-    const j = clamp(i + (back ? -1 : 1), 0, all.length - 1);
-    if (all[j] == null || j === i) return;
-    S.solo = all[j];
-    select(all[j]);
-    layoutTiles(true);
-    return;
-  }
-  const ids = tileIds();
-  if (!ids.length) return;
-  const i = ids.indexOf(S.sel);
-  if (i < 0) {
-    select(ids[0]);
-    return;
-  }
-  const cols = Math.max(1, tileCols);
-  const col = i % cols;
-  const row = Math.floor(i / cols);
-  const rows = Math.ceil(ids.length / cols);
-  let j = i;
-  if (key === 'h' && col > 0) j = i - 1;
-  else if (key === 'l' && col < cols - 1 && i + 1 < ids.length) j = i + 1;
-  else if (key === 'k' && row > 0) j = i - cols;
-  else if (key === 'j' && row < rows - 1) j = Math.min(i + cols, ids.length - 1);
-  if (j !== i) {
-    select(ids[j]);
-    return;
-  }
-  // At the edge: the next / previous page, if there is one.
-  const pages = pageCount();
-  if (pages <= 1) return;
-  const forward = key === 'l' || key === 'j';
-  if (forward ? S.page >= pages - 1 : S.page <= 0) return;
-  S.page += forward ? 1 : -1;
-  S.cycleAt = performance.now() + S.cycle * 1000;
-  layoutTiles(true);
-  const next = tileIds();
-  // Same column on the new page (top row going down, bottom row going up).
-  let k;
-  if (key === 'j') k = col;
-  else if (key === 'k') k = (Math.ceil(next.length / cols) - 1) * cols + col;
-  // l: the first player there (the camera's tile is on every page).
-  else k = forward ? (camOn() && next[0] === CAM && next.length > 1 ? 1 : 0) : next.length - 1;
-  select(next[clamp(k, 0, next.length - 1)]);
-}
-
-/// The camera: 'auto', 'free' or 'off'.
-function setCam(mode) {
-  const was = S.cam.mode;
-  S.cam.mode = mode;
-  if (mode === 'free' && was !== 'free' && S.cam.last) S.cam.free = { ...S.cam.last };
-  if (mode === 'auto' && S.cam.director && S.cam.last) {
-    S.cam.director.reset();
-    S.cam.director.start(S.cam.last);
-  }
-  if (mode !== 'free') S.cam.held.clear();
-  saveView();
-  note({ auto: 'カメラ: 自動 (見どころを追う)', free: 'カメラ: 手動 (hjkl 移動・旋回 · K/J 上下 · u/d 見上げる · ドラッグで向き · a で自動)', off: 'カメラを消しました' }[mode]);
-  layoutTiles(true);
-}
-
-function stepCam(d) {
-  const order = ['auto', 'free', 'off'];
-  setCam(order[(order.indexOf(S.cam.mode) + (d > 0 ? 1 : 2)) % 3]);
-}
-
-/// Moves the hand camera: forward, sideways (m), up (m).
-function moveFree(fwd, side, up) {
-  const f = S.cam.free;
-  f.x += -Math.sin(f.yaw) * fwd + Math.cos(f.yaw) * side;
-  f.z += -Math.cos(f.yaw) * fwd - Math.sin(f.yaw) * side;
-  f.y += up;
-  const half = S.map ? S.map.half : 200;
-  f.x = clamp(f.x, -half - 50, half + 50);
-  f.z = clamp(f.z, -half - 50, half + 50);
-  const ground = S.world ? S.world.height(f.x, f.z) : 0;
-  f.y = clamp(f.y, ground + 1.2, 400);
-}
-
-/// The camera this frame.
-function camPose(now, dt) {
-  const c = S.cam;
-  if (c.mode === 'free') {
-    const f = c.free;
-    const ground = S.world ? S.world.height(f.x, f.z) : 0;
-    // Faster the higher it is.
-    const speed = Math.max(12, (f.y - ground) * 0.7) * dt;
-    const h = new Set(c.held.values());
-    moveFree(((h.has('fwd') ? 1 : 0) - (h.has('back') ? 1 : 0)) * speed, ((h.has('right') ? 1 : 0) - (h.has('left') ? 1 : 0)) * speed, ((h.has('up') ? 1 : 0) - (h.has('down') ? 1 : 0)) * speed);
-    f.yaw = wrapAngle(f.yaw + ((h.has('turnl') ? 1 : 0) - (h.has('turnr') ? 1 : 0)) * 1.6 * dt);
-    f.pitch = clamp(f.pitch + ((h.has('tiltu') ? 1 : 0) - (h.has('tiltd') ? 1 : 0)) * 1.0 * dt, -1.5, 1.2);
-    c.out = null;
-    c.last = { ...f, fov: 70 };
-    return c.last;
-  }
-  if (!c.director || c.director.world !== S.world) c.director = new Director(S.world);
-  const live = S.state.phase === 'live' || S.state.phase === 'results';
-  const alive = live
-    ? players()
-        .filter((p) => p.alive && S.view.has(p.id))
-        .map((p) => ({ ...p, ...S.view.get(p.id) }))
-    : [];
-  const out = c.director.update(now / 1000, dt, alive);
-  if (out) {
-    c.out = out;
-    c.last = out.cam;
-    return out.cam;
-  }
-  // Nobody to show: a slow turn high over the middle of the field.
-  c.out = null;
-  const a = (now / 1000) * 0.05;
-  c.last = { x: Math.sin(a) * 150, y: 95, z: Math.cos(a) * 150, yaw: a, pitch: -0.5, fov: 60 };
-  return c.last;
-}
-
-/// The monitor over the whole page (F, or the □ button), and the screen
-/// itself when the browser lets it.
-function setMax(on) {
-  S.max = on;
-  document.body.classList.toggle('maxmon', on);
-  try {
-    if (on && document.fullscreenEnabled && !document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {});
-    if (!on && document.fullscreenElement) document.exitFullscreen().catch(() => {});
-  } catch {
-    // No full screen here: the page is still filled.
-  }
-  setFocus(0);
-  note(on ? 'モニターを全画面にしました (F でもとに戻す)' : 'モニターをもとの大きさに戻しました');
-  layoutTiles(true);
-}
-
-/// A class on a player's tile for a moment (hit mark, being hit).
-function flashTile(id, cls, ms) {
-  const el = tileEls.get(id);
-  if (!el) return;
-  el.classList.add(cls);
-  clearTimeout(el[`_${cls}`]);
-  el[`_${cls}`] = setTimeout(() => el.classList.remove(cls), ms);
-}
-
-function toggleSolo(id) {
-  S.solo = S.solo === id || id == null ? null : id;
-  if (S.solo != null) S.mode = 'tiles';
-  layoutTiles(true);
-}
-
-function updateCamTile() {
-  const el = tileEls.get(CAM);
-  if (!el) return;
-  const c = S.cam;
-  const out = c.out;
-  el.classList.toggle('cur', S.sel === CAM);
-  el.classList.toggle('manual', c.mode === 'free');
-  el.querySelector('.ttl span').textContent = c.mode === 'free' ? 'カメラ — 手動' : 'カメラ — 自動';
-  const who = (id) => (id != null ? S.state.players.find((p) => p.id === id) : null);
-  const a = out ? who(out.subject) : null;
-  const b = out ? who(out.rival) : null;
-  el.querySelector('.ttl em').textContent = a ? `${a.name}${b ? ` vs ${b.name}` : ''}` : c.mode === 'free' ? 'ドラッグで向き · a で自動' : '';
-  const fill = (cls, p) => {
-    const box = el.querySelector(`.sbar .${cls}`);
-    box.hidden = !p;
+    const p = person(id);
     if (!p) return;
-    const hp = p.alive ? Math.max(0, Math.round(p.hp)) : 0;
-    box.querySelector('b').textContent = p.name;
-    const bar = box.querySelector('.xpbar');
-    bar.firstChild.style.width = `${hp}%`;
-    bar.className = `xpbar ${hpClass(hp)}`;
-    box.querySelector('i').textContent = String(hp);
-  };
-  fill('a', a);
-  fill('b', b);
-  el.querySelector('.vsx').hidden = !(a && b);
-}
-
-function updateTiles() {
-  const st = S.state;
-  const now = performance.now();
-  updateCamTile();
-  for (const p of shown()) {
-    const el = tileEls.get(p.id);
-    if (!el) continue;
-    const waiting = st.phase === 'lobby' || st.phase === 'countdown';
-    el.classList.toggle('waiting', waiting);
-    el.classList.toggle('down', waiting || !p.alive);
-    el.classList.toggle('fight', st.phase === 'live' && p.alive && now - (S.action.get(p.id) || -1e9) < 1500);
-    el.classList.toggle('cur', p.id === S.sel);
-    el.classList.toggle('scoped', p.alive && p.ads && p.gun === 'sr' && p.tank == null && st.phase === 'live');
-    el.classList.toggle('aim', p.alive && !!p.ads);
-    el.querySelector('.ttl span').textContent = p.name;
-    el.querySelector('.ttl em').textContent = p.tank != null ? '戦車' : p.alive && p.gun ? `${gunName(p.gun)}${p.zoom === 2 ? ' · スコープ' : p.ads ? ' · 構え' : ''}` : '';
-    const hp = p.alive ? Math.max(0, Math.round(p.hp)) : 0;
-    const bar = el.querySelector('.xpbar');
-    bar.firstChild.style.width = `${hp}%`;
-    bar.className = `xpbar ${hpClass(hp)}`;
-    el.querySelector('.hpn').textContent = String(hp);
-    el.querySelector('.kd').textContent = `${p.kills} / ${p.deaths}`;
-    const ping = el.querySelector('.ping');
-    ping.textContent = p.bot ? `bot ${p.level ?? ''}` : p.ping != null ? `${p.ping} ms` : '— ms';
+    tr.classList.toggle('bot', !!p.bot);
+    tr.classList.toggle('away', p.spectator || (!before && !p.alive));
+    setText(rank, p.spectator || before ? '' : String(ranked.indexOf(id) + 1));
+    setText(name, p.name);
+    const n = p.alive ? Math.max(0, Math.round(p.hp)) : 0;
+    hp.classList.toggle('out', before || p.spectator || !p.alive);
+    hp.firstChild.firstChild.style.width = `${n}%`;
+    hp.firstChild.className = `xpbar ${hpClass(n)}`;
+    setText(hp.lastChild, p.spectator ? '観戦' : before ? '' : p.alive ? String(n) : S.state.settings.respawn ? '復活待ち' : '敗退');
+    setText(k, p.spectator ? '' : String(p.kills));
+    setText(d, p.spectator ? '' : String(p.deaths));
+    setText(ping, p.bot ? SKILLS[current(`level.${p.id}`, p.level || 3) - 1] : p.ping != null ? `${p.ping} ms` : '');
     ping.className = `ping ${pingClass(p.ping)}`;
-    const over = el.querySelector('.over');
-    let text = '';
-    if (waiting) text = st.phase === 'countdown' ? `まもなく開始 · ${st.countdown ?? ''}` : '待機中';
-    else if (st.phase === 'results') text = '試合終了';
-    else if (!p.alive) text = !st.settings.respawn && p.out ? '敗退 (観戦中)' : `倒されました · 復活まで ${Math.ceil(p.respawn)} 秒`;
-    over.hidden = !text;
-    over.textContent = text;
+  });
+  // Only what is out of its place moves.
+  ids.forEach((id, i) => {
+    const tr = personRow(id);
+    if (body.children[i] !== tr) body.insertBefore(tr, body.children[i] || null);
+  });
+  while (body.children.length > ids.length) {
+    personRows.delete(numberOr(body.lastChild.dataset.id));
+    body.lastChild.remove();
   }
+  const people = players().filter((p) => !p.bot).length;
+  const n = watchers().length;
+  setText($('people-title'), `参加者 ${people} 人`);
+  setText($('people-more'), [n && `観戦 ${n} 人`, !before && bots().length && `bot ${bots().length} 体`].filter(Boolean).join('、'));
+  $('people-empty').hidden = ids.length > 0;
+  setText($('people-empty'), find ? `「${find}」に合う人はいません` : '参加した人が、ここに並びます。「参加のしかた」の URL を開いてもらってください');
+  const p = person(S.sel);
+  setText($('who'), p ? p.name : '');
+  $('acts').hidden = !p;
+  if (!p) return;
+  $('a-solo').hidden = before || p.spectator;
+  $('a-watch').hidden = p.bot || p.spectator;
+  $('a-kick').hidden = p.bot;
+  $('a-skill').hidden = !p.bot;
+  if (p.bot) setText($('a-level'), SKILLS[current(`level.${p.id}`, p.level || 3) - 1]);
 }
 
-// ---------------------------------------------------------------- 3D
-
-/// What a player sees: eye position, direction and field of view.
-function eyeOf(p, v) {
-  if (p.tank != null && S.state) {
-    const t = S.state.tanks.find((q) => q.id === p.tank);
-    if (t) return { x: t.x, y: t.y + TANK.eye, z: t.z, yaw: t.aim, pitch: t.pitch, fov: p.zoom === 2 ? TANK.scope : p.zoom === 1 ? TANK.ads : 80 };
-  }
-  const g = GUNS[p.gun] || GUNS.ar;
-  const fov = p.zoom === 2 ? g.scope : p.zoom === 1 ? g.ads : 80;
-  return { x: v.x, y: v.y + eyeHeight(p.sneak), z: v.z, yaw: v.yaw, pitch: v.pitch, fov };
-}
-
-let last = performance.now();
-function frame(now) {
-  const dt = Math.min(0.1, (now - last) / 1000);
-  last = now;
-  const st = S.state;
-  if (st && !$('desk').hidden) {
-    // Ease each drawn position toward the latest (20 updates a second).
-    const k = 1 - Math.exp(-dt * 16);
-    for (const p of st.players) {
-      const v = S.view.get(p.id);
-      if (!v) continue;
-      if (Math.hypot(p.x - v.x, p.z - v.z) > 8) Object.assign(v, { x: p.x, y: p.y, z: p.z });
-      v.x += (p.x - v.x) * k;
-      v.y += (p.y - v.y) * k;
-      v.z += (p.z - v.z) * k;
-      v.yaw = wrapAngle(v.yaw + wrapAngle(p.yaw - v.yaw) * k);
-      v.pitch += (p.pitch - v.pitch) * k;
-    }
-    // Pages turn by themselves when cycling.
-    if (S.cycle > 0 && S.solo == null && S.mode === 'tiles' && pageCount() > 1 && now >= S.cycleAt) {
-      if (S.cycleAt) turnPage(1);
-      S.cycleAt = now + S.cycle * 1000;
-    }
-    if (S.mode === 'tiles' && renderer && S.map) drawTiles(dt);
-    if (S.mode === 'map') drawMap($('bigmap'), true);
-    drawMap($('minimap'), false);
-    if (now - (S.tileTick || 0) > 200) {
-      S.tileTick = now;
-      updateTiles();
-    }
-  }
-  requestAnimationFrame(frame);
-}
-
-function drawTiles(dt) {
-  const st = S.state;
-  for (const p of st.players) {
-    const v = S.view.get(p.id);
-    if (!v || p.spectator) {
-      renderer.hidePlayer(p.id);
-      continue;
-    }
-    renderer.setPlayer(p.id, { ...p, ...v, hp: p.hp }, p.name);
-  }
-  for (const id of [...renderer.players.keys()]) if (!st.players.some((p) => p.id === id && !p.spectator)) renderer.removePlayer(id);
-  renderer.setTanks(st.tanks, S.specs && S.specs.tank_hp, null, (t) => (t.driver != null ? `戦車 · ${nameOf(t.driver)}` : '戦車'));
-  renderer.updateEffects(dt);
-  const r = renderer.renderer;
-  const canvas = $('gl');
-  r.setScissorTest(false);
-  r.setClearColor(0x3a6ea5, 1);
-  r.clear();
-  const base = canvas.getBoundingClientRect();
-  const camEl = tileEls.get(CAM);
-  if (camEl) {
-    const pic = camEl.querySelector('.pic').getBoundingClientRect();
-    const rect = { x: pic.left - base.left, y: pic.top - base.top, w: pic.width, h: pic.height };
-    const cam = camPose(performance.now(), dt);
-    if (rect.w >= 8 && rect.h >= 8) renderer.renderInset({ cam, rect, hide: null });
-  }
-  if (st.phase !== 'live' && st.phase !== 'results') return;
-  for (const p of shown()) {
-    const el = tileEls.get(p.id);
-    const v = S.view.get(p.id);
-    if (!el || !v) continue;
-    const pic = el.querySelector('.pic').getBoundingClientRect();
-    const rect = { x: pic.left - base.left, y: pic.top - base.top, w: pic.width, h: pic.height };
-    if (rect.w < 8 || rect.h < 8) continue;
-    // Their gun in their hands, flashing and kicking when they fire.
-    const since = performance.now() - (S.muzzle.get(p.id) || -1e9);
-    const scope = p.ads && p.gun === 'sr';
-    const vm = { held: p.tank != null ? null : p.gun, ads: p.ads ? 1 : 0, kick: Math.max(0, 0.06 - since * 0.0006), flash: since < 50, hide: !p.alive || p.tank != null || scope };
-    renderer.renderInset({ cam: eyeOf(p, v), rect, hide: p.id, vm });
-  }
-}
-
-// ---------------------------------------------------------------- map
-
-const PLAYER_HUES = [0.0, 0.58, 0.12, 0.33, 0.8, 0.5, 0.05, 0.68, 0.22, 0.9];
-
-/// The field (ground and buildings), drawn once.
-function fieldImage(size) {
-  if (mapImage && mapImage.width === size) return mapImage;
-  const map = S.map;
-  const c = document.createElement('canvas');
-  c.width = c.height = size;
-  const ctx = c.getContext('2d');
-  const k = size / (map.half * 2);
-  const tx = (x) => (x + map.half) * k;
-  ctx.fillStyle = '#6fae4a';
-  ctx.fillRect(0, 0, size, size);
-  const col = { wall: '#d9d0b8', roof: 'rgba(154,90,58,0.55)', rock: '#8b8d90', cover: '#b9a774', crate: '#9c7240', trunk: '#2f7a35', fence: '#555' };
-  for (const s of map.solids) {
-    ctx.fillStyle = col[s.kind] || '#999';
-    ctx.fillRect(tx(s.min.x), tx(s.min.z), Math.max(1.5, (s.max.x - s.min.x) * k), Math.max(1.5, (s.max.z - s.min.z) * k));
-  }
-  mapImage = c;
-  return c;
-}
-
-function drawMap(canvas, big) {
-  const st = S.state;
-  if (!S.map || !st) return;
-  // Square, as large as the box allows, at the screen's pixel density.
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
-  let W;
-  if (big) {
-    const box = canvas.parentElement;
-    W = Math.floor(Math.min(box.clientWidth, box.clientHeight) * dpr);
-    if (canvas.width !== box.clientWidth * dpr || canvas.height !== box.clientHeight * dpr) {
-      canvas.width = box.clientWidth * dpr;
-      canvas.height = box.clientHeight * dpr;
-    }
-  } else W = canvas.width;
-  const ctx = canvas.getContext('2d');
-  const ox = big ? (canvas.width - W) / 2 : 0;
-  const oy = big ? (canvas.height - W) / 2 : 0;
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
-  if (big) {
-    ctx.fillStyle = '#3a6ea5';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-  }
-  ctx.translate(ox, oy);
-  const map = S.map;
-  const k = W / (map.half * 2);
-  const tx = (x) => (x + map.half) * k;
-  ctx.drawImage(fieldImage(big ? Math.max(560, Math.min(2048, W)) : 560), 0, 0, W, W);
-  const u = W / 560; // marks scale with the map
-  const ring = st.ring;
-  if (ring) {
-    ctx.save();
-    ctx.fillStyle = 'rgba(255, 70, 20, 0.22)';
-    ctx.beginPath();
-    ctx.rect(0, 0, W, W);
-    ctx.arc(tx(ring.x), tx(ring.z), ring.r * k, 0, Math.PI * 2, true);
-    ctx.fill('evenodd');
-    ctx.strokeStyle = '#ff4a1a';
-    ctx.lineWidth = 2.5 * u;
-    ctx.beginPath();
-    ctx.arc(tx(ring.x), tx(ring.z), ring.r * k, 0, Math.PI * 2);
-    ctx.stroke();
-    if (ring.t >= 0) {
-      ctx.strokeStyle = '#fff';
-      ctx.lineWidth = 1.5 * u;
-      ctx.setLineDash([6 * u, 5 * u]);
-      ctx.beginPath();
-      ctx.arc(tx(ring.nx), tx(ring.nz), ring.nr * k, 0, Math.PI * 2);
-      ctx.stroke();
-    }
-    ctx.restore();
-  }
-  for (const t of st.tanks) {
-    ctx.save();
-    ctx.translate(tx(t.x), tx(t.z));
-    ctx.rotate(-t.yaw);
-    ctx.fillStyle = t.driver != null ? '#1f3d12' : '#55632f';
-    ctx.strokeStyle = '#000';
-    ctx.lineWidth = 1.5 * u;
-    ctx.fillRect(-5 * u, -6.5 * u, 10 * u, 13 * u);
-    ctx.strokeRect(-5 * u, -6.5 * u, 10 * u, 13 * u);
-    ctx.restore();
-  }
-  const now = performance.now();
-  ctx.font = `600 ${Math.round(12 * u)}px system-ui, sans-serif`;
-  // Waiting: nobody is on the field yet.
-  const onField = st.phase === 'live' || st.phase === 'results' ? players() : [];
-  for (const p of onField) {
-    const v = S.view.get(p.id);
-    if (!v) continue;
-    const x = tx(v.x);
-    const z = tx(v.z);
-    const sel = p.id === S.sel || p.id === S.solo;
-    const hue = (PLAYER_HUES[p.id % PLAYER_HUES.length] * 360).toFixed(0);
-    if (!p.alive) {
-      ctx.strokeStyle = 'rgba(0,0,0,0.55)';
-      ctx.lineWidth = 2 * u;
-      ctx.beginPath();
-      ctx.moveTo(x - 4 * u, z - 4 * u);
-      ctx.lineTo(x + 4 * u, z + 4 * u);
-      ctx.moveTo(x + 4 * u, z - 4 * u);
-      ctx.lineTo(x - 4 * u, z + 4 * u);
-      ctx.stroke();
-      continue;
-    }
-    // Where each one looks: a wedge as wide as their view.
-    const eye = eyeOf(p, v);
-    const half = ((eye.fov / 2) * Math.PI) / 180;
-    const dir = -eye.yaw - Math.PI / 2;
-    const reach = (p.zoom ? 60 : 36) * u;
-    ctx.fillStyle = sel ? 'rgba(242,166,38,0.35)' : `hsla(${hue}, 70%, 55%, 0.22)`;
-    ctx.beginPath();
-    ctx.moveTo(x, z);
-    ctx.arc(x, z, reach, dir - half, dir + half);
-    ctx.closePath();
-    ctx.fill();
-    const firing = now - (S.action.get(p.id) || -1e9) < 1500;
-    ctx.fillStyle = sel ? '#f2a626' : `hsl(${hue}, 65%, 50%)`;
-    ctx.strokeStyle = firing ? '#e5372c' : '#000';
-    ctx.lineWidth = (firing ? 3 : 1.5) * u;
-    ctx.beginPath();
-    ctx.arc(x, z, (sel ? 6 : 4.5) * u, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-    const label = `${p.name} ${Math.round(p.hp)}`;
-    ctx.lineWidth = 3 * u;
-    ctx.strokeStyle = '#000';
-    ctx.fillStyle = '#fff';
-    ctx.strokeText(label, x + 7 * u, z - 6 * u);
-    ctx.fillText(label, x + 7 * u, z - 6 * u);
-  }
-  canvas._map = { ox, oy, k, half: map.half };
-}
-
-/// A click on a map picks the nearest player.
-function mapClick(canvas, e) {
-  const m = canvas._map;
-  if (!m) return;
-  const r = canvas.getBoundingClientRect();
-  const wx = ((e.clientX - r.left) * (canvas.width / r.width) - m.ox) / m.k - m.half;
-  const wz = ((e.clientY - r.top) * (canvas.height / r.height) - m.oy) / m.k - m.half;
-  let best = null;
-  for (const p of players()) {
-    const v = S.view.get(p.id);
-    if (!v) continue;
-    const d = Math.hypot(v.x - wx, v.z - wz);
-    if (d < 12 && (!best || d < best.d)) best = { id: p.id, d };
-  }
-  if (best) select(best.id);
-}
+const numberOr = (v) => (/^\d+$/.test(v) ? Number(v) : v);
 
 function select(id) {
   S.sel = id;
-  renderRank();
+  renderPeople();
   updateTiles();
+  const tr = personRows.get(id);
+  if (tr && tr.isConnected) tr.scrollIntoView({ block: 'nearest' });
+  renderHints();
 }
 
-// ---------------------------------------------------------------- messages
-
-/// The bottom line (Vim's message line).
-function note(text, err = false) {
-  const el = $('showcmd');
-  el.textContent = text;
-  el.style.color = err ? '#ffd2cc' : '';
-  S.noted = true;
+function movePerson(d) {
+  const ids = listed();
+  if (!ids.length) return false;
+  const i = ids.indexOf(S.sel);
+  if (i < 0) {
+    select(ids[d > 0 ? 0 : ids.length - 1]);
+    return true;
+  }
+  const j = clamp(i + d, 0, ids.length - 1);
+  if (j === i) return false;
+  select(ids[j]);
+  return true;
 }
 
-function log(html, cls = '', isHtml = false) {
+function kick() {
+  const p = person(S.sel);
+  if (!p) return note('先に、参加者の表で人を選んでください', true);
+  if (p.bot) return note('bot は、準備の「bot」で数を減らします', true);
+  return dialog({
+    title: '退出させる',
+    text: `${p.name} を退出させますか？\nもう一度参加することはできます。`,
+    buttons: [{ label: '退出させる', key: 'y', run: () => send({ t: 'kick', id: p.id }) }],
+    esc: 'やめる',
+  });
+}
+
+function toWatch() {
+  const p = person(S.sel);
+  if (!p) return note('先に、参加者の表で人を選んでください', true);
+  if (p.bot || p.spectator) return note(p.bot ? 'bot は観戦に回せません' : `${p.name} は、もう観戦しています`, true);
+  return send({ t: 'spectate', id: p.id });
+}
+
+function stepSkill(d) {
+  const p = person(S.sel);
+  if (!p || !p.bot) return;
+  const { id } = p;
+  const was = current(`level.${id}`, p.level || 3);
+  const level = clamp(was + d, 1, 5);
+  if (level === was) return;
+  const put = (v) => {
+    expect(`level.${id}`, v);
+    send({ t: 'bot_level', id, level: v }, { quiet: true, of: [`level.${id}`] });
+  };
+  put(level);
+  remember(`level.${id}`, `${p.name} を「${SKILLS[level - 1]}」にしました`, () => put(level), () => put(was));
+  renderPeople();
+}
+
+/// Their view, alone on the monitor.
+function seePerson() {
+  const p = person(S.sel);
+  if (S.sel === 'bots') {
+    botsOpen = !botsOpen;
+    renderPeople();
+    return;
+  }
+  if (!p || p.spectator) return;
+  if (waiting()) {
+    note('視点は、試合が始まってから見られます');
+    return;
+  }
+  S.solo = null;
+  goTab('watch');
+  toggleSolo(p.id);
+}
+
+function setFind(text) {
+  find = text.trim();
+  renderPeople();
+  const ids = listed();
+  if (find && ids.length && !ids.includes(S.sel)) select(ids[0]);
+}
+
+// ---------------------------------------------------------------- log, messages
+
+/// The line at the bottom: what was just done (with the way back), or what
+/// is wrong. The keys come back after a while.
+let notedUntil = 0;
+function note(text, err = false, back = false) {
+  const el = $('msg');
+  setText($('msg-text'), text);
+  $('msg-undo').hidden = !back;
+  el.classList.toggle('err', err);
+  el.hidden = false;
+  $('hints').hidden = true;
+  notedUntil = performance.now() + (err ? 7000 : 4500);
+}
+
+function clearNote() {
+  notedUntil = 0;
+  $('msg').hidden = true;
+  $('hints').hidden = false;
+}
+
+setInterval(() => notedUntil && performance.now() > notedUntil && clearNote(), 250);
+
+function log(html, cls) {
   const ol = $('log');
+  // (What the host answers here and tells everyone is one thing.)
+  if ([...ol.children].slice(-4).some((q) => q._html === html && performance.now() - q._at < 2000)) return;
   const li = document.createElement('li');
-  if (cls) li.className = cls;
+  li._html = html;
+  li._at = performance.now();
+  li.className = cls;
   const t = new Date();
-  const time = [t.getHours(), t.getMinutes(), t.getSeconds()].map((n) => String(n).padStart(2, '0')).join(':');
-  li.innerHTML = `<time>${time}</time>${isHtml ? html : esc(html)}`;
-  const atEnd = ol.scrollTop + ol.clientHeight >= ol.scrollHeight - 4;
-  ol.appendChild(li);
+  li.innerHTML = `<time>${t.getHours()}:${String(t.getMinutes()).padStart(2, '0')}</time><span>${html}</span>`;
+  const atEnd = ol.scrollTop + ol.clientHeight >= ol.scrollHeight - 24;
+  ol.append(li);
   while (ol.children.length > 300) ol.firstChild.remove();
   if (atEnd) ol.scrollTop = ol.scrollHeight;
 }
 
-/// A message window (Enter / Esc / q closes; j / k scroll).
-function showMessage(title, text) {
-  $('msg-title').textContent = title;
-  $('msg-icon').hidden = true;
-  const body = $('msg-body');
-  body.className = '';
-  body.textContent = text;
-  $('msg-btns').innerHTML = '';
-  addBtn('OK (Enter)', closeMessage, true);
-  $('msgwin').hidden = false;
-  S.msgYes = null;
-  setMode('msg');
+// ---------------------------------------------------------------- windows over the page
+
+/// What is open: { esc(), keys(key) }, or null.
+let over = null;
+let backTo = null;
+
+/// Tab stays in the window that is open.
+const behind = (yes) => ['stage', 'p-match', 'p-people', 'p-log', 'foot'].forEach((id) => ($(id).inert = yes));
+
+function openOver(el, handlers) {
+  if (!over) backTo = document.activeElement && document.activeElement !== document.body ? document.activeElement : null;
+  behind(true);
+  $('shade').hidden = false;
+  for (const w of [$('dialog'), $('picker')]) w.hidden = w !== el;
+  over = handlers;
+  showMode();
 }
 
-/// A question: y / Enter yes, n / Esc no. With a `no` to run, "no" is an
-/// answer too (n), and Esc calls the whole thing off.
-function ask(text, yes, no = null) {
-  $('msg-title').textContent = '確認';
-  $('msg-icon').hidden = false;
-  const body = $('msg-body');
-  body.className = 'plain';
-  body.textContent = text;
-  $('msg-btns').innerHTML = '';
-  S.msgYes = yes;
-  S.msgNo = no;
-  addBtn('はい (y)', () => answer(true), true);
-  addBtn('いいえ (n)', () => answer(false), false);
-  if (no) addBtn('キャンセル (Esc)', () => answer(null), false);
-  $('msgwin').hidden = false;
-  setMode('confirm');
+function closeOver() {
+  over = null;
+  behind(false);
+  $('shade').hidden = true;
+  $('dialog').hidden = $('picker').hidden = true;
+  if (backTo && seen(backTo)) backTo.focus();
+  else home();
+  showMode();
 }
 
-function addBtn(label, fn, def) {
-  const b = document.createElement('button');
-  b.type = 'button';
-  b.className = `xpbtn${def ? ' def' : ''}`;
-  b.textContent = label;
-  b.onclick = fn;
-  $('msg-btns').appendChild(b);
-}
-
-/// true: yes, false: no, null: called off.
-function answer(ok) {
-  const yes = S.msgYes;
-  const no = S.msgNo;
-  closeMessage();
-  if (ok === true && yes) yes();
-  else if (ok === false && no) no();
-}
-
-function closeMessage() {
-  $('msgwin').hidden = true;
-  S.msgYes = null;
-  S.msgNo = null;
-  setMode('normal');
-}
-
-const HELP = `管理ページのキー (マウスでも操作できます)
-
-どこでも
-  gt / gT          次 / 前のウィンドウ ({n}gt で n 番)    Tab / Shift-Tab も
-  Ctrl-w w / W     次 / 前のウィンドウ   Ctrl-w h j k l  その方向のウィンドウ
-  :                コマンド (ホストの端末と同じ。:help で一覧)
-  i                全員にメッセージ
-  m                モニター: 視点 / マップ の切り替え
-  ?                このヘルプ
-  Esc              閉じる・一覧に戻る
-
-ウィンドウの中
-  j / k            選ぶ ({n}j で n 行)   gg / G  先頭 / 末尾
-  h / l            値を変える (H / L で 5 ずつ)
-  Enter            実行
-
-1 モニター   hjkl 選手を選ぶ · Enter 1 人を大きく · b bot の視点も出す
-             s タイルの並び: 順位 / 名前順 (五十音・ABC)
-             + / - 一度に出す数を 1 つずつ ({n}+ で n ずつ。= で自動: 画面に入るだけ)
-             ] / [ (Ctrl-f / Ctrl-b) 次 / 前のページ · c ページの巡回 (10 秒ごと)
-             a カメラを自動に (観戦の自動カメラと同じ: 見どころを追い、1 対 1 は両方の体力)
-             o カメラを手動に (CAMERA モード: k/j 前後 · h/l 旋回 · H/L 横 · K/J 上下
-               u/d 見上げる・見下ろす · O 真上から · a 自動に戻す · Esc 抜ける)
-               マウス・指ではカメラをドラッグで向き、ホイールで前後
-F            モニターを全画面に (もう一度でもとに戻す。Enter で 1 つだけ大きくすると全画面に 1 人)
-2 試合       開始 (h / l で秒読み) · 取り消し · 終了 · 待機に戻す · 自動で次へ
-3 マップ     j / k 選手を選ぶ · Enter モニターで大きく
-4 順位       Enter 視点を大きく · w 観戦に回す · dd 退出させる · h / l bot の強さ
-5 bot        強さ 5〜1 の行で h / l その強さの数 · 合計の行で数 (全体の強さで増減)
-             番号の振り方 (強い順 / 弱い順 / ランダム) · bot の行で h / l 強さ · a 全体の強さに戻す
-6 ルール     h / l で変更 · Enter / :w 保存 · u 元に戻す
-             待機中・秒読み中はこれから始まる試合、試合中・結果は次の試合のルール
-             bot の強さを変えると、いる bot も変えるか聞きます (y 変える · n そのまま)
-             全員のテーマ: 参加者全員の画面と効果音をそろえる (保存するとすぐ反映。
-             参加者がこのホストにいる間だけ) · 各自のスキン: 使わせるかどうか
-             ほかの設定は Enter でコマンド :set
-7 ログ       j / k スクロール
-
-コマンド (:)
-  start [秒]   end   cancel   lobby   auto on|off   status
-  bots 数      bots 5:5 4:2 (強さごとの数)   order strong|weak|random (番号)
-  level 名前 1〜5|auto   level all 1〜5|auto
-  set time=分 frags=数 skill=1〜5 respawn=on|off ring=on|off tanks=on|off
-  set theme=95 fov=90 nocompass (全員の設定をすぐそろえる。ゲームの :set と同じ書き方)
-  set theme&   set all& (それぞれの設定に戻す)   set (今の内容と使える名前)
-  kick 名前    watch 名前   say 文   w (ルール保存)   q (ログオフ)   {n} (n 番のウィンドウへ)
-  fs (全画面)  cam auto|free|off (カメラ)`;
-
-// ---------------------------------------------------------------- windows and modes
-
-const MODE_NAMES = { normal: 'NORMAL', command: 'COMMAND', insert: 'INSERT', msg: 'MESSAGE', confirm: 'CONFIRM', camera: 'CAMERA' };
-
-/// CAMERA mode: keys that move the hand camera while held (by e.code, so a
-/// released Shift does not leave one stuck).
-const CAM_KEYS = { k: 'fwd', j: 'back', h: 'turnl', l: 'turnr', H: 'left', L: 'right', K: 'up', J: 'down', u: 'tiltu', d: 'tiltd', ArrowUp: 'fwd', ArrowDown: 'back', ArrowLeft: 'turnl', ArrowRight: 'turnr' };
-
-/// High over where the camera is, looking down.
-function birdsEye() {
-  const f = S.cam.free;
-  const ground = S.world ? S.world.height(f.x, f.z) : 0;
-  f.y = ground + 150;
-  f.pitch = -1.45;
-}
-
-function cameraKey(e, escKey) {
-  if (escKey || e.key === ':') {
-    S.cam.held.clear();
-    setMode('normal');
-    if (e.key === ':') openCommand();
-    return;
+/// A window with something to say, or to ask. buttons: [{ label, key, run,
+/// cls }]; `esc`: what it is called to leave it (none: any button closes).
+function dialog({ title, text = '', body = null, buttons, esc: leave = '', cls = '', wide = false }) {
+  const el = $('dialog');
+  el.className = `window over ${cls}${wide ? ' wide' : ''}`;
+  setText($('dialog-title'), title);
+  const place = $('dialog-body');
+  place.innerHTML = '';
+  if (body) place.append(body);
+  else {
+    const p = document.createElement('p');
+    p.textContent = text;
+    place.append(p);
   }
-  if (e.key === 'a') {
-    setCam('auto');
-    setMode('normal');
-    return;
-  }
-  if (e.key === 'O') return birdsEye();
-  if (e.key === 'F') return setMax(!S.max);
-  const act = CAM_KEYS[e.key];
-  if (act) S.cam.held.set(e.code, act);
-}
-
-function setMode(m) {
-  S.vmode = m;
-  S.count = '';
-  S.pending = '';
-  $('mode').textContent = MODE_NAMES[m];
-  $('start').dataset.mode = MODE_NAMES[m];
-  if (!S.noted) $('showcmd').textContent = '';
-}
-
-function win(i) {
-  return $(`w-${WINDOWS[i]}`);
-}
-
-function setFocus(i) {
-  S.focus = ((i % WINDOWS.length) + WINDOWS.length) % WINDOWS.length;
-  WINDOWS.forEach((_, j) => win(j).classList.toggle('focus', j === S.focus));
-  const w = win(S.focus);
-  if (w.scrollIntoView && w.parentElement.id === 'side') w.scrollIntoView({ block: 'nearest' });
-  renderTasks();
-}
-
-function renderTasks() {
-  const box = $('tasks');
-  if (!box.children.length) {
-    WINDOWS.forEach((_, i) => {
-      const b = document.createElement('div');
-      b.className = 'tb';
-      b.innerHTML = `<b>${i + 1}</b>${esc(win(i).dataset.title)}`;
-      b.onclick = () => setFocus(i);
-      box.appendChild(b);
+  const box = $('dialog-btns');
+  box.innerHTML = '';
+  const all = leave ? [...buttons, { label: leave, key: 'Escape', cls: 'leave' }] : buttons;
+  for (const b of all) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `xpbtn ${b.cls || ''}`;
+    btn.innerHTML = `<span class="icon" aria-hidden="true"></span><span>${esc(b.label)}(<u>${{ Escape: 'Esc' }[b.key] || b.key}</u>)</span>`;
+    btn.addEventListener('click', () => {
+      closeOver();
+      if (b.run) b.run();
     });
+    b.btn = btn;
+    box.append(btn);
   }
-  [...box.children].forEach((b, i) => b.classList.toggle('on', i === S.focus));
-}
-
-/// The window beside the focused one, in a direction (Ctrl-w h/j/k/l).
-function focusToward(dx, dy) {
-  const a = win(S.focus).getBoundingClientRect();
-  const ax = a.left + a.width / 2;
-  const ay = a.top + a.height / 2;
-  let best = null;
-  WINDOWS.forEach((_, i) => {
-    if (i === S.focus) return;
-    const b = win(i).getBoundingClientRect();
-    const bx = b.left + b.width / 2;
-    const by = b.top + b.height / 2;
-    const along = (bx - ax) * dx + (by - ay) * dy;
-    if (along <= 0) return;
-    const across = Math.abs((bx - ax) * dy) + Math.abs((by - ay) * dx);
-    const score = along + across * 2;
-    if (!best || score < best.s) best = { i, s: score };
+  openOver(el, {
+    mode: buttons.some((b) => b.run) ? 'CONFIRM' : 'MESSAGE',
+    keys(k) {
+      const b = all.find((q) => q.key === k) || (k === 'Escape' || k === 'q' ? all[all.length - 1] : null) || (k === 'n' && leave ? all[all.length - 1] : null);
+      if (b) return b.btn.click();
+      const by = { h: -1, l: 1, ArrowLeft: -1, ArrowRight: 1 }[k];
+      if (by) {
+        const i = all.findIndex((q) => q.btn === document.activeElement);
+        all[clamp(i + by, 0, all.length - 1)].btn.focus();
+      }
+      const roll = { j: 1, k: -1, ArrowDown: 1, ArrowUp: -1, d: 8, u: -8 }[k];
+      const scroller = place.querySelector('pre') || place;
+      if (roll) scroller.scrollTop += roll * 22;
+      else if (k === 'g') scroller.scrollTop = 0;
+      else if (k === 'G') scroller.scrollTop = scroller.scrollHeight;
+      return undefined;
+    },
   });
-  if (best) setFocus(best.i);
+  all[0].btn.focus();
 }
 
-function openCommand(text = '') {
-  $('cmdwin').hidden = false;
-  const input = $('cmdinput');
-  input.value = text;
-  S.histAt = S.history.length;
-  setMode('command');
-  input.focus();
+/// Text to read, as it comes from the host.
+function tell(title, text) {
+  const pre = document.createElement('pre');
+  pre.textContent = text;
+  dialog({ title, body: pre, buttons: [{ label: '閉じる', key: 'Enter' }] });
 }
 
-function closeCommand() {
-  $('cmdwin').hidden = true;
-  $('cmdinput').blur();
-  setMode('normal');
+/// A list to pick from: j / k, the arrows or the mouse. items: [{ value,
+/// label, sub, chips }]; move(value): the cursor is on it; done(value);
+/// left(): closed without; extra: { label, key, get, set }, a box to tick.
+function pick({ title, lead = '', items, value, move = null, done: take, left = null, extra = null }) {
+  const ol = $('picker-list');
+  setText($('picker-title'), title);
+  setText($('picker-lead'), lead);
+  ol.innerHTML = '';
+  const els = items.map((it) => {
+    const li = document.createElement('li');
+    li.setAttribute('role', 'option');
+    li.innerHTML = `<span class="chips"></span><b>${esc(it.label)}</b><span class="sub">${esc(it.sub || '')}</span>`;
+    paintChips(li.firstChild, it.chips || null);
+    ol.append(li);
+    return li;
+  });
+  let at = Math.max(0, items.findIndex((it) => it.value === value));
+  const show = (tellMove) => {
+    els.forEach((li, i) => {
+      li.classList.toggle('sel', i === at);
+      li.setAttribute('aria-selected', i === at ? 'true' : 'false');
+    });
+    els[at].scrollIntoView({ block: 'nearest' });
+    if (tellMove && move) move(items[at].value);
+  };
+  const ok = () => {
+    const v = items[at].value;
+    closeOver();
+    take(v);
+  };
+  const leave = () => {
+    closeOver();
+    if (left) left();
+  };
+  els.forEach((li, i) => {
+    li.addEventListener('mousemove', () => {
+      if (i === at) return;
+      at = i;
+      show(true);
+    });
+    li.addEventListener('click', () => {
+      at = i;
+      ok();
+    });
+  });
+  const box = $('picker-extra');
+  box.hidden = !extra;
+  if (extra) {
+    box.innerHTML = `<input type="checkbox" tabindex="-1"><span>${esc(extra.label)}(<u>${extra.key}</u>)</span>`;
+    box.firstChild.checked = extra.get();
+    box.onchange = () => extra.set(box.firstChild.checked);
+  }
+  $('picker-ok').onclick = ok;
+  $('picker-no').onclick = leave;
+  openOver($('picker'), {
+    mode: 'SELECT',
+    keys(k, n) {
+      const by = { j: 1, k: -1, ArrowDown: 1, ArrowUp: -1 }[k];
+      if (by) at = clamp(at + by * n, 0, items.length - 1);
+      else if (k === 'g' || k === 'Home') at = 0;
+      else if (k === 'G' || k === 'End') at = items.length - 1;
+      else if (k === 'Enter' || k === ' ') return ok();
+      else if (k === 'Escape' || k === 'q') return leave();
+      else if (extra && k === extra.key) {
+        box.firstChild.checked = !box.firstChild.checked;
+        extra.set(box.firstChild.checked);
+        return undefined;
+      } else return undefined;
+      return show(true);
+    },
+  });
+  ol.focus();
+  show(false);
 }
 
-function openSay() {
-  $('saywin').hidden = false;
-  $('sayinput').value = '';
-  setMode('insert');
-  $('sayinput').focus();
+// ---------------------------------------------------------------- this page's own theme
+
+const themeItem = (t) => ({ value: t.name, label: t.title, sub: t.desc, chips: t.chips });
+
+function wear(name) {
+  const t = findTheme(name) || findTheme(DEFAULT_THEME);
+  if (t.name === DEFAULT_THEME) delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme = t.name;
+  wearTheme(t);
+  setText($('mine-name'), t.title);
+  paintChips($('mine-chips'), t.chips);
+  layoutTiles(true);
 }
 
-function closeSay() {
-  $('saywin').hidden = true;
-  $('sayinput').blur();
-  setMode('normal');
+function pickOwnTheme() {
+  const was = own.theme;
+  pick({
+    title: 'この画面のテーマ',
+    lead: 'この画面だけに効きます。参加者の画面は変わりません。',
+    items: THEMES.map(themeItem),
+    value: findTheme(was).name,
+    move: wear,
+    done: setOwnTheme,
+    left: () => wear(was),
+    extra: {
+      label: 'モニターの 3D にも使う',
+      key: 'w',
+      get: () => own.world,
+      set: (v) => {
+        keep('world', v);
+        wear(document.documentElement.dataset.theme || DEFAULT_THEME);
+      },
+    },
+  });
 }
 
-function runCommand(line) {
-  const l = line.trim();
-  if (!l) return;
-  S.history.push(l);
-  if (S.history.length > 50) S.history.shift();
-  if (/^\d+$/.test(l)) return setFocus(Number(l) - 1);
-  if (l === 'w' || l === 'write') {
-    if (edited()) saveRules();
-    else note('ルールの変更はありません');
+function setOwnTheme(name) {
+  keep('theme', name);
+  wear(name);
+  note(`この画面を「${findTheme(name).title}」にしました。参加者の画面はそのままです`);
+}
+
+// ---------------------------------------------------------------- where the cursor is
+
+/// The places on the page, in order, those of each screen first.
+const SETUP = ['rules', 'bots', 'look', 'join'];
+const RAIL = ['match', 'people', 'log'];
+const placeEl = (name) => document.querySelector(`[data-place="${name}"]`);
+const seen = (el) => !!el && el.offsetParent !== null;
+const places = () => [...(S.tab === 'watch' ? ['watch'] : S.tab === 'setup' ? SETUP : []), ...RAIL].filter((n) => seen(placeEl(n)));
+let place = 'rules';
+
+/// Where the cursor stops in a place that has rows or buttons.
+const stops = (el) => [...el.querySelectorAll('.row, .stop')].filter(seen);
+/// ... and where it was there last.
+const lastStop = new Map();
+
+function goPlace(name, end = false) {
+  const el = placeEl(name);
+  if (!seen(el)) return;
+  place = name;
+  const all = stops(el);
+  if (!all.length) el.focus();
+  else (end ? all[all.length - 1] : all.includes(lastStop.get(name)) ? lastStop.get(name) : all[0]).focus();
+}
+
+const home = () => goPlace(places().includes(place) ? place : places()[0]);
+
+function goTab(tab, first = false) {
+  if (S.tab === tab && !first) return;
+  if (S.max && tab !== 'watch') fill(false);
+  S.tab = tab;
+  document.body.dataset.tab = tab;
+  for (const b of document.querySelectorAll('#tabs [role="tab"]')) b.setAttribute('aria-selected', b.dataset.tab === tab ? 'true' : 'false');
+  $('setup').hidden = tab !== 'setup';
+  $('watch').hidden = tab !== 'watch';
+  layoutTiles(true);
+  // What is being typed stays where it is.
+  if (!over && !typing()) goPlace(places()[0]);
+  renderHints();
+}
+
+/// Those there are at this width (also while the monitor fills the page).
+const tabs = () => [...document.querySelectorAll('#tabs [role="tab"]')].filter((b) => getComputedStyle(b).display !== 'none').map((b) => b.dataset.tab);
+
+function stepTab(d) {
+  const all = tabs();
+  goTab(all[(((all.indexOf(S.tab) + d) % all.length) + all.length) % all.length]);
+}
+
+/// The next or previous place (`}` and `{`), or the one beside this
+/// (Ctrl-w h / l).
+function stepPlace(d) {
+  const all = places();
+  goPlace(all[clamp(all.indexOf(place) + d, 0, all.length - 1)]);
+}
+
+function besidePlace(way) {
+  const all = places();
+  const inRail = RAIL.includes(place);
+  if (way === 'l' && !inRail) goPlace('match');
+  else if (way === 'h' && inRail) goPlace(all.find((n) => !RAIL.includes(n)) || place);
+  else if (way === 'j') stepPlace(1);
+  else if (way === 'k') stepPlace(-1);
+}
+
+document.addEventListener('focusin', (e) => {
+  const el = e.target.closest('[data-place]');
+  // A click beside the rows: to the one the cursor was on.
+  if (el === e.target && el.tabIndex < 0 && stops(el).length) {
+    goPlace(el.dataset.place);
     return;
   }
-  if (l === 'help' || l === 'h') return showMessage(':help', HELP);
-  if (l === 'q' || l === 'q!' || l === 'quit') return ask('管理ページからログオフしますか？ (試合はそのまま続きます)', signOut);
-  if (l === 'fs' || l === 'full') return setMax(!S.max);
-  if (l === 'cam' || l === 'cam auto') return setCam('auto');
-  if (l === 'cam off') return setCam('off');
-  if (l === 'cam free') return setCam('free');
-  if (l === 'map' || l === 'tiles') {
-    S.mode = l;
-    return layoutTiles(true);
+  if (el) {
+    place = el.dataset.place;
+    const stop = e.target.closest('.row, .stop');
+    if (stop) lastStop.set(place, stop);
   }
-  S.asked = l;
-  send({ t: 'command', line: l });
-}
+  showMode();
+  renderHints();
+});
+document.addEventListener('focusout', () => setTimeout(showMode));
 
-$('cmdform').addEventListener('submit', (e) => {
-  e.preventDefault();
-  const line = $('cmdinput').value;
-  closeCommand();
-  runCommand(line);
-});
-$('sayform').addEventListener('submit', (e) => {
-  e.preventDefault();
-  const text = $('sayinput').value.trim();
-  closeSay();
-  if (text) send({ t: 'say', text });
-});
+// ---------------------------------------------------------------- modes
+
+const typing = () => {
+  const el = document.activeElement;
+  return !!el && el.matches('input:not([type="checkbox"]), textarea');
+};
+/// CAMERA mode: the keys that move the hand camera while held (by e.code,
+/// so a released Shift does not leave one stuck).
+const CAM_KEYS = { k: 'fwd', j: 'back', h: 'turnl', l: 'turnr', H: 'left', L: 'right', K: 'up', J: 'down', u: 'tiltu', d: 'tiltd', ArrowUp: 'fwd', ArrowDown: 'back', ArrowLeft: 'turnl', ArrowRight: 'turnr' };
+let camera = false;
+
+const mode = () => (over ? over.mode : !$('cmd').hidden ? 'COMMAND' : camera ? 'CAMERA' : typing() ? 'INSERT' : 'NORMAL');
+
+function showMode() {
+  const m = mode();
+  if ($('m-mode').dataset.mode === m) return;
+  $('m-mode').dataset.mode = m;
+  setText($('m-mode'), m);
+}
 
 // ---------------------------------------------------------------- keys
 
-/// Moves a cursor among `n` rows.
-function moveCur(cur, d, n, abs = false) {
-  if (n <= 0) return 0;
-  return abs ? clamp(d, 0, n - 1) : clamp(cur + d, 0, n - 1);
+let count = '';
+let pending = '';
+/// Where the cursor goes back to from a line that is typed (`i`, `/`).
+let from = null;
+
+function showKeys() {
+  setText($('keys'), `${count}${pending === 'C-w' ? '^W' : pending}`);
 }
 
-/// The player list's cursor (ranking, map): the selected player.
-function movePlayer(d, abs = false) {
-  const list = players();
-  if (!list.length) return;
-  const i = list.findIndex((p) => p.id === S.sel);
-  const j = abs ? clamp(d < 0 ? list.length - 1 : d, 0, list.length - 1) : i < 0 ? 0 : clamp(i + d, 0, list.length - 1);
-  select(list[j].id);
+/// What there is to press where the cursor is: [key, what it does] (the
+/// key is what the button presses).
+function hintsHere() {
+  if (camera) return [['k j', '前後'], ['h l', '向き'], ['K J', '上下'], ['u d', '見上げる・見下ろす'], ['O', '真上から'], ['a', '自動に戻す'], ['Escape', '抜ける']];
+  const row = document.activeElement && document.activeElement._row;
+  const list = [];
+  if (row && row.why()) list.push(['', row.why()], ['j k', '行を移る']);
+  else if (row) {
+    const { kind, none } = row.def;
+    if (kind === 'number') list.push(['h l', '1 ずつ'], ['H L', '5 ずつ'], ['Enter', '打ち込む']);
+    else if (kind === 'choice') list.push(['h l', '切り替える']);
+    else if (kind === 'list') list.push(['Enter', '一覧から選ぶ'], ['h l', '前・次']);
+    else list.push(['Enter', '開く']);
+    if (none && row.def.get() != null) list.push(['x', `${none}に戻す`]);
+    list.push(['j k', '行を移る'], ['u', '元に戻す']);
+  } else if (place === 'match') list.push(['Enter', '押す'], ['j k', '移る']);
+  else if (place === 'join') list.push(['y', 'URL をコピー'], ...($('qr').hidden ? [] : [['z', 'QR を大きく']]));
+  else if (place === 'watch') {
+    if (S.solo != null) list.push(['Enter', '一覧に戻る'], ['h l', '前・次']);
+    else list.push(['h j k l', '選ぶ'], ['Enter', '大きく映す']);
+    list.push(['o', 'カメラを手で動かす'], ['F', '画面いっぱい']);
+  } else if (place === 'people') {
+    const p = person(S.sel);
+    list.push(['j k', '選ぶ']);
+    if (S.sel === 'bots') list.push(['Enter', botsOpen ? 'たたむ' : '開く']);
+    else if (p && !p.spectator && !waiting()) list.push(['Enter', '視点を大きく映す']);
+    list.push(['/', '名前で探す']);
+  } else if (place === 'log') list.push(['j k', 'スクロール'], ['i', '全員にメッセージ']);
+  return [...list, ['}', '次の枠'], ['gt', S.tab === 'setup' ? 'モニター' : '準備'], ['?', '操作の一覧']];
 }
 
-/// A key in the focused window. Returns false when it means nothing there.
-function windowKey(key, n, count) {
-  const w = WINDOWS[S.focus];
-  const big = key === 'H' || key === 'L';
-  const dir = key === 'h' || key === 'H' ? -1 : key === 'l' || key === 'L' ? 1 : 0;
-  if (w === 'monitor') {
-    // hjkl move over the tiles as they are on screen (the camera's tile
-    // first); past the edge of a page, onto the next / previous one.
-    if ('hjkl'.includes(key) && key.length === 1) {
-      for (let i = 0; i < n; i++) moveTile(key);
-      return true;
-    }
-    if (key === 'gg' || key === 'G') {
-      const ids = tileIds();
-      if (ids.length) select(ids[key === 'G' ? ids.length - 1 : 0]);
-      return true;
-    }
-    if (key === 'a') {
-      setCam('auto');
-      return true;
-    }
-    if (key === 'o' || key === 'O') {
-      // The camera by hand: CAMERA mode until Esc.
-      if (S.cam.mode !== 'free') setCam('free');
-      if (key === 'O') birdsEye();
-      S.sel = CAM;
-      setMode('camera');
-      layoutTiles(true);
-      return true;
-    }
-    if (key === '+' || key === '-') {
-      stepPerPage(key === '+' ? n : -n);
-      return true;
-    }
-    if (key === '=') {
-      setPerPage(0);
-      return true;
-    }
-    if (key === ']' || key === '[') {
-      turnPage(key === ']' ? n : -n);
-      return true;
-    }
-    if (key === 'c') {
-      stepCycle(S.cycle > 0 ? -CYCLES.length : 2);
-      note(S.cycle > 0 ? `${S.cycle} 秒ごとに次のページへ` : 'ページの巡回を止めました');
-      return true;
-    }
-    if (key === 'Enter') {
-      if (S.solo != null) toggleSolo(null);
-      else if (S.sel != null) toggleSolo(S.sel);
-      return true;
-    }
-    if (key === 'b') {
-      setShowBots(!S.showBots);
-      note(S.showBots ? 'bot の視点も出します' : 'bot の視点を隠します');
-      return true;
-    }
-    if (key === 's') {
-      setOrder(S.order === 'name' ? 'rank' : 'name');
-      return true;
-    }
+let hintKey = '';
+function renderHints() {
+  const list = hintsHere();
+  const k = JSON.stringify(list);
+  if (k === hintKey) return;
+  hintKey = k;
+  $('hints').innerHTML = list
+    .map(([keys, text]) => {
+      const parts = keys.split(' ').filter(Boolean);
+      return `<span class="hint">${parts.map((q) => `<button type="button" tabindex="-1" data-press="${esc(q)}">${esc({ Escape: 'Esc' }[q] || q)}</button>`).join('')}${esc(text)}</span>`;
+    })
+    .join('');
+}
+
+/// Presses a key, as the keyboard would (the buttons at the bottom).
+function press(k) {
+  if (k === 'gt') return stepTab(1);
+  if (camera) return cameraKey({ key: k, code: `press-${k}` }, true);
+  return normal({ key: k });
+}
+
+/// A key in NORMAL mode. Returns whether it means something.
+function normal(e) {
+  let k = { ArrowDown: 'j', ArrowUp: 'k', ArrowLeft: 'h', ArrowRight: 'l' }[e.key] || e.key;
+  if (pending === 'C-w') {
+    pending = '';
+    showKeys();
+    if ('hjkl'.includes(k)) besidePlace(k);
+    else if (k === 'w' || k === 'W') stepPlace(k === 'w' ? 1 : -1);
+    return true;
+  }
+  if (e.ctrlKey && k === 'w') {
+    pending = 'C-w';
+    showKeys();
+    return true;
+  }
+  if (e.ctrlKey && k === 'r') {
+    redo();
+    return true;
+  }
+  if (e.ctrlKey && 'fbdu'.includes(k)) {
+    // Pages: of the monitor, or ten lines of a list.
+    const on = k === 'f' || k === 'd';
+    if (place === 'watch') return watchKey(on ? ']' : '[', 1, 0);
+    if (place === 'people') return movePerson(on ? 10 : -10) || true;
+    if (place === 'log') return logKey(on ? 'j' : 'k', 10);
     return false;
-  }
-  if (w === 'map' || w === 'rank') {
-    if (key === 'j') return movePlayer(n), true;
-    if (key === 'k') return movePlayer(-n), true;
-    if (key === 'gg') return movePlayer(count ? n - 1 : 0, true), true;
-    if (key === 'G') return movePlayer(-1, true), true;
-    if (key === 'Enter') {
-      if (S.sel != null) {
-        S.solo = null;
-        toggleSolo(S.sel);
-      }
-      return true;
-    }
-    if (w === 'rank' && S.sel != null) {
-      const p = players().find((q) => q.id === S.sel);
-      if (!p) return true;
-      if (key === 'w') {
-        if (p.bot) note('E: bot は観戦に回せません (bot の数で調整)', true);
-        else send({ t: 'spectate', id: p.id });
-        return true;
-      }
-      if (key === 'dd') {
-        if (p.bot) note('E: bot は退出させられません (bot の数で調整)', true);
-        else ask(`${p.name} を退出させますか？ (もう一度参加することはできます)`, () => send({ t: 'kick', id: p.id }));
-        return true;
-      }
-      if (dir && p.bot) {
-        const l = clamp(pendingOr(p.id, p.level || 3) + dir, 1, 5);
-        sendPending(p.id, l, { t: 'bot_level', id: p.id, level: l });
-        return true;
-      }
-      if (key === 'a' && p.bot) {
-        send({ t: 'bot_level', id: p.id, level: null });
-        return true;
-      }
-    }
-    return false;
-  }
-  if (w === 'log') {
-    const ol = $('log');
-    if (key === 'j' || key === 'k') ol.scrollTop += (key === 'j' ? 1 : -1) * 20 * n;
-    else if (key === 'gg') ol.scrollTop = 0;
-    else if (key === 'G') ol.scrollTop = ol.scrollHeight;
-    else return false;
-    return true;
-  }
-  // The list windows.
-  const lists = { match: [matchRows, renderMatch], bots: [botRows, renderBots], rules: [ruleRows, renderRules] };
-  const [rowsOf, render] = lists[w];
-  const rows = rowsOf();
-  const cur = S.cur[w];
-  if (key === 'j' || key === 'k') S.cur[w] = moveCur(cur, (key === 'j' ? 1 : -1) * n, rows.length);
-  else if (key === 'gg') S.cur[w] = moveCur(cur, count ? n - 1 : 0, rows.length, true);
-  else if (key === 'G') S.cur[w] = rows.length - 1;
-  else if (dir) {
-    const r = rows[cur];
-    if (!r || !r.adj || r.ok === false) return true;
-    r.adj(dir * (big ? 5 : 1) * n);
-  } else if (key === 'Enter') {
-    const r = rows[cur];
-    if (!r || r.ok === false) return true;
-    if (w === 'rules' && r.toggle) r.adj(1);
-    else if (r.run) r.run();
-    else if (w === 'rules') saveRules();
-  } else if (key === 'a' && w === 'bots') {
-    const r = rows[cur];
-    if (r && r.reset) r.reset();
-  } else if (key === 'u' && w === 'rules') {
-    S.draft = null;
-    S.look = {};
-    note('ルールの変更を取り消しました');
-  } else return false;
-  render();
-  return true;
-}
-
-function normalKey(e) {
-  const key = e.key;
-  // Ctrl-w {w W h j k l}
-  if (S.pending === 'C-w') {
-    S.pending = '';
-    const d = { h: [-1, 0], l: [1, 0], k: [0, -1], j: [0, 1] }[key];
-    if (d) focusToward(d[0], d[1]);
-    else if (key === 'w' || (e.ctrlKey && key === 'w')) setFocus(S.focus + 1);
-    else if (key === 'W') setFocus(S.focus - 1);
-    showcmd();
-    return true;
-  }
-  // Ctrl-f / Ctrl-b: pages of views (monitor).
-  if (e.ctrlKey && (key === 'f' || key === 'b') && WINDOWS[S.focus] === 'monitor') {
-    turnPage(key === 'f' ? 1 : -1);
-    return true;
-  }
-  if (e.ctrlKey && key === 'w') {
-    S.pending = 'C-w';
-    showcmd();
-    return true;
   }
   if (e.ctrlKey || e.metaKey || e.altKey) return false;
-  if (key === 'Tab') {
-    setFocus(S.focus + (e.shiftKey ? -1 : 1));
+  if (/^[0-9]$/.test(k) && !pending && (k !== '0' || count)) {
+    count = `${count}${k}`.slice(-4);
+    showKeys();
     return true;
   }
-  if (/^[0-9]$/.test(key) && !S.pending && (key !== '0' || S.count)) {
-    S.count += key;
-    showcmd();
+  const n = Math.max(1, Number(count) || 0);
+  const given = Number(count) || 0;
+  if (!pending && 'gd'.includes(k) && (k === 'g' || place === 'people')) {
+    pending = k;
+    showKeys();
     return true;
   }
-  const count = S.count ? Number(S.count) : 0;
-  const n = Math.max(1, count);
-  let k = key;
-  if (S.pending === 'g') {
-    S.pending = '';
-    S.count = '';
-    if (key === 't') setFocus(count ? count - 1 : S.focus + 1);
-    else if (key === 'T') setFocus(S.focus - n);
-    else if (key === 'g') windowKey('gg', n, count);
-    showcmd();
+  if (pending) {
+    const two = pending + k;
+    pending = '';
+    count = '';
+    showKeys();
+    if (two === 'gt') {
+      if (given) goTab(tabs()[clamp(given - 1, 0, tabs().length - 1)]);
+      else stepTab(1);
+    } else if (two === 'gT') stepTab(-n);
+    else if (two === 'gg') here('gg', n, given);
+    else if (two === 'dd') kick();
     return true;
   }
-  if (S.pending === 'd') {
-    S.pending = '';
-    S.count = '';
-    if (key === 'd') windowKey('dd', n, count);
-    showcmd();
-    return true;
-  }
-  if (key === 'g' || key === 'd') {
-    S.pending = key;
-    showcmd();
-    return true;
-  }
-  S.noted = false;
-  S.count = '';
-  showcmd();
+  count = '';
+  showKeys();
   switch (k) {
     case ':':
       openCommand();
       return true;
-    case 'i':
-      openSay();
-      return true;
     case '?':
-      showMessage(':help', HELP);
+      help();
       return true;
-    case 'm':
-      S.mode = S.mode === 'map' ? 'tiles' : 'map';
-      layoutTiles(true);
+    case 'i':
+      typeInto('say', place);
+      return true;
+    case '/':
+      typeInto('find', 'people');
+      return true;
+    case 'S':
+      go();
+      return true;
+    case 'T':
+      pickOwnTheme();
       return true;
     case 'F':
       setMax(!S.max);
       return true;
+    case 'm':
+      goTab('watch');
+      if (!own.map) keep('map', true);
+      select(MAP);
+      toggleSolo(MAP);
+      return true;
+    case 'u':
+      undo();
+      return true;
+    case 'y':
+      copyUrl();
+      return true;
+    case '}':
+    case '{':
+      stepPlace(k === '}' ? n : -n);
+      return true;
     case 'Escape':
-      if (S.solo != null) toggleSolo(null);
+      if (S.solo != null && S.tab === 'watch') toggleSolo(null);
       else if (S.max) setMax(false);
+      else if (find) {
+        $('find').value = '';
+        setFind('');
+      } else clearNote();
       return true;
     default:
-      if (k === 'ArrowDown') k = 'j';
-      else if (k === 'ArrowUp') k = 'k';
-      else if (k === 'ArrowLeft') k = 'h';
-      else if (k === 'ArrowRight') k = 'l';
-      return windowKey(k, n, count);
+      return here(k, n, given);
   }
 }
 
-function showcmd() {
-  if (S.noted && !S.count && !S.pending) return;
-  S.noted = false;
-  $('showcmd').style.color = '';
-  $('showcmd').textContent = `${S.count}${S.pending === 'C-w' ? '^W' : S.pending}`;
+/// A key that means something only where the cursor is.
+function here(k, n, given) {
+  if (!seen(placeEl(place))) home();
+  if (place === 'watch') return watchKey(k, n, given);
+  if (place === 'people') return peopleKey(k, n, given);
+  if (place === 'log') return logKey(k, n);
+  const el = document.activeElement;
+  const all = place === 'match' ? stops(placeEl('match')) : SETUP.flatMap((p) => stops(placeEl(p)));
+  const at = all.indexOf(el);
+  if (at < 0) {
+    home();
+    return true;
+  }
+  const row = el._row;
+  switch (k) {
+    case 'j':
+      if (at === all.length - 1 && place === 'match') goPlace('people');
+      else all[clamp(at + n, 0, all.length - 1)].focus();
+      return true;
+    case 'k':
+      all[clamp(at - n, 0, all.length - 1)].focus();
+      return true;
+    case 'gg':
+      all[clamp(given - 1, 0, all.length - 1)].focus();
+      return true;
+    case 'G':
+      all[given ? clamp(given - 1, 0, all.length - 1) : all.length - 1].focus();
+      return true;
+    case 'h':
+    case 'l':
+    case 'H':
+    case 'L':
+      if (row) row.step((k.toLowerCase() === 'h' ? -1 : 1) * (k === 'H' || k === 'L' ? 5 : 1) * n);
+      return true;
+    case '+':
+    case '-':
+      if (row) row.step(k === '+' ? n : -n);
+      return true;
+    case 'Enter':
+    case ' ':
+      if (row) row.enter(given);
+      else if (el._enter) el._enter();
+      else el.click();
+      return true;
+    case 'c':
+    case 's':
+      // (Vim's own ways into a value.)
+      if (row) row.enter();
+      return true;
+    case 'x':
+      if (row) row.clear();
+      return true;
+    case 'z':
+      if (place === 'join') bigQr();
+      return true;
+    default:
+      return false;
+  }
 }
 
+function peopleKey(k, n, given) {
+  const p = person(S.sel);
+  switch (k) {
+    case 'j':
+      if (!movePerson(n) && S.sel != null) goPlace('log');
+      return true;
+    case 'k':
+      if (!movePerson(-n)) goPlace('match', true);
+      return true;
+    case 'gg':
+    case 'G': {
+      const ids = listed();
+      if (ids.length) select(ids[k === 'G' && !given ? ids.length - 1 : clamp(given - 1, 0, ids.length - 1)]);
+      return true;
+    }
+    case 'h':
+    case 'l':
+      if (p && p.bot) stepSkill(k === 'h' ? -n : n);
+      else if (k === 'h') besidePlace('h');
+      return true;
+    case 'w':
+      toWatch();
+      return true;
+    case 'Enter':
+    case ' ':
+      seePerson();
+      return true;
+    default:
+      return false;
+  }
+}
+
+function logKey(k, n) {
+  const ol = $('log');
+  if (k === 'k' && ol.scrollTop <= 0) goPlace('people');
+  else if (k === 'j' || k === 'k') ol.scrollTop += (k === 'j' ? 1 : -1) * 22 * n;
+  else if (k === 'gg') ol.scrollTop = 0;
+  else if (k === 'G') ol.scrollTop = ol.scrollHeight;
+  else if (k === 'h') besidePlace('h');
+  else return false;
+  return true;
+}
+
+function cameraKey(e, once) {
+  if (e.key === 'Escape' || e.key === ':') {
+    leaveCamera();
+    if (e.key === ':') openCommand();
+  } else if (e.key === 'a') {
+    setCam('auto');
+    leaveCamera();
+  } else if (e.key === 'O') birdsEye();
+  else if (e.key === 'F') setMax(!S.max);
+  else if (CAM_KEYS[e.key]) {
+    S.cam.held.set(e.code, CAM_KEYS[e.key]);
+    if (once) setTimeout(() => S.cam.held.delete(e.code), 250);
+  }
+}
+
+function leaveCamera() {
+  camera = false;
+  S.cam.held.clear();
+  showMode();
+  renderHints();
+}
+
+let ctrlAt = 0;
 document.addEventListener('keydown', (e) => {
+  if (e.key === 'Control') ctrlAt = performance.now();
   if ($('desk').hidden || e.isComposing) return;
-  const m = S.vmode;
   // Ctrl-[ is Esc (the browser takes Esc out of full screen).
-  const escKey = e.key === 'Escape' || (e.ctrlKey && e.key === '[');
-  if (m === 'command') {
-    if (escKey) {
+  const k = e.ctrlKey && e.key === '[' ? 'Escape' : e.key;
+  if (over) {
+    if (k === 'Tab' || e.ctrlKey || e.metaKey || e.altKey) return;
+    // A button that has the focus is pressed by the browser.
+    if ((k === 'Enter' || k === ' ') && document.activeElement.closest('#dialog button')) return;
+    if (/^[0-9]$/.test(k)) {
+      count = `${count}${k}`.slice(-3);
+      return;
+    }
+    const n = Math.max(1, Number(count) || 1);
+    count = '';
+    e.preventDefault();
+    over.keys(k, n);
+    return;
+  }
+  if (!$('cmd').hidden) return;
+  if (typing()) {
+    if (k === 'Escape') {
       e.preventDefault();
-      closeCommand();
-    } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
-      e.preventDefault();
-      S.histAt = clamp(S.histAt + (e.key === 'ArrowUp' ? -1 : 1), 0, S.history.length);
-      $('cmdinput').value = S.history[S.histAt] || '';
+      leaveTyping(document.activeElement);
     }
     return;
   }
-  if (m === 'insert') {
-    if (escKey) {
-      e.preventDefault();
-      closeSay();
-    }
-    return;
-  }
-  if (m === 'confirm') {
+  if (camera) {
+    if (e.ctrlKey && k !== 'Escape') return;
     e.preventDefault();
-    if (e.key === 'y' || e.key === 'Y' || e.key === 'Enter') answer(true);
-    else if (e.key === 'n' || e.key === 'N') answer(false);
-    else if (escKey) answer(S.msgNo ? null : false);
+    cameraKey({ key: k, code: e.code }, false);
     return;
   }
-  if (m === 'camera') {
-    e.preventDefault();
-    cameraKey(e, escKey);
-    return;
-  }
-  if (m === 'msg') {
-    e.preventDefault();
-    const body = $('msg-body');
-    // One whole line a press (held: keeps going), as in the game.
-    const line = parseFloat(getComputedStyle(body).lineHeight) || 20;
-    const at = Math.round(body.scrollTop / line);
-    if (e.key === 'Enter' || e.key === 'q' || escKey) closeMessage();
-    else if (e.key === 'j' || e.key === 'ArrowDown') body.scrollTop = (at + 1) * line;
-    else if (e.key === 'k' || e.key === 'ArrowUp') body.scrollTop = Math.max(0, at - 1) * line;
-    else if (e.key === 'G') body.scrollTop = body.scrollHeight;
-    else if (e.key === 'g') body.scrollTop = 0;
-    return;
-  }
-  if (escKey && e.key !== 'Escape') {
-    e.preventDefault();
-    normalKey({ key: 'Escape', ctrlKey: false, shiftKey: false });
-    return;
-  }
-  if (normalKey(e)) e.preventDefault();
+  if (k === 'Tab') return;
+  // A button reached with Tab does what a button does.
+  const el = document.activeElement;
+  if ((k === 'Enter' || k === ' ') && el && el.matches('button, select, input') && !el.matches('.stop')) return;
+  if (el && el.matches('select') && /^Arrow/.test(k)) return;
+  if (normal(k === e.key ? e : { key: k })) e.preventDefault();
 });
 
 document.addEventListener('keyup', (e) => S.cam.held.delete(e.code));
 window.addEventListener('blur', () => S.cam.held.clear());
+// Ctrl-W is a habit from Vim, and closes the page in many browsers (which
+// keep it to themselves): then, and only then, they are to ask first.
+window.addEventListener('beforeunload', (e) => {
+  if ($('desk').hidden || performance.now() - ctrlAt > 1500) return;
+  e.preventDefault();
+  e.returnValue = '';
+});
 
-// ---------------------------------------------------------------- mouse
-
-WINDOWS.forEach((_, i) => win(i).addEventListener('mousedown', () => setFocus(i)));
-
-/// A click on a list row: pick it; on ◀ ▶, change the value; on an action
-/// row, run it.
-function listClick(w, e) {
-  const li = e.target.closest('li');
-  if (!li || li.dataset.i == null) return;
-  const i = Number(li.dataset.i);
-  S.cur[w] = i;
-  const rows = { match: matchRows, bots: botRows, rules: ruleRows }[w]();
-  const r = rows[i];
-  const a = e.target.closest('a[data-d]');
-  if (r && r.ok !== false) {
-    if (a && r.adj) r.adj(Number(a.dataset.d));
-    else if (!a && (w === 'match' || w === 'rules' || (w === 'bots' && r.run))) {
-      if (r.toggle) r.adj(1);
-      else if (r.run) r.run();
-    }
-  }
-  ({ match: renderMatch, bots: renderBots, rules: renderRules })[w]();
+/// To a line that is typed into; `back`: the place to go back to. (Narrow
+/// pages have it on a tab, or not at all: then `:` does.)
+function typeInto(id, back) {
+  if (!seen($(id))) goTab('people');
+  if (!seen($(id))) return openCommand(`${id} `);
+  from = back;
+  return $(id).focus();
 }
-$('match-list').addEventListener('click', (e) => listClick('match', e));
-$('bot-list').addEventListener('click', (e) => listClick('bots', e));
-$('rules-list').addEventListener('click', (e) => listClick('rules', e));
-$('ranking').addEventListener('click', (e) => {
-  const tr = e.target.closest('tr[data-id]');
-  if (tr) select(Number(tr.dataset.id));
-});
-$('ranking').addEventListener('dblclick', (e) => {
-  const tr = e.target.closest('tr[data-id]');
-  if (tr) toggleSolo(Number(tr.dataset.id));
-});
-$('minimap').addEventListener('click', (e) => mapClick($('minimap'), e));
-$('minimap').addEventListener('dblclick', () => S.sel != null && toggleSolo(S.sel));
-$('bigmap').addEventListener('click', (e) => mapClick($('bigmap'), e));
-$('start').addEventListener('click', () => showMessage(':help', HELP));
-$('btn-max').addEventListener('click', (e) => {
-  e.stopPropagation();
-  setMax(!S.max);
-});
-$('cmdbtn').addEventListener('click', () => openCommand());
-$('btn-say').addEventListener('click', () => openSay());
-$('rank-acts').addEventListener('click', (e) => {
-  const b = e.target.closest('button[data-act]');
-  if (!b) return;
-  setFocus(WINDOWS.indexOf('rank'));
-  if (S.sel == null) {
-    note('E: 先に順位の表で選手を選んでください', true);
-    return;
+
+function leaveTyping(el) {
+  if (el === $('find')) {
+    el.value = '';
+    setFind('');
   }
-  windowKey({ solo: 'Enter', watch: 'w', kick: 'dd' }[b.dataset.act], 1, 0);
+  if (from && seen(placeEl(from))) goPlace(from);
+  else home();
+  from = null;
+}
+
+/// The monitor over the whole page, and the screen itself when the browser
+/// lets it.
+function setMax(yes) {
+  fill(yes);
+  goTab('watch');
+  goPlace('watch');
+  layoutTiles(true);
+}
+
+function fill(yes) {
+  S.max = yes;
+  document.body.classList.toggle('max', yes);
+  try {
+    if (yes && document.fullscreenEnabled && !document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {});
+    if (!yes && document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  } catch {
+    // No full screen here: the page is still filled.
+  }
+}
+
+// ---------------------------------------------------------------- the command line
+
+const history = [];
+let histAt = 0;
+let cands = null;
+let candAt = -1;
+
+function openCommand(text = '') {
+  if (camera) leaveCamera();
+  backTo = document.activeElement && document.activeElement !== document.body ? document.activeElement : null;
+  $('cmd').hidden = false;
+  const input = $('cmd-input');
+  input.value = text;
+  histAt = history.length;
+  input.focus();
+  showCands();
+  showMode();
+}
+
+function closeCommand() {
+  $('cmd').hidden = true;
+  $('cands').hidden = true;
+  if (backTo && seen(backTo)) backTo.focus();
+  else home();
+  showMode();
+}
+
+// A click elsewhere leaves the line.
+$('cmd-input').addEventListener('blur', () =>
+  setTimeout(() => {
+    if ($('cmd').hidden || document.activeElement === $('cmd-input')) return;
+    $('cmd').hidden = true;
+    showMode();
+  }),
+);
+
+/// What the line may go on with, over it.
+function showCands() {
+  const all = S.state ? S.state.players : [];
+  cands = candidates($('cmd-input').value, { names: all.map((p) => p.name), bots: all.filter((p) => p.bot).map((p) => p.name), now: shared() });
+  candAt = -1;
+  const ol = $('cands');
+  ol.hidden = !cands;
+  ol.innerHTML = '';
+  if (!cands) return;
+  cands.cands.forEach(([word, what], i) => {
+    const li = document.createElement('li');
+    li.innerHTML = `<b>${esc(word)}</b><span>${esc(what)}</span>`;
+    li.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      takeCand(i, true);
+    });
+    ol.append(li);
+  });
+}
+
+/// Puts a candidate into the line; `on`: and goes on from there.
+function takeCand(i, on) {
+  const [word] = cands.cands[i];
+  const input = $('cmd-input');
+  const more = !cands.head.trim() || cands.head.trim() === ':';
+  input.value = `${cands.head}${word}${on && more ? ' ' : ''}`;
+  candAt = i;
+  if (on) return showCands();
+  [...$('cands').children].forEach((li, j) => li.classList.toggle('sel', j === i));
+  return $('cands').children[i].scrollIntoView({ block: 'nearest' });
+}
+
+$('cmd-input').addEventListener('input', showCands);
+$('cmd-input').addEventListener('keydown', (e) => {
+  if (e.isComposing) return;
+  const tab = (e.key === 'Tab' && !e.ctrlKey) || (e.ctrlKey && (e.key === 'n' || e.key === 'p'));
+  if (tab) {
+    e.preventDefault();
+    if (!cands) return;
+    const n = cands.cands.length;
+    const back = e.shiftKey || e.key === 'p';
+    takeCand(candAt < 0 ? (back ? n - 1 : 0) : (candAt + (back ? n - 1 : 1)) % n, n === 1);
+  } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+    e.preventDefault();
+    histAt = clamp(histAt + (e.key === 'ArrowUp' ? -1 : 1), 0, history.length);
+    e.target.value = history[histAt] || '';
+    showCands();
+  } else if (e.key === 'Escape' || (e.ctrlKey && e.key === '[')) {
+    e.preventDefault();
+    e.stopPropagation();
+    closeCommand();
+  }
 });
-$('cmdwin').querySelector('.x').addEventListener('click', closeCommand);
-$('saywin').querySelector('.x').addEventListener('click', closeSay);
-$('msgwin').querySelector('.x').addEventListener('click', () => answer(S.msgNo ? null : false));
-window.addEventListener('resize', () => layoutTiles(true));
+$('cmd-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const line = $('cmd-input').value;
+  closeCommand();
+  runCommand(line);
+});
+
+function runCommand(text) {
+  const line = text.trim().replace(/^:+\s*/, '');
+  if (!line) return undefined;
+  if (history[history.length - 1] !== line) history.push(line);
+  if (history.length > 50) history.shift();
+  if (/^\d+$/.test(line)) return goTab(tabs()[clamp(Number(line) - 1, 0, tabs().length - 1)]);
+  const [word] = line.split(/\s+/);
+  const arg = line.slice(word.length).trim();
+  switch (fullName(word)) {
+    case 'theme': {
+      if (!arg) return pickOwnTheme();
+      const t = findTheme(arg);
+      return t ? setOwnTheme(t.name) : note(`「${arg}」というテーマはありません。:theme だけで一覧が出ます`, true);
+    }
+    case 'setup':
+      return goTab('setup');
+    case 'monitor':
+      S.solo = null;
+      goTab('watch');
+      return layoutTiles(true);
+    case 'map':
+      return normal({ key: 'm' });
+    case 'cam':
+      goTab('watch');
+      if (arg === 'free') return watchKey('o', 1, 0);
+      return ['', 'auto', 'off'].includes(arg) ? setCam(arg || 'auto') : note(':cam auto か free か off です', true);
+    case 'full':
+      return setMax(!S.max);
+    case 'undo':
+      return undo();
+    case 'redo':
+      return redo();
+    case 'help':
+      return help();
+    case 'quit':
+      return askQuit();
+    case 'write':
+      return note('保存はいりません。変えたものは、すぐ効いています');
+    default:
+      return command(`${fullName(word)} ${arg}`.trim(), { line, before: setup() });
+  }
+}
+
+function askQuit() {
+  dialog({ title: 'ログオフ', text: 'この画面からログオフしますか？\n試合は、そのまま続きます。', buttons: [{ label: 'ログオフする', key: 'y', run: signOut }], esc: 'やめる' });
+}
+
+// ---------------------------------------------------------------- help
+
+const HELP = [
+  [
+    'どこでも',
+    [
+      ['S', '試合を開始する / 取り消す / 終える'],
+      ['gt', '準備とモニターを行き来する'],
+      ['} {', '次の枠、前の枠 (Tab で 1 つずつ)'],
+      ['Ctrl-w h l', '左、右の列'],
+      ['u  Ctrl-r', '変更を元に戻す、やり直す'],
+      [':', 'コマンド (Tab で続きが出る)'],
+      ['i', '全員にメッセージ'],
+      ['y', '参加用の URL をコピー'],
+      ['T', 'この画面のテーマ'],
+      ['Esc', '閉じる、戻る'],
+    ],
+  ],
+  [
+    '準備の行',
+    [
+      ['j k', '行を移る ({n}j で n 行、gg G で端)'],
+      ['h l', '1 ずつ変える、切り替える'],
+      ['H L', '5 ずつ変える'],
+      ['Enter', '数を打つ、一覧を開く'],
+      ['15 Enter', '15 にする'],
+      ['x', '「各自」に戻す'],
+    ],
+  ],
+  [
+    'モニター',
+    [
+      ['hjkl', 'タイルを選ぶ'],
+      ['Enter', '1 つだけ大きく映す、一覧に戻る'],
+      ['m', 'マップを大きく'],
+      ['F', '画面いっぱいに映す'],
+      ['a  o', 'カメラを自動に、手で動かす'],
+      ['+ - =', '1 ページの人数を増やす、減らす、自動'],
+      ['] [', '次のページ、前のページ'],
+      ['c  s  b', '自動でめくる、並べ方、bot も映す'],
+    ],
+  ],
+  [
+    '参加者',
+    [
+      ['j k', '選ぶ'],
+      ['/', '名前で探す'],
+      ['Enter', 'その人の視点を大きく映す'],
+      ['w', '観戦に回す'],
+      ['dd', '退出させる'],
+      ['h l', 'bot の強さ'],
+    ],
+  ],
+];
+
+function help() {
+  const box = document.createElement('div');
+  box.className = 'help';
+  box.innerHTML = `<p>マウスだけでも、すべて操作できます。ボタンの名前の (S) のような文字が、そのキーです。</p>${HELP.map(([name, list]) => `<section><h3>${name}</h3><dl>${list.map(([k, what]) => `<dt>${esc(k)}</dt><dd>${esc(what)}</dd>`).join('')}</dl></section>`).join('')}`;
+  dialog({ title: '操作の一覧', body: box, wide: true, buttons: [{ label: '閉じる', key: 'Enter' }] });
+}
+
+// ---------------------------------------------------------------- the mouse
+
+/// A button does what it does and leaves the cursor in its place: keys go
+/// on from where they were.
+document.addEventListener('mousedown', (e) => {
+  // (Nor does a click on nothing take the cursor away; it leaves `:`.)
+  if (!e.target.closest('button, input, select, label, [tabindex], #log, .url, pre')) e.preventDefault();
+  // (The path, not the element: a list that was clicked is drawn anew.)
+  if (document.activeElement === $('cmd-input') && !e.composedPath().includes($('cmd'))) closeCommand();
+  const b = e.target.closest('button');
+  if (!b || b.closest('.row, #dialog, #picker, #signin')) return;
+  e.preventDefault();
+  const el = b.closest('[data-place]');
+  if (b.matches('.stop')) b.focus();
+  else if (el && !el.contains(document.activeElement)) goPlace(el.dataset.place);
+});
+
+const click = (id, act) => $(id).addEventListener('click', act);
+click('go', go);
+click('to-lobby', () => send({ t: 'lobby' }));
+click('bots-none', () => setMix([0, 0, 0, 0, 0], 'bot をすべて外しました'));
+click('m-mode', help);
+click('cmd-open', () => openCommand());
+click('mine', pickOwnTheme);
+click('msg-undo', undo);
+click('hints', (e) => {
+  const b = e.target.closest('[data-press]');
+  if (b) press(b.dataset.press);
+});
+click('qr', bigQr);
+click('t-full', () => setMax(!S.max));
+click('max-off', () => setMax(false));
+click('t-back', () => toggleSolo(null));
+click('t-prev', () => watchKey('[', 1, 0));
+click('t-next', () => watchKey(']', 1, 0));
+click('a-solo', seePerson);
+click('a-watch', toWatch);
+click('a-kick', kick);
+click('a-weaker', () => stepSkill(-1));
+click('a-stronger', () => stepSkill(1));
+click('dialog-x', () => over && over.keys('Escape', 1));
+click('picker-x', () => over && over.keys('Escape', 1));
+click('shade', () => over && over.keys('Escape', 1));
+for (const b of document.querySelectorAll('#tabs [role="tab"]')) b.addEventListener('click', () => goTab(b.dataset.tab));
+
+$('people').addEventListener('click', (e) => {
+  const tr = e.target.closest('tr[data-id]');
+  if (!tr) return;
+  select(numberOr(tr.dataset.id));
+  if (S.sel === 'bots') seePerson();
+});
+$('people').addEventListener('dblclick', (e) => e.target.closest('tr[data-id]') && S.sel !== 'bots' && seePerson());
+$('find').addEventListener('input', (e) => setFind(e.target.value));
+$('find').addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter' || e.isComposing) return;
+  // Picked: the list as it was, with the cursor on them.
+  leaveTyping(e.target);
+});
+$('say-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const text = $('say').value.trim();
+  $('say').value = '';
+  if (text) send({ t: 'say', text }, { quiet: true });
+  leaveTyping($('say'));
+});
+$('signin-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const k = $('signin-key').value.trim();
+  if (k) signIn(k);
+});
+
+on('note', note);
+on('select', select);
+on('home', () => goPlace('watch'));
+on('camera', () => {
+  camera = true;
+  showMode();
+  renderHints();
+});
 
 // ---------------------------------------------------------------- start
 
 (function start() {
   const m = location.hash.match(/key=([^&]+)/);
-  let key = null;
+  let k = null;
   if (m) {
     try {
-      key = decodeURIComponent(m[1]);
+      k = decodeURIComponent(m[1]);
     } catch {
-      key = m[1];
+      k = m[1];
     }
     // Out of the address bar (and history) at once.
-    history.replaceState(null, '', location.pathname + location.search);
+    window.history.replaceState(null, '', location.pathname + location.search);
   }
-  key = key || storeGet();
-  loadView();
-  setFocus(1);
-  setMode('normal');
-  if (key) signIn(key);
+  makeRows();
+  startWatch();
+  wear(own.theme);
+  document.body.dataset.tab = S.tab;
+  showMode();
+  k = k || keptKey();
+  if (k) signIn(k);
   else showSignin('');
-  requestAnimationFrame(frame);
 })();
