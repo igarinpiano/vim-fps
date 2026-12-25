@@ -313,6 +313,16 @@ pub enum ServerMsg {
         /// The ring is on (a shrinking circle; outside it hurts).
         #[serde(default)]
         ring: bool,
+        /// What the host sets for everyone, see `Shared`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        shared: Vec<String>,
+    },
+    /// What the host sets for everyone from now on: words of the browser's
+    /// `:set` (`theme=95`, `nocompass`), all of them each time. In force
+    /// over the player's own settings while they are on this host. (Clients
+    /// that predate it ignore it, so the protocol number stays.)
+    Shared {
+        set: Vec<String>,
     },
     Error {
         text: String,
@@ -602,6 +612,9 @@ pub struct AdminState {
     pub bot_mix: Vec<u32>,
     #[serde(default)]
     pub bot_order: BotOrder,
+    /// What is set for everyone (`ServerMsg::Shared`).
+    #[serde(default)]
+    pub shared: Vec<String>,
     /// Ranked as in the match.
     pub players: Vec<AdminPlayer>,
     pub tanks: Vec<TankState>,

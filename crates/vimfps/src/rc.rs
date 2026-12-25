@@ -33,6 +33,7 @@ const VALUE_KEYS: &[&str] = &[
     "admin",
     "admin-port",
     "admin-bind",
+    "set",
 ];
 /// `host` keys that are switches (`tunnel`, or `tunnel=on` / `tunnel=off`).
 const FLAG_KEYS: &[&str] = &[
@@ -97,7 +98,8 @@ pub struct HostLines {
 }
 
 /// Reads the `host` lines. `base`: the file's folder (a relative `skin=`
-/// path is from there).
+/// path is from there). After the word `set`, the rest of a line is what
+/// `--set` takes: `host set theme=95 nocompass`.
 pub fn host_lines(text: &str, base: &Path) -> HostLines {
     let mut out = HostLines::default();
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -116,7 +118,21 @@ pub fn host_lines(text: &str, base: &Path) -> HostLines {
                 .push(format!("{n}: 知らないコマンドです (飛ばします): {cmd}"));
             continue;
         }
-        for word in rest {
+        let mut rest = rest.iter();
+        while let Some(word) = rest.next() {
+            if word == "set" {
+                // (Each word attached: none can be taken for another option.)
+                let words = rest.by_ref().map(|w| format!("--set={w}"));
+                let before = out.args.len();
+                out.args.extend(words);
+                if out.args.len() == before {
+                    out.warnings.push(format!(
+                        "{n}: set の後に設定を書いてください (host set theme=95)"
+                    ));
+                }
+                out.count += out.args.len() - before;
+                break;
+            }
             let (key, value) = match word.split_once('=') {
                 Some((k, v)) => (k.replace('_', "-"), Some(v.to_string())),
                 None => (word.replace('_', "-"), None),
@@ -304,6 +320,7 @@ pub const TEMPLATE: &str = r#"" vim-fps の設定ファイル (.vimfpsrc)。Vim 
 " host admin-port=7778                   " 管理ページを別のポートに (Codespaces ではこのポートを非公開のままにする)
 " host name=vim-fps\ サーバー           " 空白は \ を前に付ける
 " host skin=./my-skin                    " 全員に配るスキン (skin.json のあるフォルダー。このファイルからの相対パス)
+" host set theme=95 fov=90 nocompass     " 全員の設定をそろえる (:set と同じ書き方。参加者がこのサーバーにいる間だけ)
 "#;
 
 #[derive(clap::Args)]
@@ -433,6 +450,51 @@ mod tests {
         );
         assert_eq!(h.count, 7);
         assert!(h.warnings.is_empty(), "{:?}", h.warnings);
+    }
+
+    #[test]
+    fn settings_for_everyone() {
+        let h = host_lines(
+            "host bots=3 set theme=95 nocompass \" a comment\nset fov=70\nhost set=minimap=on\nhost set\n",
+            Path::new("."),
+        );
+        assert_eq!(
+            h.args,
+            [
+                "--bots",
+                "3",
+                "--set=theme=95",
+                "--set=nocompass",
+                "--set",
+                "minimap=on"
+            ],
+            "the browser's own `set` line is not the host's"
+        );
+        assert_eq!(h.count, 4);
+        assert_eq!(h.warnings.len(), 1, "{:?}", h.warnings);
+        assert!(h.warnings[0].starts_with("4: "));
+        // As the command line takes them.
+        let args = ["vimfps", "host"].into_iter().map(String::from);
+        let more = ["--set", "theme=gta6", "fov=90", "--bots", "5"];
+        let cli = <crate::Cli as clap::Parser>::try_parse_from(
+            args.chain(h.args.iter().cloned())
+                .chain(more.into_iter().map(String::from)),
+        )
+        .unwrap();
+        let Some(crate::Cmd::Host(host)) = cli.cmd else {
+            panic!()
+        };
+        assert_eq!(host.bots, 5);
+        assert_eq!(
+            host.set,
+            [
+                "theme=95",
+                "nocompass",
+                "minimap=on",
+                "theme=gta6",
+                "fov=90"
+            ]
+        );
     }
 
     #[test]

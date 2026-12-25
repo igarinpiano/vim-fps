@@ -36,6 +36,7 @@ custom bots=8 skill=4 rule=last time=15
 host bots=5 bot-skill=4 time-limit=15
 host tunnel password=合言葉
 host name=週末\ サーバー        " 空白は前に \ を付ける
+host set theme=95 fov=90       " 参加者全員の設定をそろえる
 ```
 
 - 1 行に 1 つのコマンド。行の先頭の `:` は書いても書かなくてもかまいません (`:set sens=8` も可)
@@ -123,6 +124,7 @@ vimfps host --no-config # 設定ファイルを読まずに起動
 | `no-respawn` | `no-respawn` | 復活なし (最後の 1 人が勝つラウンド制) |
 | `no-ring` | `no-ring` | リングなし |
 | `no-tanks` | `no-tanks` | 戦車なし |
+| `set` | `set theme=95 fov=90 nocompass` | 参加者全員の設定をそろえる ([下](#全員の設定をそろえる-host-set))。行の終わりまでが設定です |
 | `skin` | `skin=./my-skin` | 参加者全員に配るスキン ([下](#全員に配る-ホストのスキン)) |
 | `web` | `web=embedded` | 配信する Web クライアント |
 | `no-update-check` | `no-update-check` | 起動時に新しい版を確認しない |
@@ -132,6 +134,30 @@ vimfps host --no-config # 設定ファイルを読まずに起動
 | `admin-bind` | `admin-bind=0.0.0.0` | 管理ページのポートの待ち受けアドレス (既定 `127.0.0.1`) |
 | `admin-tunnel` | `admin-tunnel` | 管理ページを別の Quick Tunnel で公開 |
 | `autostart` | `autostart` | 管理者を待たずに試合を始め、自動で次の試合へ (以前の動き) |
+
+### 全員の設定をそろえる (host set)
+
+`host set` の後に [`:set` の設定](https://github.com/igarinpiano/vim-fps#設定-set)を書くと、そのホストに参加した全員がその設定になります。コマンドラインの `vimfps host --set theme=95 fov=90` と同じです。
+
+```vim
+host set theme=95              " 全員 Windows 95 風
+host set fov=90 nocompass      " 何行でも、1 行に何個でも
+```
+
+- `set` の行 (`host` の付かないもの) は自分のブラウザーの設定で、参加者には配りません
+- 参加者がそのサーバーにいる間だけ、各自の設定より優先されます。各自の設定は書き換えません。サーバーを出れば元に戻ります。その間に `:set` や `:theme` で変えた分は保存され、出たあとに使われます
+- 起動した後は、ホストの端末か管理ページの `:` で変えられます。`set theme=gta6` ですぐ全員に反映、`set theme&` で theme だけそれぞれの設定に戻す、`set all&` で全部戻す、`set` だけで一覧
+- コマンドラインの `--set` はファイルの分に重ねます (同じ設定はコマンドラインが優先)。ファイルの分を使わないときは `--set 'all&'` を先に書きます
+- 値が正しくないとき・そろえられない設定のときは、使える値を表示して起動しません
+
+| そろえられるもの | 設定 |
+|---|---|
+| 見た目 | `theme` `worldtheme` `minimap` `fov` `compass` `markers` `nameplates` `hpbars` `dmgnum` `cardboard` `showcmd` `showfps` `netstat` |
+| 視点の速さ | `sensitivity` `accelafter` `accel` `maxspeed` `adssens` `step` `aimdelay` `fastlook` `zoomsens` `turnangle` |
+| 動きの滑らかさ | `adsanim` `moveaccel` `turnanim` `interp` (まとめて `smooth` / `nosmooth`) |
+| 観戦 | `killcam` `autocam` `autopip` |
+
+人や端末によって違うものは、いつも各自のままです: `name` `forward` `invert` `timeoutlen` `touch` `autojoin`、音 (`volume` `speakers` `spatial` `reverb` `eq`)、揺れとアニメーション (`bob` `uianim`)。
 
 ---
 
@@ -247,6 +273,7 @@ neon/
 
 [テーマ](https://github.com/igarinpiano/vim-fps#テーマ-theme)は見た目がひとそろいになっているので、`xp` 以外を選んでいるあいだは、同梱とホストのテクスチャと UI の色は使いません (混ざって別の見た目になるのを避けるためです)。`:set noworldtheme` で 3D の世界をいつもの見た目にしているときは、同梱とホストのテクスチャが見えます。
 自分のスキンの色は、テーマの中でも窓の地や文字などに効きます。タイトルバーやタスクバーのように、テーマが独自に描いているところは変わりません。
+ホストが[全員のテーマをそろえている](#全員の設定をそろえる-host-set)ときは、4 の見た目 (音のほか) と 5 は使いません。全員が同じ見た目になります。
 
 ### スキンを入れる・使う
 

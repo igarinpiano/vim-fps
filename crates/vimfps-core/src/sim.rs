@@ -222,6 +222,9 @@ pub struct Config {
     /// the admin starts a match, and goes back there after the results.
     /// false: matches start by themselves, one after another (practice).
     pub managed: bool,
+    /// What the host sets for everyone: `:set` words, checked by the host
+    /// (`ServerMsg::Shared`). The room only passes them on.
+    pub shared: Vec<String>,
 }
 
 impl Default for Config {
@@ -240,6 +243,7 @@ impl Default for Config {
             ring: true,
             tanks: true,
             managed: false,
+            shared: Vec::new(),
         }
     }
 }
@@ -1490,6 +1494,7 @@ impl Room {
                 spectator: spectate,
                 bot_skill: self.cfg.bot_skill,
                 ring: self.ring.is_some(),
+                shared: self.cfg.shared.clone(),
             },
         );
         if spectate {
@@ -2642,6 +2647,19 @@ impl Room {
         Ok(format!("{name} を観戦に回しました"))
     }
 
+    /// What is set for everyone (`:set` words).
+    pub fn shared(&self) -> &[String] {
+        &self.cfg.shared
+    }
+
+    /// Sets that, for those here at once and for those who come.
+    pub fn share(&mut self, set: Vec<String>) {
+        if self.cfg.shared != set {
+            self.cfg.shared = set.clone();
+            self.send(Target::All, ServerMsg::Shared { set });
+        }
+    }
+
     /// A message to everyone from the admin.
     pub fn announce(&mut self, from: &str, text: &str) -> Result<String, String> {
         let text = sanitize(text, CHAT_MAX);
@@ -2719,6 +2737,7 @@ impl Room {
             next: self.next_settings(),
             bot_mix: self.bot_mix().to_vec(),
             bot_order: self.bot_order,
+            shared: self.cfg.shared.clone(),
             players,
             tanks: self.tank_states(),
             grenades: self.grenade_states(),
@@ -5709,6 +5728,42 @@ mod tests {
         r.tick(1.0 / 60.0);
         assert_eq!(r.phase(), Phase::Lobby);
         assert!(!alive(&r, b));
+    }
+
+    #[test]
+    fn what_the_host_sets_for_everyone_reaches_everyone() {
+        let mut r = managed(0);
+        // Nothing set: nothing said (older clients see what they know).
+        let a = r.join("alice", None, PROTOCOL, false).unwrap();
+        let first = r.drain();
+        assert!(first.iter().any(|(to, m)| *to == Target::One(a)
+            && matches!(m, ServerMsg::Welcome { shared, .. } if shared.is_empty())));
+        let words = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        r.share(words(&["theme=95", "nocompass"]));
+        assert_eq!(
+            r.drain(),
+            [(
+                Target::All,
+                ServerMsg::Shared {
+                    set: words(&["theme=95", "nocompass"])
+                }
+            )]
+        );
+        assert_eq!(r.admin_state().shared, words(&["theme=95", "nocompass"]));
+        // The same again is no news.
+        r.share(words(&["theme=95", "nocompass"]));
+        assert!(r.drain().is_empty());
+        // Who comes later has it from the start, watching or playing.
+        for spectate in [false, true] {
+            let b = r.join("bob", None, PROTOCOL, spectate).unwrap();
+            assert!(r.drain().iter().any(|(to, m)| *to == Target::One(b)
+                && matches!(m, ServerMsg::Welcome { shared, .. } if shared.len() == 2)));
+        }
+        r.share(Vec::new());
+        assert_eq!(
+            r.drain(),
+            [(Target::All, ServerMsg::Shared { set: Vec::new() })]
+        );
     }
 
     #[test]
