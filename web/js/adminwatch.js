@@ -449,7 +449,7 @@ export function watchKey(key, n, count) {
       note(v ? `${v} 秒ごとに次のページへ進みます` : '自動でページを進めるのをやめました');
       return true;
     }
-    case 's':
+    case 'r':
       setOrder(own.order === 'name' ? 'rank' : 'name');
       return true;
     case 'b':

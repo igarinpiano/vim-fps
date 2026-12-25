@@ -94,6 +94,11 @@ export class Row {
         e.stopPropagation();
         if (e.key !== 'Enter') input.value = this.was;
         this.el.focus();
+      } else if (e.key.length === 1 && !/[0-9０-９]/.test(e.key) && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        // No part of a number: done with it, and the key is one of the
+        // page's (it goes on to the document).
+        e.preventDefault();
+        this.el.focus();
       }
     });
   }

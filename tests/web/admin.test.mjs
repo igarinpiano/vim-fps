@@ -6,6 +6,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { COMMANDS, HOST_COMMANDS, PAGE_COMMANDS, SHARED, candidates, fullName, optionOf } from '../../web/js/admincmd.js';
+import { letter, meantKey } from '../../web/js/adminkeys.js';
+import { urlPieces } from '../../web/js/adminstate.js';
 import { OPTIONS } from '../../web/js/settings.js';
 import { DEFAULT_THEME, THEMES } from '../../web/js/themes.js';
 
@@ -98,6 +100,57 @@ test('page: every element a script asks for is there, once', () => {
   assert.ok(asked.length > 60);
   for (const id of new Set(asked)) assert.ok(ids.includes(id), `#${id}`);
   for (const place of ['rules', 'bots', 'look', 'join', 'watch', 'match', 'people', 'log']) assert.match(html, new RegExp(`data-place="${place}"`));
+});
+
+test('keys: a letter is that letter, with Caps Lock and the Japanese input too', () => {
+  assert.equal(meantKey({ key: 's', code: 'KeyS' }), 's');
+  assert.equal(meantKey({ key: 'S', code: 'KeyS', shiftKey: true }), 'S');
+  // Caps Lock changes nothing.
+  assert.equal(meantKey({ key: 'J', code: 'KeyJ' }, true), 'j');
+  assert.equal(meantKey({ key: 'h', code: 'KeyH', shiftKey: true }, true), 'H');
+  // The Japanese input: kept to itself, full-width, or kana by its place.
+  assert.equal(meantKey({ key: 'Process', code: 'KeyS', keyCode: 229 }), 's');
+  assert.equal(meantKey({ key: 'Process', code: 'KeyF', keyCode: 229, shiftKey: true }), 'F');
+  assert.equal(meantKey({ key: 'ｓ', code: 'KeyS' }), 's');
+  assert.equal(meantKey({ key: 'と', code: 'KeyS' }), 's');
+  assert.equal(meantKey({ key: 'Process', code: 'Digit5', keyCode: 229 }), '5');
+  assert.equal(meantKey({ key: '５', code: 'Digit5' }), '5');
+  for (const [key, want] of [['：', ':'], ['／', '/'], ['・', '/'], ['？', '?'], ['｝', '}'], ['」', ']'], ['ー', '-']]) assert.equal(meantKey({ key, code: 'Quote' }), want);
+  assert.equal(meantKey({ key: 'Process', code: 'Enter', keyCode: 229 }), 'Enter');
+  assert.equal(meantKey({ key: 'Process', code: 'ArrowDown', keyCode: 229 }), 'ArrowDown');
+  assert.equal(meantKey({ key: '[', code: 'BracketLeft', ctrlKey: true }), 'Escape');
+});
+
+test('keys: large or small is the same, but where it is two keys', () => {
+  for (const k of ['s', 'S']) assert.equal(letter(k), 'S');
+  for (const k of ['f', 'F']) assert.equal(letter(k), 'F');
+  for (const k of ['y', 'Y']) assert.equal(letter(k), 'y');
+  for (const k of ['h', 'H', 'l', 'L', 'g', 'G', 'o', 'O']) assert.equal(letter(k), k);
+  assert.equal(letter('Enter'), 'Enter');
+  assert.equal(letter(':'), ':');
+  // Every letter written on a button is one the page takes, both ways.
+  for (const [, k] of html.matchAll(/\(<u>([a-z])<\/u>\)/gi)) assert.equal(letter(k), k, `(${k})`);
+});
+
+test('join: lines of an address end between its words', () => {
+  const same = (text, want) => {
+    assert.deepEqual(urlPieces(text), want);
+    assert.equal(urlPieces(text).join(''), text);
+  };
+  same('functional-key-classes-biotechnology.trycloudflare.com', ['functional-', 'key-', 'classes-', 'biotechnology.', 'trycloudflare.com']);
+  same('example.com', ['example.com']);
+  same('my-pc.local:7777', ['my-', 'pc.local:7777']);
+  // Numbers, and names of one word, stay whole.
+  for (const whole of ['192.168.1.5:7777', 'localhost:7777', '[fe80::1]:7777']) same(whole, [whole]);
+});
+
+test('page: what can be made large is a place of its own', () => {
+  const zooms = [...html.matchAll(/data-zoom="(\w+)"/g)].map((m) => m[1]);
+  assert.deepEqual(zooms, ['people', 'log']);
+  for (const z of zooms) {
+    assert.ok(html.includes(`id="p-${z}" class="window" data-place="${z}"`), z);
+    assert.ok(css.includes(`body[data-big="${z}"] #p-${z}`), z);
+  }
 });
 
 test('page: a key written on a button is one it has', () => {
