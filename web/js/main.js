@@ -1,21 +1,23 @@
 // vim-fps browser client: title menu, connection, input, prediction, HUD.
 
-import { Settings, OPTIONS, SMOOTH_GROUP } from './settings.js';
-import { Vim, Aim, MODES } from './vim.js';
+import { Settings, OPTIONS, SMOOTH_GROUP, cutText } from './settings.js';
+import { Vim, Aim, MODES, plainKey } from './vim.js';
 import { WsConnection, LocalConnection, parseServerUrl, PROTOCOL } from './net.js';
-import { World, wantVelocity, eyeHeight, GUNS, ACCEL, RUN_SPEED, SNEAK_SPEED, wrapAngle, bearing, TANK, pushOutOfTanks } from './world.js';
+import { World, wantVelocity, eyeHeight, GUNS, ACCEL, RUN_SPEED, SNEAK_SPEED, wrapAngle, bearing, TANK, tankHold, pushOutOfTanks } from './world.js';
 import { TouchPad } from './touch.js';
 import { Director } from './director.js';
 import { Sound, EVENT_SOUNDS } from './audio.js';
 import { TEXTURE_SLOTS, MAX_TEXTURE_BYTES, TextureStore, slotOf, parseSize, loadImage, fetchPack } from './textures.js';
 import { Profile } from './profile.js';
-import { parseRc, applyRc, buildRc, customCommand, tokenize, isRcName, CUSTOM_DEFAULTS, MAX_BOTS_BROWSER, RC_NAME, DOC_URL } from './rc.js';
+import { parseRc, applyRc, buildRc, customCommand, tokenize, stepChoice, isRcName, CUSTOM_DEFAULTS, MAX_BOTS_BROWSER, RC_NAME, DOC_URL } from './rc.js';
+import { candidates } from './complete.js';
+import { places, placeText } from './ranks.js';
 import { SkinStore, skinLayer, skinName, readBundle, readZip, writeZip, filesFromDrop, UI_VARS } from './skin.js';
 import { VERSION } from './version.js';
 import { halfWidth } from './lens.js';
 import { BOOT_TIME, deathScreen } from './death.js';
 import { EQ_PRESETS, EQ_TYPE_NAMES, parseEq, formatEq, eqGraph, apoToEq, looksLikeApo } from './eq.js';
-import { THEMES, DEFAULT_THEME, findTheme, completeTheme } from './themes.js';
+import { THEMES, DEFAULT_THEME, findTheme } from './themes.js';
 import { ThemeHud } from './themehud.js';
 import { decorate, lettering } from './themedeco.js';
 import { paint } from './worldart.js';
@@ -70,6 +72,7 @@ const game = {
   pitch: 0,
   alive: false,
   held: { fwd: false, back: false, left: false, right: false },
+  // {n}hjkl under way: { dir, metres: left to go }, in a tank { dir, secs }.
   timed: null,
   shiftDown: false,
   sneak: false,
@@ -81,6 +84,7 @@ const game = {
   turnLeft: 0,
   lastSend: 0,
   lastInput: '',
+  lastHeld: '',
   pings: new Map(),
   pingSeq: 0,
   ping: null,
@@ -95,7 +99,8 @@ const game = {
   kick: 0,
   // Kills since you last (re)spawned (some themes show them).
   streak: 0,
-  leaving: false,
+  // How good the bots are (1 to 5).
+  botSkill: 3,
   // Watching (spectator, or out of a no-respawn round): whom we follow
   // (player id), or a free camera {x, y, z, yaw, pitch}.
   watching: false,
@@ -134,6 +139,7 @@ function resetGame() {
     zoom: 0,
     turnLeft: 0,
     streak: 0,
+    botSkill: 3,
     intermission: null,
     lobby: false,
     countdown: null,
@@ -154,10 +160,16 @@ function resetGame() {
     ring: null,
   });
   tankSteps.clear();
-  for (const id of ['ringwarn', 'prompt']) show(id, false);
+  foes.clear();
+  muzzleAt.clear();
+  for (const id of ['ringwarn', 'prompt', 'hull']) show(id, false);
   showPip(null);
+  resetTaskbar();
   game.roster = new Map();
   game.steps = new Map();
+  game.shots = [];
+  game.spotted = new Map();
+  game.seen = new Map();
   netStats.rtts = [];
   netStats.snaps = [];
   netStats.last = null;
@@ -166,6 +178,14 @@ function resetGame() {
 
 // Distance each tank has rolled since its last engine sound (by id).
 const tankSteps = new Map();
+
+/// The task bar as index.html has it: nothing in the hands, no match on.
+function resetTaskbar() {
+  const texts = { 'tb-weapon': '—', 'tb-items': '—', 'hp-text': '100', 'tb-ping': '', 'tb-kd': '', clock: '--:--' };
+  for (const [id, text] of Object.entries(texts)) setText($(id), text);
+  $('hp-fill').style.width = '100%';
+  $('hp-fill').classList.remove('low');
+}
 
 // ---------------------------------------------------------------- helpers
 
@@ -269,11 +289,25 @@ function fmtTime(s) {
 
 // ---------------------------------------------------------------- windows
 
+/// A window of text. `lines`: a string is a line, an array the cells of a
+/// row (see textTable; rows that follow one another are one table).
 function showMsg(title, lines, isError = false) {
+  // One that comes late (after a download) may find something else open.
+  if (vim.mode === 'command') closeCommand();
+  else if (vim.mode === 'insert') closeChat();
+  else if (vim.mode === 'theme') closeThemes(false);
   $('msg-title').textContent = title;
   const body = $('msg-body');
-  body.innerHTML = '';
-  for (const l of lines) {
+  body.textContent = '';
+  let rows = [];
+  for (const l of [...lines, null]) {
+    if (Array.isArray(l)) {
+      rows.push(l);
+      continue;
+    }
+    if (rows.length) body.appendChild(textTable(rows));
+    rows = [];
+    if (l === null) break;
     const div = document.createElement('div');
     if (isError) div.className = 'err';
     div.textContent = l;
@@ -282,8 +316,8 @@ function showMsg(title, lines, isError = false) {
   show('msgwin');
   body.scrollTop = 0;
   body.scrollLeft = 0;
-  msgReturn = vim.mode === 'command' ? cmdReturn : vim.mode;
-  if (msgReturn === 'msg') msgReturn = game.map ? 'normal' : 'menu';
+  // (One message after another: back to what the first one covered.)
+  if (vim.mode !== 'msg') msgReturn = vim.mode;
   // The screen it opened over (the title menu, the custom match form)
   // goes away until it closes: two windows at once would overlap.
   showBase(null);
@@ -291,11 +325,31 @@ function showMsg(title, lines, isError = false) {
 }
 let msgReturn = 'menu';
 
+/// Rows of cells, each column as wide as what is in it (Japanese takes more
+/// room than the same number of spaces). Columns of numbers line up at the
+/// right, with the name over them.
+function textTable(rows) {
+  const cols = Math.max(...rows.map((r) => r.length));
+  const number = Array.from({ length: cols }, (_, c) => rows.length > 1 && rows.slice(1).every((r) => /^\d+$/.test(r[c] ?? '')));
+  const table = document.createElement('div');
+  table.className = 'tbl';
+  for (const r of rows) {
+    const row = document.createElement('div');
+    for (let c = 0; c < cols; c++) {
+      const cell = document.createElement('span');
+      if (number[c]) cell.className = 'num';
+      cell.textContent = r[c] ?? '';
+      row.appendChild(cell);
+    }
+    table.appendChild(row);
+  }
+  return table;
+}
+
 function closeMsg() {
   show('msgwin', false);
-  const back = msgReturn || (game.map ? 'normal' : 'menu');
-  showBase(back);
-  vim.setMode(back);
+  showBase(msgReturn);
+  vim.setMode(msgReturn);
   syncMode();
 }
 
@@ -310,71 +364,111 @@ function showBase(mode) {
   show('themewin', mode === 'theme');
 }
 
+/// The mode that Esc goes back to from a form opened now: the title or the
+/// form it came from, or the match that is on (never the title in the middle
+/// of one).
+function modeBehind() {
+  if (['menu', 'form', 'normal', 'spectate'].includes(vim.mode)) return vim.mode;
+  return game.map ? 'normal' : 'menu';
+}
+
+/// Every window closed, with what was being typed into it: another match
+/// takes the screen, or the title does.
+function shutWindows() {
+  closeThemes(false);
+  showBase(null);
+  for (const id of ['cmdwin', 'chatwin', 'msgwin', 'inventory', 'mapwin']) show(id, false);
+  $('cmdinput').blur();
+  $('chatinput').blur();
+}
+
 const HELP = [
   'vim-fps — マウス禁止。モードごとにキーの意味が変わります (同時には使えません)',
-  '割り当てのないキーは何もしません。',
+  '割り当てのないキーは何もしません。{n} は、その前に打つ数字です。',
   '',
-  'NORMAL (移動)                         VIEW (v: 構えて視点移動。歩けない)',
-  '  h j k l   左 前 後 右 (前は :set forward)   h j k l   視点 (カーソルと同じ向き)',
-  '  Shift     押している間スニーク          H J K L   速く回す (:set fastlook)',
-  '  {n}k      n メートル歩く               {n}l      n 目盛り回す (:set step)',
-  '  , .       左 / 右に 45° 旋回 ({n}, 可)   短押し    1 目盛り (0.2°)',
-  '  ~         180° 振り返る                 長押し    ゆっくり→加速 (:set accelafter)',
-  '  f         撃つ / 選んだアイテムを使う     v         スコープ切り替え',
-  '  {n}dd     グレネード (n=1〜5 で強さ)      f / {n}dd / r / *',
-  '  r         リロード                       Esc       NORMAL へ',
-  '  y         足元の銃を拾う (最大 2 丁)         長押しの加速はスコープ (v 2 回目) だけ。1 段階目は等速 (:set adssens)',
-  '  e         戦車に乗る / 降りる (近くで)',
-  '  gt        銃を持ち替え                  INVENTORY (s)',
-  '  *         照準の近くの敵をマーク (6 秒)     j / k     選ぶ (gg 先頭, G 末尾, 数字)',
-  '  s         インベントリ                     Enter/Esc 閉じる → f で使う',
-  '  m         マップ',
-  '  i         チャット (全員に届きます)',
-  '  :         コマンド                      Esc の代わりに Ctrl-[ も使えます',
+  ['NORMAL', '移動', 'VIEW', 'v で構えて視点移動 (歩けません)'],
+  ['  h j k l', '左 後 前 右 (:set forward=j で前後を逆に)', '  h j k l', '視点 (カーソルと同じ向き)'],
+  ['  Shift', '押している間スニーク', '  H J K L', '速く回す (:set fastlook)'],
+  ['  {n}k', 'n メートル歩く (h j l も)', '  {n}l', 'n 目盛り回す (:set step)'],
+  ['  , .', '左 / 右に 45° 旋回 ({n}, も)', '  短押し', '1 目盛り (0.2°)'],
+  ['  ~', '180° 振り返る', '  長押し', '回し続ける (スコープでは途中から加速)'],
+  ['  Esc', '{n}k や旋回を途中で止める', '  v', 'スコープに切り替え (もう一度で戻る)'],
+  ['  f', '撃つ / 選んだアイテムを使う', '  f r {n}dd e *', 'NORMAL と同じ'],
+  ['  {n}dd', 'グレネード (n = 1〜5 で強さ)', '  Esc', 'NORMAL へ'],
+  ['  r', 'リロード'],
+  ['  y', '足元の銃を拾う (最大 2 丁)', 'INVENTORY', 's'],
+  ['  gt', '銃を持ち替え', '  j k', '選ぶ (gg 先頭、G 末尾、数字)'],
+  ['  *', '照準の近くの敵をマーク (6 秒)', '  Enter Esc', '閉じる → f で使う'],
+  ['  e', '戦車に乗る / 降りる (近くで)'],
+  ['  s', 'インベントリ', 'MAP', 'm'],
+  ['  m', 'マップ', '  Esc m', '閉じる'],
+  ['  i', 'チャット (全員に届きます)'],
+  ['  :', 'コマンド', '', 'Esc の代わりに Ctrl-[ も使えます'],
   '',
   '索敵: 画面上のコンパスに、銃声 (赤 ●)・近くの足音 (橙 ●)・マークした敵 (黄 ▼) の方向が出ます。',
   '      見えている敵の頭上には ▼ が付きます。スニーク中の足音はコンパスに出ません。',
   '',
-  '戦車: 近くで e で乗り込む。k / j 前進・後退、h / l 車体を旋回 (砲塔も一緒に回る)、v で砲を構えて hjkl で狙う (構え中は走れない)、',
-  '      f で砲撃 (装填 3 秒、着弾で爆発)、e で降りる。銃弾はほとんど効かない (15%)。グレネードと砲弾が有効。壊されると中の人も倒れる。',
+  '戦車: 近くで e で乗り込む。k / j で前進・後退、h / l で車体を旋回 (砲塔も一緒に回る)、v で砲を構えて hjkl で狙う (構え中は走れない)、',
+  '      f で砲撃 (装填 3 秒、着弾で爆発)、e で降りる。{n}k / {n}j は n メートル、{n}h / {n}l は車体を n 度。',
+  '      コンパスの下の図が車体の向きです (上が今見ている方。k は図の △ の方へ進む)。',
+  '      銃弾はほとんど効かない (15%)。グレネードと砲弾が有効。壊されると中の人も倒れる。',
   'リング: オレンジ色の壁の外にいると体力が減ります (段階が進むほど速く)。マップ (m) に今の円 (赤) と次の円 (白) が出ます。',
   '',
-  'コマンド',
-  '  :spec                武器・移動などの数値 (弾速・ダメージ・連射速度…)',
-  '  :set                 変更した設定     :set all       すべての設定',
-  '  :set adssens=30      構えの長押し速度  :set sens=8    スコープの長押しの初速',
-  '  :set accel=inf       加速の後は即最高速',
-  '  :set step=0.1        1 目盛りの角度    :set accelafter=800 ゆっくりの時間を長く',
-  '  :set zoomsens=0.5    構え・スコープ中をさらに細かく (ズーム率に比例した上に掛かる)',
-  '  :set nosmooth        アニメーション・補間・加速をすべてオフ (瞬時に切り替わる)',
-  '  :set noadsanim       ADS だけ瞬時     :set nomoveaccel 移動の加速度を無限大に',
-  '  :set forward=j       j を前進に       :set invert    視点の上下反転',
-  '  :set touch=on        タッチパッド     :set nocompass  コンパスを消す',
-  '  :set name=名前       名前             :set {opt}&     初期値に戻す',
-  '  :ls                  スコア           :bots 5        bot の数 (練習のみ)',
-  '  :connect URL         サーバーに接続    :practice      練習',
-  '  :join                このページのサーバーに参加 (練習中に試合が始まると自動で参加: :set noautojoin で切る)',
-  '  :fs                  フルスクリーン   :q             タイトルへ',
-  '  :watch               観戦に回る       :play          観戦から試合へ',
-  '  :follow 名前         その人を観戦     :range         射撃訓練場',
-  '  :custom              カスタムマッチ   :botskill 1〜5 bot の強さ (練習のみ)',
-  '  :net                 通信統計 (ping など)  :set netstat  常に右上に表示',
-  '  :set nonameplates    頭上の名前を消す :set nohpbars  頭上の体力ゲージを消す',
-  '  :set nocardboard     段ボールの銃を自分 (と観戦中の選手) の手の中だけにする (地面の銃・他の選手の銃は元の箱)',
-  '  :texture             自分の画像を地面・壁などに貼る (:texture だけで使い方と一覧)',
-  '  :sounds              起動音・エラー音・終了音のファイルの状態',
-  '  :speakers            サラウンド (5.1 / 7.1 など) の設定とスピーカーのテスト (:speakers test)',
-  '  :set nospatial       空間オーディオ (遠くの音・壁の向こうの音がこもる、建物の響き) を切る  :set reverb=50 響きを半分に',
-  '  :eq                  イコライザー (低音を強くするなど。:eq bass  :eq steps  :eq off  :eq load でファイル)',
-  '  :theme               テーマ (窓・HUD・3D の世界・効果音をまとめて着せ替え)。j / k で試して Enter',
-  '  :theme 95            Windows 95 風に    :theme gta6    GTA 6 風に    :theme xp    元に戻す',
-  '  :set noworldtheme    テーマを窓・HUD・音だけにして、3D の世界はいつもの見た目に  :set minimap=on ミニマップを出す',
-  '  :skin                スキン (テクスチャ・効果音・UI の色をまとめたもの)',
-  '  :mkvimrc             設定を .vimfpsrc に書き出す  :source  .vimfpsrc を読み込む (:help config)',
+  'コマンド (Tab で補完、↑ / ↓ で履歴、Ctrl-W / Ctrl-U で消す)',
+  ['  :spec', '武器・移動などの数値 (弾速・ダメージ・連射速度…)'],
+  ['  :set', '変更した設定 (:set all すべての設定、:options 一覧と説明)'],
+  ['  :set {opt}&', '初期値に戻す'],
+  ['  :name 名前', '名前 (16 文字まで)'],
+  ['  :set adssens=30', '構えの長押し速度'],
+  ['  :set sens=8', 'スコープの長押しの初速'],
+  ['  :set accel=inf', '加速の後は即最高速'],
+  ['  :set accelafter=800', 'ゆっくりの時間を長く'],
+  ['  :set step=0.1', '1 目盛りの角度'],
+  ['  :set zoomsens=0.5', '構え・スコープ中をさらに細かく (ズーム率に比例した上に掛かる)'],
+  ['  :set forward=j', 'j を前進に'],
+  ['  :set invert', '視点の上下反転'],
+  ['  :set nosmooth', 'アニメーション・補間・加速をすべてオフ (瞬時に切り替わる)'],
+  ['  :set noadsanim', 'ADS だけ瞬時'],
+  ['  :set nomoveaccel', '移動の加速度を無限大に'],
+  ['  :set touch=on', 'タッチパッド'],
+  ['  :set nocompass', 'コンパスを消す'],
+  ['  :set minimap=on', 'ミニマップを出す'],
+  ['  :set nonameplates', '頭上の名前を消す'],
+  ['  :set nohpbars', '頭上の体力ゲージを消す'],
+  ['  :set nocardboard', '段ボールの銃を自分 (と観戦中の選手) の手の中だけにする (地面の銃・他の選手の銃は元の箱)'],
+  ['  :ls', 'スコア'],
+  ['  :net', '通信統計 (ping など。:set netstat で常に右上に表示)'],
+  ['  :practice', '練習 (:practice 8 で bot 8 体)'],
+  ['  :custom', 'カスタムマッチ'],
+  ['  :range', '射撃訓練場'],
+  ['  :bots 5', 'bot の数 (練習のみ。数字なしで今の数)'],
+  ['  :botskill 4', 'bot の強さ 1〜5 (練習のみ)'],
+  ['  :connect URL', 'サーバーに接続 (つながるまでは今の試合が続きます)'],
+  ['  :join', 'このページのサーバーに参加 (練習中に試合が始まると自動で参加: :set noautojoin で切る)'],
+  ['  :watch', '観戦に回る'],
+  ['  :play', '観戦から試合へ'],
+  ['  :follow 名前', 'その人を観戦'],
+  ['  :q', 'タイトルへ'],
+  ['  :fs', 'フルスクリーン'],
+  ['  :texture', '自分の画像を地面・壁などに貼る (:texture だけで使い方と一覧)'],
+  ['  :sounds', '起動音・エラー音・終了音のファイルの状態'],
+  ['  :speakers', 'サラウンド (5.1 / 7.1 など) の設定とスピーカーのテスト (:speakers test)'],
+  ['  :set nospatial', '空間オーディオ (遠くの音・壁の向こうの音がこもる、建物の響き) を切る'],
+  ['  :set reverb=50', '響きを半分に'],
+  ['  :eq', 'イコライザー (低音を強くするなど。:eq bass  :eq steps  :eq off  :eq load でファイル)'],
+  ['  :theme', 'テーマ (窓・HUD・3D の世界・効果音をまとめて着せ替え)。j / k で試して Enter'],
+  ['  :theme 95', 'Windows 95 風に (:theme gta6 は GTA 6 風、:theme xp で元に戻す)'],
+  ['  :set noworldtheme', 'テーマを窓・HUD・音だけにして、3D の世界はいつもの見た目に'],
+  ['  :skin', 'スキン (テクスチャ・効果音・UI の色をまとめたもの)'],
+  ['  :mkvimrc', '設定を .vimfpsrc に書き出す'],
+  ['  :source', '.vimfpsrc を読み込む (:help config)'],
   '',
-  'SPECTATE (観戦中)      a  自動カメラ (3D の中継視点。選手を自動で切り替え。もう一度押すと選手の視点)  :auto でも',
-  '                       n / N  次 / 前の選手    o  自由視点 (k/j 前後, h/l 旋回, K/J 上下, u/d 見上げる・見下ろす, Shift で速く)',
-  '                       O  空から (hjkl 移動, K/J 高さ, u/d 見下ろす角度, , . 回転)    m  全員が載ったマップ',
+  ['SPECTATE', '観戦中'],
+  ['  a', '自動カメラ (3D の中継視点。選手を自動で切り替え。もう一度押すと選手の視点)。:auto でも'],
+  ['  n N', '次 / 前の選手'],
+  ['  o', '自由視点 (k j 前後、h l 旋回、K J 上下、u d 見上げる・見下ろす、Shift で速く)'],
+  ['  O', '空から (hjkl 移動、K J 高さ、u d 見下ろす角度、, . 回転)'],
+  ['  m', '全員が載ったマップ'],
   '  復活なしの試合で倒されると、倒した相手の視点で観戦します (:set nokillcam で自由視点)',
   '',
   '設定の一覧と説明は :options',
@@ -388,14 +482,15 @@ function specLines(sp) {
     L.push(`弾: 実際に飛ぶ弾 (初速で撃ち出され、重力 ${sp.gravity} m/s² で落ちる。空気抵抗なし)`);
     L.push('    遠くの相手には「届くまでの時間ぶん先」と「落ちるぶん上」を狙います (SR のスコープの目盛り 1〜4 = 100〜400 m)');
     L.push('');
-    L.push('到達時間 / 落下   100 m          200 m          300 m          400 m');
+    const far = [100, 200, 300, 400];
+    L.push(['到達時間 / 落下', ...far.map((d) => `${d} m`)]);
     for (const g of sp.guns) {
-      const cells = [100, 200, 300, 400].map((d) => {
-        if (d > g.range) return '(射程外)'.padEnd(14);
+      const cells = far.map((d) => {
+        if (d > g.range) return '(射程外)';
         const t = d / g.muzzle_velocity;
-        return `${t.toFixed(2)}s ${Math.round(0.5 * sp.gravity * t * t * 100)}cm`.padEnd(14);
+        return `${t.toFixed(2)}s ${Math.round(0.5 * sp.gravity * t * t * 100)}cm`;
       });
-      L.push(`${`${g.name} ${g.muzzle_velocity}m/s`.padEnd(17)}${cells.join(' ')}`);
+      L.push([`${g.name}  ${g.muzzle_velocity} m/s`, ...cells]);
     }
   } else {
     L.push('弾: ヒットスキャン (このサーバーは旧版: 撃った瞬間に着弾)');
@@ -403,13 +498,13 @@ function specLines(sp) {
   L.push('');
   L.push(`HP ${sp.hp}   頭の当たり判定 半径 ${sp.head_radius} m   サーバー ${sp.tick_rate} Hz / 送信 ${sp.snap_rate} Hz`);
   L.push('');
-  L.push('武器   ダメージ(胴/頭)  連射    装弾/予備  リロード  拡散 腰/構え/スコープ  減衰 (距離→倍率)     射程');
+  L.push(['武器', 'ダメージ (胴/頭)', '連射', '装弾/予備', 'リロード', '拡散 腰/構え/スコープ', '減衰 (距離→倍率)', '射程']);
   for (const g of sp.guns) {
     const dmg = `${f(g.damage)}${g.pellets > 1 ? `×${g.pellets}` : ''}/${f(g.damage * g.head_mult)}${g.pellets > 1 ? `×${g.pellets}` : ''}`;
     const rof = `${g.rpm}rpm${g.auto ? ' 連' : ' 単'}`;
     const spread = `${f(g.spread_hip)}°/${f(g.spread_ads)}°/${f(g.spread_scope)}°`;
     const fall = g.min_factor >= 1 ? 'なし' : `${g.falloff_start}m→${g.falloff_end}m ×${g.min_factor}`;
-    L.push(`${g.name.padEnd(5)}  ${dmg.padEnd(15)}  ${rof.padEnd(9)} ${`${g.mag}/${g.reserve_max}`.padEnd(9)}  ${`${g.reload}s`.padEnd(7)}  ${spread.padEnd(19)}  ${fall.padEnd(20)}  ${g.range}m`);
+    L.push([g.name, dmg, rof, `${g.mag}/${g.reserve_max}`, `${g.reload}s`, spread, fall, `${g.range}m`]);
   }
   L.push('  (頭 = 胴 × 倍率。腰撃ちで歩いていると拡散 ×1.3。SG は 1 発で 9 粒。減衰は弾が飛んだ距離で決まる)');
   L.push('  (SR は構えると低倍率スコープ、v でさらに高倍率)');
@@ -452,30 +547,36 @@ function optionsHelp() {
     const v = settings.get(k);
     const cur = o.type === 'bool' ? (v ? k : `no${k}`) : `${k}=${v === Infinity ? 'inf' : v}`;
     const alias = o.alias ? ` (${o.alias.join(', ')})` : '';
-    lines.push(`${cur.padEnd(22)} ${o.desc || ''}${alias}`);
+    // (An equalizer can be hundreds of letters long: :set eq? has them all.)
+    lines.push([cur.length > 28 ? `${cutText(cur, 27)}…` : cur, `${o.desc || ''}${alias}`]);
   }
-  lines.push('');
-  lines.push(`${(settings.get('smooth') ? 'smooth' : 'nosmooth').padEnd(22)} ${SMOOTH_GROUP.join(' ')} をまとめて切り替え`);
+  lines.push([settings.get('smooth') ? 'smooth' : 'nosmooth', `${SMOOTH_GROUP.join(' ')} をまとめて切り替え`]);
   return lines;
 }
 
 function scoreboard() {
   const rows = [...game.roster.values()];
   if (!rows.length) return ['(試合に参加していません)'];
-  const lines = ['  #  名前              キル  デス'];
-  rows.forEach((r, i) => {
-    const me = r.id === game.myId ? '%' : ' ';
-    const tag = r.spectator ? '  観戦' : r.out ? '  脱落' : r.bot ? '  bot' : '';
-    lines.push(`${me}${String(i + 1).padStart(2)}  ${r.name.padEnd(16)}  ${String(r.kills).padStart(4)}  ${String(r.deaths).padStart(4)}${tag}`);
-  });
-  return lines;
+  const playing = rows.filter((r) => !r.spectator);
+  const at = places(playing, game.respawnMode);
+  return [
+    ['   順位', '名前', 'キル', 'デス'],
+    ...rows.map((r) => {
+      const p = at[playing.indexOf(r)];
+      const tag = r.spectator ? '観戦' : r.out ? '脱落' : r.bot ? 'bot' : '';
+      return [`${r.id === game.myId ? '%' : ' '}  ${p ? placeText(p) : '—'}`, r.name, String(r.kills), String(r.deaths), tag];
+    }),
+  ];
 }
 
 // ---------------------------------------------------------------- command line
 
 let cmdReturn = 'menu';
+/// Lines entered before, the newest last; where ↑ / ↓ are among them, and
+/// what had been typed when they were first pressed (null: they were not).
 const history = [];
 let histPos = 0;
+let typed = null;
 
 function openCommand(prefill = '') {
   cmdReturn = vim.mode === 'command' ? cmdReturn : vim.mode;
@@ -491,6 +592,7 @@ function openCommand(prefill = '') {
   const input = $('cmdinput');
   input.value = prefill;
   histPos = history.length;
+  typed = null;
   input.focus();
 }
 
@@ -501,9 +603,58 @@ function closeCommand() {
   syncMode();
 }
 
+/// ↑ / ↓, as in Vim: through the lines that begin with what is typed; past
+/// the newest it is what was typed again.
+function recall(input, step) {
+  typed ??= input.value;
+  let i = histPos + step;
+  while (i >= 0 && i < history.length && !history[i].startsWith(typed)) i += step;
+  if (i < 0) return;
+  histPos = Math.min(i, history.length);
+  input.value = history[histPos] ?? typed;
+}
+
+/// Ctrl with a letter where text is typed, as in Vim: Ctrl-W a word back,
+/// Ctrl-U back to the start, Ctrl-H a letter back, Ctrl-B / Ctrl-E to the
+/// start / end. Returns whether it was one of them.
+function editKey(e) {
+  if (!e.ctrlKey || e.shiftKey || e.altKey || e.metaKey) return false;
+  const el = e.target;
+  const start = el.selectionStart;
+  const end = el.selectionEnd;
+  const before = el.value.slice(0, start);
+  let keep = null;
+  switch (e.key.toLowerCase()) {
+    case 'w':
+      // A run of letters and digits, or one of other signs.
+      keep = before.replace(/(?:[\p{L}\p{N}_]+|[^\p{L}\p{N}_\s]+)?\s*$/u, '');
+      break;
+    case 'u':
+      keep = '';
+      break;
+    case 'h':
+      keep = start === end ? [...before].slice(0, -1).join('') : before;
+      break;
+    case 'b':
+      el.setSelectionRange(0, 0);
+      return true;
+    case 'e':
+      el.setSelectionRange(el.value.length, el.value.length);
+      return true;
+    default:
+      return false;
+  }
+  el.value = keep + el.value.slice(end);
+  el.setSelectionRange(keep.length, keep.length);
+  return true;
+}
+
 $('cmdinput').addEventListener('keydown', (e) => {
   const input = e.target;
   if (e.isComposing) return;
+  const older = e.key === 'ArrowUp' || (e.ctrlKey && e.key === 'p');
+  const newer = e.key === 'ArrowDown' || (e.ctrlKey && e.key === 'n');
+  if (!older && !newer && !['Control', 'Shift', 'Alt', 'Meta'].includes(e.key)) typed = null;
   if (e.key === 'Enter') {
     e.preventDefault();
     submitCommand();
@@ -513,13 +664,14 @@ $('cmdinput').addEventListener('keydown', (e) => {
   } else if (e.key === 'Backspace' && input.value === '') {
     e.preventDefault();
     closeCommand();
-  } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+  } else if (older || newer) {
     e.preventDefault();
-    histPos = Math.max(0, Math.min(history.length, histPos + (e.key === 'ArrowUp' ? -1 : 1)));
-    input.value = history[histPos] || '';
+    recall(input, older ? -1 : 1);
   } else if (e.key === 'Tab') {
     e.preventDefault();
     completeCommand(input, e.shiftKey ? -1 : 1);
+  } else if (editKey(e) || browserKey(e)) {
+    e.preventDefault();
   }
   e.stopPropagation();
 });
@@ -527,60 +679,79 @@ $('cmdinput').addEventListener('keydown', (e) => {
 /// What Tab last put into the command line: { value, head, cands, i }.
 let completed = null;
 
-/// Tab: completes option names and values (:set) and themes (:theme).
-/// Again: the next candidate (Shift: the one before).
+/// Tab: completes commands, option names and values (:set) and themes
+/// (complete.js). Again: the next candidate (Shift: the one before).
 function completeCommand(input, step) {
   if (completed && completed.value === input.value && completed.cands.length > 1) {
     const n = completed.cands.length;
     completed.i = (completed.i + step + n) % n;
   } else {
-    completed = candidatesFor(input.value);
-    if (!completed) return;
+    const found = candidates(input.value, settings);
+    if (!found) return;
+    completed = { ...found, i: 0 };
     if (completed.cands.length > 1) balloon('候補', completed.cands.join(' '));
   }
   completed.value = completed.head + completed.cands[completed.i];
   input.value = completed.value;
 }
 
-function candidatesFor(line) {
-  let m = line.match(/^(th|theme|colo|colorscheme)\s+(\S*)$/);
-  let head;
-  let cands;
-  if (m) {
-    head = `${m[1]} `;
-    cands = completeTheme(m[2]);
-  } else if ((m = line.match(/^((?:se|set)\s+(?:.*\s)?([a-z]+)[=:])(\S*)$/))) {
-    head = m[1];
-    cands = m[2] === 'theme' ? completeTheme(m[3]) : settings.completeValue(m[2], m[3]);
-  } else if ((m = line.match(/^(se|set)\s+(.*?)([a-z]*)$/))) {
-    head = `${m[1]} ${m[2]}${m[3].startsWith('no') ? 'no' : ''}`;
-    cands = settings.complete(m[3].replace(/^no/, ''));
-  }
-  return cands && cands.length ? { head, cands, i: 0 } : null;
-}
-
 function submitCommand() {
   const line = $('cmdinput').value.trim();
   closeCommand();
-  if (line) {
-    history.push(line);
-    runCommand(line);
-  }
+  if (!line) return;
+  // (A line entered again moves to the end, as in Vim.)
+  const at = history.indexOf(line);
+  if (at >= 0) history.splice(at, 1);
+  history.push(line);
+  runCommand(line);
 }
 
-function runCommand(line) {
+/// :set with its words (tokenize). Says what came of it whatever that was:
+/// what changed, that nothing did, or what is wrong and how far it got.
+function setCommand(words) {
+  const r = settings.command(words);
+  const names = (list) => list.map((k) => (k === 'all' ? 'すべて初期値' : settings.format(k).trim())).join(' ');
+  const done = names(r.changed);
+  if (r.error) return balloon(r.error, [done && `ここまでは設定しました: ${done}`, ...r.notes].filter(Boolean).join(' · '), 'err');
+  if (r.lines.length) return showMsg(':set', done ? [...r.lines, '', `設定しました: ${done}`] : r.lines);
+  if (done) return balloon('設定しました', [done, ...r.notes].join(' · '));
+  return balloon('変わりません', [`もう ${names(r.same)} です`, ...r.notes].join(' · '));
+}
+
+/// The whole number a command takes, or null once it has said that `arg`
+/// is not one from `min` to `max`.
+function numberArg(arg, min, max) {
+  if (/^[+-]?\d+$/.test(arg) && Number(arg) >= min && Number(arg) <= max) return Number(arg);
+  balloon(`E474: Invalid argument: ${arg}`, `${min}〜${max} の数で`, 'err');
+  return null;
+}
+
+/// :watch and :play: over to the spectators, and back into the match. The
+/// server says nothing when that is where you are already.
+function changeSides(cmd) {
+  if (!game.conn || !game.map) return balloon(`E: 試合中だけ使えます: ${cmd}`, '', 'err');
+  const me = game.roster.get(game.myId);
+  const watching = !!me && me.spectator;
+  if (cmd === 'watch' && watching) return balloon('もう観戦しています', ':play で試合に参加');
+  if (cmd === 'play' && !watching) {
+    if (game.watching) return balloon('この試合ではもう倒されています', '次の試合から自動で参加します');
+    return balloon('もう試合に参加しています', ':watch で観戦に回る');
+  }
+  return game.conn.send({ t: cmd });
+}
+
+function runCommand(input) {
+  // (Colons and spaces before the command count for nothing, as in Vim.)
+  const line = input.replace(/^[\s:]+/, '').trim();
+  if (!line) return;
   const m = line.match(/^(\S+)\s*(.*)$/);
   const cmd = m[1];
   const args = m[2] || '';
   switch (cmd) {
     case 'se':
-    case 'set': {
-      const r = settings.command(args);
-      if (r.error) balloon(r.error, '', 'err');
-      else if (r.lines.length) showMsg(':set', r.lines);
-      else if (r.changed.length) balloon('設定しました', r.changed.map((k) => settings.format(k).trim()).join(' '));
+    case 'set':
+      setCommand(tokenize(args));
       break;
-    }
     case 'spec':
     case 'specs':
       showSpec();
@@ -597,14 +768,17 @@ function runCommand(line) {
     case 'wq':
     case 'x':
       if (game.conn) leave();
+      else if (hangUp()) balloon('接続をやめました');
+      else balloon('ここがタイトルです', '終わるときは、ブラウザーのタブを閉じてください');
       break;
     case 'w':
-      settings.save();
+    case 'write':
+      settings.save(true);
       balloon('"settings" written');
       break;
     case 'h':
     case 'help':
-      if (/^(config|rc|vimfpsrc|\.vimfpsrc|skin|skins|mkvimrc|source)$/.test(args.trim())) showMsg(':help config', CONFIG_HELP);
+      if (/^(config|rc|vimfpsrc|\.vimfpsrc|skin|skins|mkvimrc|source)$/.test(args)) showMsg(':help config', CONFIG_HELP);
       else showMsg(':help', HELP);
       break;
     case 'ls':
@@ -615,20 +789,22 @@ function runCommand(line) {
     case 'c':
     case 'e':
     case 'connect':
-      connect(args);
+    case 'join':
+      if (args && cmd !== 'join') connect(args);
+      else if (serverInfo) connect('');
+      else if (cmd === 'join') balloon('E: このページはサーバーから開かれていません', ':connect URL で接続', 'err');
+      else balloon('E471: Argument required', ':connect URL で接続 (例: connect https://….trycloudflare.com/#pw=合言葉)', 'err');
       break;
     case 'net':
     case 'netstat':
       showMsg(':net — 通信統計', netLines(performance.now()));
       break;
     case 'watch':
-      if (game.conn) game.conn.send({ t: 'watch' });
-      break;
     case 'play':
-      if (game.conn) game.conn.send({ t: 'play' });
+      changeSides(cmd);
       break;
     case 'follow': {
-      const r = [...game.roster.values()].find((x) => x.name === args.trim());
+      const r = [...game.roster.values()].find((x) => x.name === args);
       if (r && game.watching) {
         game.free = null;
         game.sky = null;
@@ -644,35 +820,46 @@ function runCommand(line) {
     case 'range':
       startPractice(0, { range: true });
       break;
-    case 'practice':
-      startPractice(args ? parseInt(args, 10) : 5);
+    case 'practice': {
+      const n = args ? numberArg(args, 0, MAX_BOTS_BROWSER) : 5;
+      if (n !== null) startPractice(n);
       break;
-    case 'join':
-      if (!serverInfo) balloon('E: このページはサーバーから開かれていません', ':connect URL で接続', 'err');
-      else connect('');
+    }
+    case 'bots': {
+      if (!game.practice || !game.map) balloon('E: :bots は練習モードだけで使えます', '', 'err');
+      else if (!args) balloon(`bot は ${[...game.roster.values()].filter((r) => r.bot).length} 体です`, `:bots 10 のように書くと変わります (0〜${MAX_BOTS_BROWSER})`);
+      else {
+        const n = numberArg(args, 0, MAX_BOTS_BROWSER);
+        if (n !== null) game.conn.send({ t: 'bots', n });
+      }
       break;
-    case 'bots':
-      if (game.practice && game.conn) game.conn.send({ t: 'bots', n: Math.max(0, Math.min(MAX_BOTS_BROWSER, parseInt(args, 10) || 0)) });
-      else balloon('E: :bots は練習モードだけで使えます', '', 'err');
-      break;
+    }
     case 'botskill':
-    case 'skill':
-      if (game.practice && game.conn) game.conn.send({ t: 'bot_skill', level: Math.max(1, Math.min(5, parseInt(args, 10) || 3)) });
-      else balloon('E: :botskill は練習モードだけで使えます', '', 'err');
+    case 'skill': {
+      if (!game.practice || !game.map) balloon('E: :botskill は練習モードだけで使えます', '', 'err');
+      else if (!args) balloon(`bot の強さは ${game.botSkill} です`, `${SKILL_NAMES[game.botSkill - 1]} · :botskill 1〜5 で変わります`);
+      else {
+        const level = numberArg(args, 1, SKILL_NAMES.length);
+        if (level === null) break;
+        game.botSkill = level;
+        game.conn.send({ t: 'bot_skill', level });
+      }
       break;
+    }
     case 'custom':
-      if (args.trim()) {
+      if (args) {
         const e = customCommand(tokenize(args), custom);
         if (e) balloon(e, '', 'err');
         else {
           saveCustom();
-          balloon('カスタムマッチの設定を変えました', args.trim());
+          if (vim.mode === 'form') renderCustom();
+          balloon('カスタムマッチの設定を変えました', args);
         }
       } else openCustom();
       break;
     case 'so':
     case 'source':
-      sourceCommand(args.trim());
+      sourceCommand(args);
       break;
     case 'mkv':
     case 'mkvimrc':
@@ -687,11 +874,11 @@ function runCommand(line) {
     case 'themes':
     case 'colo':
     case 'colorscheme':
-      themeCommand(args.trim());
+      themeCommand(args);
       break;
     case 'skin':
     case 'skins':
-      skinCommand(args.trim());
+      skinCommand(args);
       break;
     case 'host':
       showMsg(':host — vimfps host の設定', hostLines());
@@ -699,19 +886,19 @@ function runCommand(line) {
     case 'tex':
     case 'texture':
     case 'textures':
-      textureCommand(args.trim());
+      textureCommand(args);
       break;
     case 'sound':
     case 'sounds':
       showSounds();
       break;
     case 'eq':
-      eqCommand(args.trim());
+      eqCommand(args);
       break;
     case 'speaker':
     case 'speakers':
     case 'spk':
-      speakersCommand(args.trim());
+      speakersCommand(args);
       break;
     case 'fs':
     case 'fullscreen':
@@ -722,7 +909,8 @@ function runCommand(line) {
       showMsg(':version', [`vim-fps v${VERSION} (protocol ${PROTOCOL})`, serverInfo ? `サーバー: ${serverInfo.name} v${serverInfo.version}` : 'サーバー: なし']);
       break;
     case 'name':
-      runCommand(`set name=${args}`);
+      // (All of it is the name, spaces too.)
+      setCommand([args ? `name=${args}` : 'name?']);
       break;
     default:
       balloon(`E492: Not an editor command: ${line}`, '', 'err');
@@ -732,8 +920,9 @@ function runCommand(line) {
 async function fullscreen() {
   try {
     if (!document.fullscreenElement) await document.documentElement.requestFullscreen();
-    // Keep Esc for the game (Chromium, secure pages only).
-    if (navigator.keyboard && navigator.keyboard.lock) await navigator.keyboard.lock(['Escape']);
+    // Keep Esc for the game, and the keys with which Ctrl closes the tab or
+    // opens another (Chromium, secure pages only).
+    if (navigator.keyboard && navigator.keyboard.lock) await navigator.keyboard.lock(['Escape', 'KeyW', 'KeyT', 'KeyN']);
     else balloon('Esc でフルスクリーンが解除されます', 'Ctrl-[ を Esc の代わりに使ってください');
   } catch (e) {
     balloon('フルスクリーンにできません', String(e.message || e), 'err');
@@ -1096,14 +1285,15 @@ function textureLines() {
   for (const [slot, o] of Object.entries(TEXTURE_SLOTS)) {
     const t = texState.get(slot);
     const state = !t ? '—' : `${FROM[t.from] || t.from}: ${t.name || '画像'} (${t.image.naturalWidth || t.image.width}×${t.image.naturalHeight || t.image.height}${o.size ? `、1 枚 ${t.size} m` : ''})`;
-    L.push(`  ${slot.padEnd(7)} ${o.label.padEnd(12)} ${state}`);
+    L.push([`  ${slot}`, o.label, state]);
   }
   L.push('');
-  L.push('  :texture ground            画像ファイルを選んで地面に貼る (ground の所は上の名前)');
-  L.push('  :texture load              複数のファイルをまとめて選ぶ (ファイル名の先頭で貼る場所を決める: ground.png, wall-brick.jpg …)');
-  L.push('  :texture ground URL        URL の画像を貼る (その画像が他サイトからの読み込みを許可している場合)');
-  L.push('  :texture ground size 12    1 枚の画像が覆う大きさ (メートル)。小さいほど細かく繰り返す');
-  L.push('  :texture ground none       :texture で貼った画像を外す (スキンの画像か元の色に戻る)   :texture reset   すべて外す');
+  L.push(['  :texture ground', '画像ファイルを選んで地面に貼る (ground の所は上の名前)']);
+  L.push(['  :texture load', '複数のファイルをまとめて選ぶ (ファイル名の先頭で貼る場所を決める: ground.png, wall-brick.jpg …)']);
+  L.push(['  :texture ground URL', 'URL の画像を貼る (その画像が他サイトからの読み込みを許可している場合)']);
+  L.push(['  :texture ground size 12', '1 枚の画像が覆う大きさ (メートル)。小さいほど細かく繰り返す']);
+  L.push(['  :texture ground none', ':texture で貼った画像を外す (スキンの画像か元の色に戻る)']);
+  L.push(['  :texture reset', 'すべて外す']);
   L.push('  画像ファイルをこのページへドラッグ & ドロップしても貼れます (ファイル名で場所を決めます)。');
   L.push('');
   L.push('  テクスチャ・効果音・UI の色をまとめて配る・持ち運ぶにはスキンを使います (:skin、:help config)。');
@@ -1124,7 +1314,7 @@ async function textureCommand(args) {
     await refreshLook();
     return balloon(':texture の画像をすべて外しました', 'スキンの画像か元の色に戻ります');
   }
-  if (!TEXTURE_SLOTS[a]) return balloon(`E: 貼る場所が分かりません: ${a}`, Object.keys(TEXTURE_SLOTS).join(' / '), 'err');
+  if (!Object.hasOwn(TEXTURE_SLOTS, a)) return balloon(`E: 貼る場所が分かりません: ${a}`, Object.keys(TEXTURE_SLOTS).join(' / '), 'err');
   if (!b) return pickFiles(false, (files) => addTextures([[a, files[0]]]));
   if (b === 'none' || b === 'off' || b === '-') {
     texOverrides.delete(a);
@@ -1211,22 +1401,22 @@ function showEq() {
     L.push(`  展開すると: ${formatEq(eq)}`);
     if (eq.pre) L.push(`  プリアンプ ${eq.pre > 0 ? '+' : ''}${eq.pre} dB`);
     for (const b of eq.bands) {
-      const gain = b.type === 'lp' || b.type === 'hp' ? '' : `  ${b.gain > 0 ? '+' : ''}${b.gain} dB`;
-      L.push(`  ${EQ_TYPE_NAMES[b.type].padEnd(7, '　')} ${String(b.freq).padStart(6)} Hz${gain}  Q ${b.q}`);
+      const gain = b.type === 'lp' || b.type === 'hp' ? '' : `${b.gain > 0 ? '+' : ''}${b.gain} dB`;
+      L.push([`  ${EQ_TYPE_NAMES[b.type]}`, `${b.freq} Hz`, gain, `Q ${b.q}`]);
     }
   }
   L.push('');
   L.push(...eqGraph(eq));
   L.push('');
   L.push('プリセット (:eq 名前 / :set eq=名前):');
-  for (const [k, p] of Object.entries(EQ_PRESETS)) L.push(`  ${k.padEnd(10)} ${p.desc}${p.curve ? `  (${p.curve})` : ''}`);
+  for (const [k, p] of Object.entries(EQ_PRESETS)) L.push([`  ${k}`, `${p.desc}${p.curve ? `  (${p.curve})` : ''}`]);
   L.push('');
   L.push('自分で書く: 種類 周波数 : ゲイン(dB) : Q を , で並べます (Q は省略可)');
   L.push('  pk = ピーク (省略時)  ls = ローシェルフ  hs = ハイシェルフ  lp / hp = ローパス / ハイパス (ゲインなし)  pre±N = プリアンプ');
-  L.push('  :eq ls100:+6,pk3k:+3:1.4      100 Hz 以下を +6 dB、3 kHz を +3 dB (Q 1.4)');
-  L.push('  :eq bass,hs8k:+2,pre-2        プリセットに足す');
-  L.push('  :eq load                      Equalizer APO / AutoEq のファイル (ParametricEQ.txt) を読み込む (ページにドロップでも)');
-  L.push('  :eq off                       EQ なし');
+  L.push(['  :eq ls100:+6,pk3k:+3:1.4', '100 Hz 以下を +6 dB、3 kHz を +3 dB (Q 1.4)']);
+  L.push(['  :eq bass,hs8k:+2,pre-2', 'プリセットに足す']);
+  L.push(['  :eq load', 'Equalizer APO / AutoEq のファイル (ParametricEQ.txt) を読み込む (ページにドロップでも)']);
+  L.push(['  :eq off', 'EQ なし']);
   L.push('');
   L.push(':mkvimrc で .vimfpsrc に set eq=… として書き出され、:source で読み込めます。音割れ防止のリミッターが掛かります。');
   showMsg(':eq — イコライザー', L);
@@ -1264,7 +1454,7 @@ function showSpeakers() {
   L.push('');
   if (info.layout) {
     L.push('チャンネルの順番 (この順に音声機器へ送ります):');
-    info.layout.forEach((sp, i) => L.push(`  ${String(i + 1).padStart(2)}. ${sp.name.padEnd(4)} ${sp.label}${sp.lfe ? '  (全部の音の低音を少し)' : `  ${sp.az}°`}`));
+    info.layout.forEach((sp, i) => L.push([`  ${i + 1}.`, sp.name, sp.label, sp.lfe ? '(全部の音の低音を少し)' : `${sp.az}°`]));
     L.push('');
     L.push('  銃声・足音などは、その方向の両隣のスピーカーから鳴ります (高さは使いません)。');
     L.push('  起動音・被弾音など方向のない音は左右のフロントから鳴ります。');
@@ -1273,12 +1463,12 @@ function showSpeakers() {
   }
   L.push('');
   L.push('切り替え (:speakers 名前 / :set speakers=名前):');
-  L.push('  headphones  ヘッドホン (2 チャンネルの立体音響。初期値)');
-  L.push('  stereo      スピーカー 2 本 (左右に振り分け。立体音響の加工なし)');
-  L.push('  quad        スピーカー 4 本 (前 2・後ろ 2)');
-  L.push('  5.1         5.1ch (L R C LFE SL SR)');
-  L.push('  7.1         7.1ch (L R C LFE BL BR SL SR)');
-  L.push('  auto        出力のチャンネル数で選ぶ (8 → 7.1、6 → 5.1、4 → quad、2 → headphones)');
+  L.push(['  headphones', 'ヘッドホン (2 チャンネルの立体音響。初期値)']);
+  L.push(['  stereo', 'スピーカー 2 本 (左右に振り分け。立体音響の加工なし)']);
+  L.push(['  quad', 'スピーカー 4 本 (前 2・後ろ 2)']);
+  L.push(['  5.1', '5.1ch (L R C LFE SL SR)']);
+  L.push(['  7.1', '7.1ch (L R C LFE BL BR SL SR)']);
+  L.push(['  auto', '出力のチャンネル数で選ぶ (8 → 7.1、6 → 5.1、4 → quad、2 → headphones)']);
   L.push('');
   L.push('  :speakers test   各スピーカーから順に音を出して確かめる');
   L.push('');
@@ -1315,7 +1505,7 @@ function showSounds() {
     const src = m.sounds[name];
     const what = !src ? '' : typeof src === 'string' ? src.split('/').pop() : Array.isArray(src) ? `${name}.wav` : src.notes ? theme.title : 'ファイル';
     const from = src ? `${FROM[m.from.sounds[name]]}: ${what}` : '—';
-    L.push(`  ${name.padEnd(9)} ${when.padEnd(22)} ${state[st[name]].padEnd(14)} ${from}`);
+    L.push([`  ${name}`, when, state[st[name]], from]);
   }
   L.push('');
   L.push('  .wav / .mp3 / .ogg を読みます。音量は :set volume=70。ファイルが無い場面では何も鳴りません (被弾だけは合成音)。');
@@ -1330,12 +1520,15 @@ function showSounds() {
 function sourceText(text, label) {
   const cmds = parseRc(text);
   const host = [];
+  const notes = [];
   let skinChanged = false;
   let n = 0;
   const errors = applyRc(cmds, {
     set: (args) => {
       n++;
-      return settings.command(args).error;
+      const r = settings.command(args);
+      notes.push(...r.notes);
+      return r.error;
     },
     skin: (args) => {
       if (args.length !== 1) return 'E474: skin の後に名前を 1 つ (使わないなら skin off)';
@@ -1365,8 +1558,8 @@ function sourceText(text, label) {
     });
   }
   const what = `${n} 行を実行${host.length ? ` · host の行 ${host.length} 個 (vimfps host 用に保存)` : ''}`;
-  if (errors.length) showMsg(`:source ${label} — エラー ${errors.length} 件`, [`${label}: ${what}`, '', ...errors]);
-  else balloon(`"${label}" を読み込みました`, what);
+  if (errors.length) showMsg(`:source ${label} — エラー ${errors.length} 件`, [`${label}: ${what}`, ...notes, '', ...errors]);
+  else balloon(`"${label}" を読み込みました`, [what, ...notes].join(' · '));
 }
 
 /// :source — a .vimfpsrc (or a zip with one): picked, or from a URL.
@@ -1427,22 +1620,24 @@ async function mkvimrc(bang) {
 
 async function skinLines() {
   const L = ['スキン — テクスチャ・効果音・UI の色をまとめたもの。下ほど優先して重なります (書いていない項目は下の段から)。', ''];
-  const row = (label, layer, extra = '') => L.push(`  ${label.padEnd(14)} ${layer ? `${layer.name}  (${skinSummary(layer)})` : '—'}${extra}`);
+  const row = (label, layer, extra = '') => L.push([`  ${label}`, `${layer ? `${layer.name}  (${skinSummary(layer)})` : '—'}${extra}`]);
   row('1. 同梱', skins.site);
   row('2. ホスト', skins.host, serverInfo && serverInfo.skin && !skins.host ? '  (読み込めませんでした)' : '');
-  L.push(`  ${'3. テーマ'.padEnd(14)} ${theme.name === DEFAULT_THEME ? '—' : `${theme.title}  (使っている間は 1 と 2 の代わり。:theme)`}`);
+  L.push(['  3. テーマ', theme.name === DEFAULT_THEME ? '—' : `${theme.title}  (使っている間は 1 と 2 の代わり。:theme)`]);
   row('4. 自分のスキン', skins.mine, profile.get('skin') && !skins.mine ? `  ("${profile.get('skin')}" はこのブラウザーにありません)` : '');
-  L.push(`  ${'5. :texture'.padEnd(14)} ${texOverrides.size ? [...texOverrides.keys()].join(', ') : '—'}`);
+  L.push(['  5. :texture', texOverrides.size ? [...texOverrides.keys()].join(', ') : '—']);
   L.push('');
   L.push('このブラウザーに入っているスキン:');
   const recs = await listSkinRecords();
   if (!recs.length) L.push('  (なし)');
-  for (const r of recs) L.push(`  ${r.name === profile.get('skin') ? '*' : ' '} ${r.name.padEnd(20)} ${skinSummary(r.manifest)}${sessionSkins.has(r.name) ? '  (保存できていません)' : ''}`);
+  for (const r of recs) L.push([`  ${r.name === profile.get('skin') ? '*' : ' '} ${r.name}`, `${skinSummary(r.manifest)}${sessionSkins.has(r.name) ? '  (保存できていません)' : ''}`]);
   L.push('');
-  L.push('  :skin 名前          そのスキンを使う                :skin off          使わない (ホスト・同梱の分だけ)');
-  L.push('  :skin load          zip や skin.json と素材のファイルを選んで入れる (フォルダーや zip をドロップしても入ります)');
-  L.push('  :skin export [名前] スキンを zip で書き出す          :skin rm 名前       このブラウザーから消す');
-  L.push('  :mkvimrc!           .vimfpsrc とスキンをまとめた zip を書き出す (別のブラウザーへの引っ越しに)');
+  L.push(['  :skin 名前', 'そのスキンを使う']);
+  L.push(['  :skin off', '使わない (ホスト・同梱の分だけ)']);
+  L.push(['  :skin load', 'zip や skin.json と素材のファイルを選んで入れる (フォルダーや zip をドロップしても入ります)']);
+  L.push(['  :skin export [名前]', 'スキンを zip で書き出す']);
+  L.push(['  :skin rm 名前', 'このブラウザーから消す']);
+  L.push(['  :mkvimrc!', '.vimfpsrc とスキンをまとめた zip を書き出す (別のブラウザーへの引っ越しに)']);
   L.push('');
   L.push(`  skin.json の書き方: :help config / ${DOC_URL}`);
   return L;
@@ -1478,15 +1673,15 @@ const CONFIG_HELP = [
   '設定ファイル (.vimfpsrc) とスキン — くわしくは ' + DOC_URL,
   '',
   '.vimfpsrc: 設定を 1 つのテキストファイルに。Vim の vimrc と同じ書き方 (" から行末までコメント)',
-  '  set adssens=30 forward=j nocompass      :set と同じ',
-  '  set theme=95                            テーマ (:theme で一覧)',
-  '  skin my-skin                            このブラウザーに入れたスキンを使う (skin off で使わない)',
-  '  custom bots=8 skill=4 rule=last time=15 カスタムマッチのフォームの値',
-  '  host bots=5 time-limit=15 tunnel        vimfps host のオプション (~/.vimfpsrc に置くと host が読みます)',
+  ['  set adssens=30 forward=j nocompass', ':set と同じ'],
+  ['  set theme=95', 'テーマ (:theme で一覧)'],
+  ['  skin my-skin', 'このブラウザーに入れたスキンを使う (skin off で使わない)'],
+  ['  custom bots=8 skill=4 rule=last time=15', 'カスタムマッチのフォームの値'],
+  ['  host bots=5 time-limit=15 tunnel', 'vimfps host のオプション (~/.vimfpsrc に置くと host が読みます)'],
   '',
-  '  :mkvimrc             今の設定を .vimfpsrc として書き出す',
-  '  :mkvimrc!            .vimfpsrc とスキンをまとめた zip を書き出す (別のブラウザーへの引っ越しに)',
-  '  :source              .vimfpsrc (か zip) を選んで読み込む。:source URL も可。ページへのドロップでも読めます',
+  ['  :mkvimrc', '今の設定を .vimfpsrc として書き出す'],
+  ['  :mkvimrc!', '.vimfpsrc とスキンをまとめた zip を書き出す (別のブラウザーへの引っ越しに)'],
+  ['  :source', '.vimfpsrc (か zip) を選んで読み込む。:source URL も可。ページへのドロップでも読めます'],
   '',
   'スキン: テクスチャ・効果音・UI の色を、skin.json のある 1 つのフォルダー (zip) に',
   '  { "name": "my-skin",',
@@ -1565,9 +1760,9 @@ function applyTheme() {
 /// The world's part of the theme, onto the renderer (once there is one).
 function applyWorld() {
   if (!renderer) return;
-  // The usual look keeps the size the canvas always had; the others may
-  // have another frame around the view, and are drawn pixel for pixel.
-  renderer.setLook(themeWorld(), theme.name !== DEFAULT_THEME);
+  renderer.setLook(themeWorld());
+  // (Its windows may leave the view more or less room.)
+  renderer.resize();
 }
 
 /// How much of the page the frame around the view takes (px): the bars at
@@ -1614,8 +1809,7 @@ function themeNote(t) {
 const picker = { sel: 0, back: 'menu', was: DEFAULT_THEME, open: false };
 
 function openThemes() {
-  const m = vim.mode;
-  picker.back = ['msg', 'command', 'insert', 'inventory', 'map', 'view', 'theme'].includes(m) ? (game.map ? 'normal' : 'menu') : m;
+  picker.back = modeBehind();
   picker.was = theme.name;
   picker.open = true;
   picker.sel = THEMES.indexOf(theme);
@@ -1645,7 +1839,7 @@ function themeMove(n, absolute) {
   const sel = Math.max(0, Math.min(last, to));
   if (sel === picker.sel) return;
   picker.sel = sel;
-  settings.set('theme', THEMES[sel].name);
+  settings.set('theme', THEMES[sel].name, false);
   renderThemes();
   sound.event('startup');
 }
@@ -1656,8 +1850,10 @@ function themeMove(n, absolute) {
 function closeThemes(keep) {
   if (!picker.open) return;
   picker.open = false;
-  if (keep) settings.save();
-  else if (theme.name !== picker.was) settings.set('theme', picker.was);
+  if (keep) {
+    settings.set('theme', theme.name);
+    settings.save();
+  } else if (theme.name !== picker.was) settings.set('theme', picker.was, false);
   show('themewin', false);
   if (vim.mode !== 'theme') return;
   showBase(picker.back);
@@ -1751,6 +1947,8 @@ $('chatinput').addEventListener('keydown', (e) => {
   } else if (e.key === 'Escape' || (e.ctrlKey && e.key === '[')) {
     e.preventDefault();
     closeChat();
+  } else if (editKey(e) || browserKey(e)) {
+    e.preventDefault();
   }
   e.stopPropagation();
 });
@@ -1824,6 +2022,16 @@ function drawMap() {
   if (col.shades) inShades(ctx, c.width, c.height, col.shades);
 }
 
+/// A name next to a mark at (x, y), inside the map: on its left where there
+/// is no room on the right.
+function mapName(ctx, W, text, x, y) {
+  const w = ctx.measureText(text).width;
+  const left = x + 7 + w <= W - 3 ? x + 7 : Math.max(3, x - 7 - w);
+  const base = Math.max(12, Math.min(W - 5, y));
+  ctx.strokeText(text, left, base);
+  ctx.fillText(text, left, base);
+}
+
 function paintMap(ctx, W, col) {
   const map = game.map;
   const k = W / (map.half * 2);
@@ -1885,16 +2093,13 @@ function paintMap(ctx, W, col) {
       ctx.fillStyle = '#fff';
       ctx.strokeStyle = '#000';
       ctx.lineWidth = 3;
-      const label = `${nameOf(p.id)}${p.hp != null ? ` ${Math.round(p.hp)}` : ''}`;
-      ctx.strokeText(label, tx(p.x) + 7, tx(p.z) - 6);
-      ctx.fillText(label, tx(p.x) + 7, tx(p.z) - 6);
+      mapName(ctx, W, `${nameOf(p.id)}${p.hp != null ? ` ${Math.round(p.hp)}` : ''}`, tx(p.x), tx(p.z) - 6);
     }
     // Your own view: where the camera is, and the wedge it looks along
     // (whichever camera it is: a player's eyes, automatic, free, the sky).
     const cx = tx(game.pos.x);
     const cz = tx(game.pos.z);
-    const aspect = window.innerWidth / Math.max(1, window.innerHeight);
-    const halfFov = halfWidth(game.fov, aspect);
+    const halfFov = halfWidth(game.fov, renderer.camera.aspect);
     // Looking down, the view reaches less far across the ground.
     const reach = 46 * Math.max(0.35, Math.cos(game.camPitch || 0));
     const dir = -game.yaw - Math.PI / 2;
@@ -1924,8 +2129,7 @@ function paintMap(ctx, W, col) {
     ctx.lineWidth = 3;
     ctx.strokeStyle = '#000';
     ctx.fillStyle = col.view;
-    ctx.strokeText('視点', cx + 7, cz + 14);
-    ctx.fillText('視点', cx + 7, cz + 14);
+    mapName(ctx, W, '視点', cx, cz + 14);
     return;
   }
   // You: a triangle pointing where you look.
@@ -1947,10 +2151,13 @@ let lastPickups = [];
 
 // ---------------------------------------------------------------- title menu
 
-const menu = { items: [], sel: 0 };
+/// `was`: the row before a number was typed (that of the number shows while
+/// it is), or null.
+const menu = { items: [], sel: 0, was: null };
 
 function buildMenu() {
   menu.items = [];
+  menu.was = null;
   // Offline games on a host's page are only for warming up: the label
   // says they are not the server's match (that one the admin runs).
   const off = serverInfo ? 'ひとりで (サーバーの試合とは別)' : 'オフライン';
@@ -1995,32 +2202,39 @@ function renderMenu() {
 }
 
 function showTitle() {
-  closeThemes(false);
+  shutWindows();
   document.body.dataset.scene = 'title';
   show('title');
   show('hud', false);
-  hideDeath();
-  for (const id of ['inventory', 'mapwin', 'chatwin', 'resultwin', 'progress', 'customwin', 'lobbywin']) show(id, false);
   buildMenu();
   vim.setMode('menu');
 }
 
 // ---------------------------------------------------------------- connection
 
-function attach(conn, practice) {
+/// Nothing of the match that was on stays, in play or on the screen.
+function endMatch() {
+  hangUp();
   if (game.conn) game.conn.close();
   resetGame();
   lastPickups = [];
+  if (renderer) renderer.clear();
+  hideDeath();
+  showLobby(false);
+  for (const id of ['resultwin', 'progress']) show(id, false);
+  $('chatlog').textContent = '';
+}
+
+/// The match on `conn` (it begins with its welcome) in place of the one on.
+function attach(conn, practice) {
+  endMatch();
   game.conn = conn;
   game.practice = practice;
-  game.leaving = false;
   conn.onmessage = onMessage;
   conn.onclose = (reason) => {
     if (game.conn !== conn) return;
-    const wasLeaving = game.leaving;
-    resetGame();
-    showTitle();
-    if (!wasLeaving) showMsg('切断', [reason], true);
+    leave();
+    showMsg('切断', [reason], true);
   };
 }
 
@@ -2028,10 +2242,28 @@ function joinMsg(password, spectate = false) {
   return { t: 'join', name: settings.get('name') || '', password: password || null, protocol: PROTOCOL, spectate };
 }
 
+/// The server being called: { conn, timer }, or null. What is on goes on
+/// until it has let you in.
+let dialing = null;
+/// How long it has to pick up, and then to answer (ms).
+const DIAL_TIMEOUT = 15000;
+
+/// Gives up on the server being called. Returns whether there was one.
+function hangUp() {
+  if (!dialing) return false;
+  clearTimeout(dialing.timer);
+  dialing.conn.close();
+  dialing = null;
+  return true;
+}
+
 function connect(input, spectate = false) {
   let target;
+  let password;
   try {
     target = parseServerUrl(input, window.location);
+    const own = window.location.hash.match(/pw=([^&]*)/);
+    password = target.password ?? (own ? decodeURIComponent(own[1]) : null);
   } catch {
     balloon(`E: URL が読めません: ${input}`, '', 'err');
     return;
@@ -2040,17 +2272,48 @@ function connect(input, spectate = false) {
     balloon('https のページから ws:// には接続できません', 'ホストのページ (http://...) を直接開くか、トンネルの https URL を使ってください', 'err');
     return;
   }
-  const pw = target.password ?? (window.location.hash.match(/pw=([^&]*)/) || [])[1];
-  balloon('接続中…', target.ws);
+  if (game.conn && game.conn.stats.url === target.ws) {
+    balloon('もうこのサーバーに接続しています', ':watch で観戦、:play で参加、:q でやめる');
+    return;
+  }
+  hangUp();
   let conn;
   try {
     conn = new WsConnection(target.ws);
   } catch (e) {
-    balloon('接続できません', String(e.message || e), 'err');
+    connectFailed([String(e.message || e)]);
     return;
   }
-  attach(conn, false);
-  conn.onopen = () => conn.send(joinMsg(pw ? decodeURIComponent(pw) : null, spectate));
+  balloon('接続中…', target.ws);
+  const failed = (lines) => {
+    if (!dialing || dialing.conn !== conn) return;
+    hangUp();
+    connectFailed(lines);
+  };
+  const wait = () => setTimeout(() => failed([target.ws, 'サーバーから応答がありません']), DIAL_TIMEOUT);
+  dialing = { conn, timer: wait() };
+  conn.onopen = () => {
+    clearTimeout(dialing.timer);
+    dialing.timer = wait();
+    conn.send(joinMsg(password, spectate));
+  };
+  conn.onclose = (reason) => failed([target.ws, reason]);
+  // The server's first word is the welcome, or why not.
+  conn.onmessage = (m) => {
+    if (m.t === 'error') failed([m.text, '', '合言葉は URL の末尾に #pw=合言葉 を付けて開くか、:connect URL#pw=合言葉']);
+    if (m.t !== 'welcome') return;
+    clearTimeout(dialing.timer);
+    dialing = null;
+    attach(conn, false);
+    onMessage(m);
+  };
+}
+
+/// No connection came of it: a window on the title screen, or a notice when
+/// it would be in the way (a match is on, something is being typed or read).
+function connectFailed(lines) {
+  if (!game.map && ['menu', 'form'].includes(vim.mode)) showMsg('接続できません', lines, true);
+  else balloon('接続できません', lines.filter(Boolean).join(' · '), 'err');
 }
 
 // ---------------------------------------------------------------- joining from practice
@@ -2135,27 +2398,16 @@ async function startPractice(bots, mode = {}) {
   }
 }
 
+/// Back to the title.
 function leave() {
-  if (!game.conn) return;
-  game.leaving = true;
-  const c = game.conn;
-  resetGame();
-  c.close();
-  if (renderer) renderer.clear();
+  endMatch();
   showTitle();
 }
 
-function ensureRenderer() {
-  if (renderer) return true;
-  return import('./render.js')
-    .then(({ Renderer }) => {
-      renderer = new Renderer($('view'), settings);
-      return true;
-    })
-    .catch((e) => {
-      showMsg('エラー', ['3D 表示 (WebGL) を開始できません', String(e.message || e)], true);
-      return false;
-    });
+async function ensureRenderer() {
+  if (renderer) return;
+  const { Renderer } = await import('./render.js');
+  renderer ||= new Renderer($('view'), settings);
 }
 
 async function onWelcome(m) {
@@ -2166,21 +2418,29 @@ async function onWelcome(m) {
   game.specs = m.specs;
   game.range = !!m.range;
   game.respawnMode = m.respawn !== false;
+  game.botSkill = m.bot_skill || 3;
   const conn = game.conn;
-  const ok = await ensureRenderer();
-  if (!ok) return leave();
+  try {
+    await ensureRenderer();
+  } catch (e) {
+    if (game.conn !== conn) return;
+    leave();
+    showMsg('エラー', ['3D 表示 (WebGL) を開始できません', String(e.message || e)], true);
+    return;
+  }
   if (game.conn !== conn) return;
+  // Whatever was open (the form it was started from, a message, a command
+  // half typed) goes: the keys are the match's now.
+  shutWindows();
+  document.body.dataset.scene = 'game';
+  show('hud');
   applyWorld();
   renderer.buildMap(m.map);
   applyTextures();
   renderer.setPickups(lastPickups);
-  closeThemes(false);
-  document.body.dataset.scene = 'game';
-  show('title', false);
-  show('hud');
-  show('msgwin', false);
   vim.setMode('normal');
-  if (m.spectator) startWatching(null);
+  // (The first snapshot may have seen to it while the renderer loaded.)
+  if (m.spectator && !game.watching) startWatching(null);
   if (game.range) balloon('射撃訓練場', 'うしろの台で y: 銃を持ち替え · 的は 10〜400 m · 弾は減りません · :q で終了');
   else
     balloon(
@@ -2196,10 +2456,9 @@ function onMessage(m) {
       onWelcome(m);
       break;
     case 'error':
-      game.leaving = true;
-      showMsg('接続できません', [m.text, '', '合言葉は URL の末尾に #pw=合言葉 を付けて開くか、:connect URL#pw=合言葉'], true);
-      if (game.conn) game.conn.close();
-      resetGame();
+      // (Practice; for a server see connect.)
+      leave();
+      showMsg('始められません', [m.text], true);
       break;
     case 'snap':
       onSnap(m);
@@ -2289,7 +2548,7 @@ function onMessage(m) {
         game.alive = false;
         sound.event('error');
         showBsod(self ? null : nameOf(m.killer), detail, m.cause);
-        if (vim.mode === 'view' || vim.mode === 'inventory' || vim.mode === 'map') vim.setMode('normal');
+        leaveViews();
         // Nothing held goes on while dead or into the next life.
         releaseInputs();
         if (!game.respawnMode) {
@@ -2353,6 +2612,9 @@ function onMessage(m) {
       // The match is over now, not at the next snapshot: the death screen
       // must not come back over the results in between.
       game.intermission = m.next_in;
+      // An open map or inventory would lie under the results.
+      leaveViews();
+      resetControls();
       showResult(m);
       sound.event('shutdown');
       break;
@@ -2361,6 +2623,7 @@ function onMessage(m) {
       showLobby(false);
       resetControls();
       if (m.respawn !== undefined) game.respawnMode = m.respawn !== false;
+      if (m.bot_skill) game.botSkill = m.bot_skill;
       balloon(
         '試合が始まりました',
         m.time_limit
@@ -2421,7 +2684,7 @@ function opponentOf(id, view) {
 // :set netstat may overlap.)
 // (A theme's own read-outs, `th-…`, are placed by themes.css: the others
 // go around them.)
-const TOP_HUD = ['th-tl', 'th-tr', 'rank', 'compass', 'watchbar', 'lobbywin', 'followcard', 'fps'];
+const TOP_HUD = ['th-tl', 'th-tr', 'rank', 'compass', 'hull', 'watchbar', 'lobbywin', 'followcard', 'fps'];
 /// In the corner: the bars in the middle step aside for these.
 const HUD_CORNER = new Set(['rank', 'th-tr']);
 /// Centred bars that step aside rather than go down (the key line goes
@@ -2477,21 +2740,25 @@ function layoutHud(force = false) {
     if (top !== r.top) el.style.top = `${Math.round(top - box.top)}px`;
     placed.push({ left: r.left, right: r.right, top, bottom: top + r.height, corner: HUD_CORNER.has(id) });
   }
-  // Notices (kills, items) on a touch screen: between the boxes along the
-  // top and the on-screen keys (older ones go first when it is tight).
+  // Notices (kills, items) on a touch screen: clear of the boxes along the
+  // top, of the keys and of the middle of the view, over it or under it,
+  // where there is more room (older ones go first when it is tight).
   const bal = $('balloons');
   if (bal) {
-    bal.style.bottom = '';
-    bal.style.maxHeight = '';
+    for (const k of ['top', 'bottom', 'maxHeight']) bal.style[k] = '';
     if (document.body.classList.contains('touch')) {
-      const x0 = window.innerWidth - 340;
-      const keys = [...document.querySelectorAll('#touchpad button')]
-        .map((b) => b.getBoundingClientRect())
-        .filter((k) => k.width && k.right > x0);
-      const floor = keys.length ? Math.min(...keys.map((k) => k.top)) - 8 : bal.getBoundingClientRect().bottom;
-      const ceil = placed.filter((p) => p.right > x0).reduce((m, p) => Math.max(m, p.bottom), 0) + 8;
-      bal.style.bottom = `${Math.round(window.innerHeight - floor)}px`;
-      bal.style.maxHeight = `${Math.max(0, Math.round(floor - ceil))}px`;
+      const r = bal.getBoundingClientRect();
+      const beside = (q) => q.width !== 0 && q.right > r.right - 340 && q.left < r.right;
+      const keys = [...document.querySelectorAll('#touchpad button')].map((b) => b.getBoundingClientRect()).filter(beside);
+      const ceil = placed.filter(beside).reduce((m, p) => Math.max(m, p.bottom), 0) + 8;
+      const floor = keys.length ? Math.min(...keys.map((k) => k.top)) - 8 : r.bottom;
+      const frame = frameInsets();
+      const middle = (frame.top + window.innerHeight - frame.bottom) / 2;
+      const over = middle - 40 - ceil;
+      const under = floor - middle - 40;
+      bal.style.bottom = over > under ? 'auto' : `${Math.round(window.innerHeight - floor)}px`;
+      if (over > under) bal.style.top = `${Math.round(ceil)}px`;
+      bal.style.maxHeight = `${Math.max(0, Math.round(Math.max(over, under)))}px`;
     }
   }
   // The chat log grows up from the bottom: it stops short of the boxes
@@ -2510,15 +2777,22 @@ window.addEventListener('resize', () => layoutHud(true));
 /// life before — not VIEW (aiming), not an open inventory or map, no key
 /// still held and not sneaking (the touch pad's Shift is a toggle).
 function resetControls() {
-  if (['view', 'inventory', 'map'].includes(vim.mode) && !game.watching) vim.setMode('normal');
-  // Typing a command or reading a message: do not come back to VIEW.
-  if (['view', 'inventory', 'map'].includes(cmdReturn)) cmdReturn = 'normal';
-  if (['view', 'inventory', 'map'].includes(msgReturn)) msgReturn = 'normal';
+  if (!game.watching) leaveViews();
   game.ads = false;
   game.zoom = 0;
   game.turnLeft = 0;
   releaseInputs();
   syncMode();
+}
+
+/// Out of VIEW, the inventory and the map, and no way back into them from a
+/// command being typed or a message being read.
+function leaveViews() {
+  const rest = game.watching ? 'spectate' : 'normal';
+  const out = (mode) => (['view', 'inventory', 'map'].includes(mode) ? rest : mode);
+  vim.setMode(out(vim.mode));
+  cmdReturn = out(cmdReturn);
+  msgReturn = out(msgReturn);
 }
 
 /// Let go of everything held: walking, looking, firing, sneaking, on the
@@ -2673,16 +2947,19 @@ function showResult(m) {
   const t = $('result-table');
   t.innerHTML = '<thead><tr><th>#</th><th>名前</th><th>キル</th><th>デス</th></tr></thead>';
   const body = document.createElement('tbody');
+  const at = places(m.ranking, game.respawnMode);
   m.ranking.forEach((r, i) => {
     const tr = document.createElement('tr');
     if (r.id === game.myId) tr.className = 'me';
-    tr.innerHTML = `<td>${i + 1}</td><td>${esc(r.name)}${r.bot ? ' (bot)' : ''}</td><td>${r.kills}</td><td>${r.deaths}</td>`;
+    tr.innerHTML = `<td>${at[i].place}</td><td>${esc(r.name)}${r.bot ? ' (bot)' : ''}</td><td>${r.kills}</td><td>${r.deaths}</td>`;
     body.appendChild(tr);
   });
   t.appendChild(body);
-  const rank = m.ranking.findIndex((r) => r.id === game.myId);
-  const mine = m.ranking[rank];
-  const banner = mine ? word('result', { name: mine.name, rank: rank + 1, total: m.ranking.length, kills: mine.kills, deaths: mine.deaths, won: rank === 0 }) : null;
+  const i = m.ranking.findIndex((r) => r.id === game.myId);
+  const mine = m.ranking[i];
+  // (Level at the top without a kill between them, nobody has won.)
+  const won = !!mine && at[i].place === 1 && !(at[i].shared && !mine.kills);
+  const banner = mine ? word('result', { name: mine.name, rank: at[i].place, tied: at[i].shared, total: m.ranking.length, kills: mine.kills, deaths: mine.deaths, won }) : null;
   if (banner) paintLines($('result-banner'), banner);
   show('result-banner', !!banner);
   show('resultwin');
@@ -2723,7 +3000,7 @@ function resultScroll(ev) {
   const row = resultRow();
   const rows = Math.max(1, Math.floor(box.clientHeight / row) - 1);
   const at = Math.round(box.scrollTop / row);
-  const k = ev.key;
+  const k = plainKey(ev);
   if (resultG && k !== 'g') {
     // Not gg after all: the g goes where it would have.
     resultG = 0;
@@ -2852,7 +3129,18 @@ function onSnap(m) {
   if (netStats.snaps.length > 60) netStats.snaps.shift();
   if (game.snaps.length > 12) game.snaps.shift();
   const mine = players.get(game.myId);
+  const drove = game.myTank;
   game.myTank = mine && mine.alive && mine.tank != null && !m.watching ? mine.tank : null;
+  if (game.myTank !== drove) {
+    // (A count is metres on foot and time in a tank.)
+    game.timed = null;
+    const tank = tanks.get(game.myTank);
+    if (tank) {
+      // At the controls you face where the tank does: k goes that way.
+      game.turnLeft = wrapAngle(tank.yaw - game.yaw);
+      game.pitch = 0;
+    }
+  }
   if (mine) {
     if (mine.alive && !game.alive && game.me && game.me.respawn === 0) {
       game.alive = true;
@@ -2905,6 +3193,8 @@ function applyLook(d) {
 }
 
 const vim = new Vim(settings, {
+  // Down: the stop screen covers all of these.
+  closed: () => document.body.classList.contains('dead'),
   mode(mode, prev) {
     if (prev === 'theme') closeThemes(false);
     applyMode(mode);
@@ -2941,8 +3231,15 @@ const vim = new Vim(settings, {
     if (down) game.timed = null;
   },
   moveTimed(dir, n) {
-    const speed = game.sneak ? SNEAK_SPEED : RUN_SPEED;
-    game.timed = { dir, left: n / speed };
+    if (game.myTank == null) game.timed = { dir, metres: n };
+    // In a tank the server drives, so what counts is how long the key is
+    // down: for n metres, or (h / l) n degrees of the hull.
+    else if (dir === 'left' || dir === 'right') game.timed = { dir, secs: (n * DEG) / TANK.turn };
+    else game.timed = { dir, secs: tankHold(n, dir === 'back' ? -tankSpeed() : tankSpeed(), dir === 'back' ? TANK.reverse : TANK.speed) };
+  },
+  stop() {
+    game.timed = null;
+    game.turnLeft = 0;
   },
   sneak(on) {
     game.shiftDown = on;
@@ -2950,10 +3247,10 @@ const vim = new Vim(settings, {
   },
   fire(down) {
     game.fire = down;
-    if (down && game.conn) game.conn.send({ t: 'trigger' });
+    if (down) aimed({ t: 'trigger' });
   },
   throw(power) {
-    if (game.conn) game.conn.send({ t: 'throw', power });
+    aimed({ t: 'throw', power });
   },
   reload() {
     if (game.conn) game.conn.send({ t: 'reload' });
@@ -3006,7 +3303,8 @@ const vim = new Vim(settings, {
     } else startFree();
   },
   turn(deg) {
-    game.turnLeft += deg * DEG;
+    // (Whole circles on top of a turn end where it does: one at most.)
+    game.turnLeft += (deg % 360 || Math.sign(deg) * 360) * DEG;
     if (!settings.get('turnanim')) {
       game.yaw = wrapAngle(game.yaw + game.turnLeft);
       game.turnLeft = 0;
@@ -3021,7 +3319,7 @@ const vim = new Vim(settings, {
   },
   spot() {
     // The enemy closest to the crosshair (within 6°) that you can see.
-    if (!game.world) return;
+    if (!game.world || !game.alive) return;
     const eye = { x: game.pos.x, y: game.pos.y + eyeHeight(game.sneak), z: game.pos.z };
     const snap = game.snaps[game.snaps.length - 1];
     if (!snap) return;
@@ -3070,15 +3368,27 @@ const vim = new Vim(settings, {
     else if (kind === 'bottom') body.scrollTop = body.scrollHeight;
     else if (kind === 'side') body.scrollLeft += n * 8 * (line / 1.5);
   },
-  menuMove(n) {
-    menu.sel = Math.max(0, Math.min(menu.items.length - 1, menu.sel + n));
+  menuShow(n) {
+    // The row of the number typed so far (without one: the row before);
+    // null: the number is done with.
+    menu.was ??= menu.sel;
+    menu.sel = n !== null && n <= menu.items.length ? n - 1 : menu.was;
+    if (n === null) menu.was = null;
+    renderMenu();
+  },
+  menuMove(n, absolute) {
+    const last = menu.items.length - 1;
+    const to = absolute ? (n < 0 ? last : n) : menu.sel + n;
+    menu.sel = Math.max(0, Math.min(last, to));
     renderMenu();
   },
   menuPick(i) {
-    if (i !== null && i !== undefined) menu.sel = Math.max(0, Math.min(menu.items.length - 1, i));
+    if (i !== null) {
+      if (!menu.items[i]) return;
+      menu.sel = i;
+    }
     renderMenu();
-    const it = menu.items[menu.sel];
-    if (it) it.run();
+    menu.items[menu.sel].run();
   },
 });
 
@@ -3089,6 +3399,24 @@ function applyMode(mode) {
   $('start').dataset.mode = MODES[mode] || '';
   document.body.dataset.mode = MODES[mode] || '';
 }
+
+/// Ctrl with one of these is a habit from Vim, and in a browser it finds,
+/// prints, downloads, bookmarks …: not in the middle of a match. (Closing
+/// the tab and opening one are the browser's alone outside full screen; it
+/// asks before it closes, see beforeunload.)
+const CTRL_KEYS = 'bdefghjklnopstuwy';
+function browserKey(e) {
+  if (!e.ctrlKey || e.shiftKey || e.altKey || e.metaKey || !game.conn || !game.map) return false;
+  return e.key.length === 1 && CTRL_KEYS.includes(e.key.toLowerCase());
+}
+
+window.addEventListener('beforeunload', (e) => {
+  if (!game.conn || !game.map) return;
+  e.preventDefault();
+  e.returnValue = '';
+});
+
+const capsLock = (e) => !!e.getModifierState && e.getModifierState('CapsLock');
 
 let imeTimer = null;
 window.addEventListener('keydown', (e) => {
@@ -3102,16 +3430,17 @@ window.addEventListener('keydown', (e) => {
     return;
   }
   if (e.metaKey || e.altKey || /^F\d+$/.test(e.key)) return;
-  if (resultScroll({ type: 'down', key: e.key, ctrl: e.ctrlKey })) {
+  const ev = { type: 'down', key: e.key, code: e.code, shift: e.shiftKey, ctrl: e.ctrlKey, caps: capsLock(e), repeat: e.repeat };
+  if (resultScroll(ev)) {
     e.preventDefault();
     return;
   }
-  const used = vim.key({ type: 'down', key: e.key, code: e.code, shift: e.shiftKey, ctrl: e.ctrlKey, repeat: e.repeat });
-  if (used || !e.ctrlKey) e.preventDefault();
+  const used = vim.key(ev);
+  if (used || !e.ctrlKey || browserKey(e)) e.preventDefault();
 });
 
 window.addEventListener('keyup', (e) => {
-  vim.key({ type: 'up', key: e.key, code: e.code, shift: e.shiftKey, ctrl: e.ctrlKey });
+  vim.key({ type: 'up', key: e.key, code: e.code, shift: e.shiftKey, ctrl: e.ctrlKey, caps: capsLock(e) });
 });
 
 // Losing focus, or the page hidden (a phone switching apps or locking,
@@ -3179,29 +3508,44 @@ function moveAxes() {
   return active ? { mx, mz } : { mx: 0, mz: 0 };
 }
 
-function sendInput(now) {
+/// Angles go out in steps of 0.00001 rad (0.0006°): far below the finest
+/// step there is to aim with.
+const fine = (rad) => Math.round(rad * 1e5) / 1e5;
+
+/// Where you look and what is held down, when it has changed (and now and
+/// then when not). The angles alone at most about as often as the server
+/// counts (60 times a second), however fast the screen is: it takes only
+/// so many messages. `all`: whatever has changed, now.
+function sendInput(now, all = false) {
   if (!game.conn || !game.map) return;
   const { mx, mz } = moveAxes();
-  const msg = {
+  const keys = {
     t: 'input',
     mx,
     mz,
     sneak: game.sneak,
-    yaw: Math.round(game.yaw * 1000) / 1000,
-    pitch: Math.round(game.pitch * 1000) / 1000,
     ads: game.ads,
     zoom: game.zoom,
     fire: game.fire && (vim.mode === 'normal' || vim.mode === 'view'),
     instant: !settings.get('moveaccel'),
   };
+  const msg = { ...keys, yaw: fine(game.yaw), pitch: fine(game.pitch) };
+  const held = JSON.stringify(keys);
   const json = JSON.stringify(msg);
-  if (json !== game.lastInput || now - game.lastSend > 100) {
-    if (json !== game.lastInput || now - game.lastSend > 250) {
-      game.conn.send(msg);
-      game.lastInput = json;
-      game.lastSend = now;
-    }
-  }
+  const since = now - game.lastSend;
+  if (json === game.lastInput ? since <= 250 : held === game.lastHeld && since < 12 && !all) return;
+  game.conn.send(msg);
+  game.lastInput = json;
+  game.lastHeld = held;
+  game.lastSend = now;
+}
+
+/// Something done where you look: the server first gets to know where that
+/// is (a step of the aim since the last frame counts).
+function aimed(msg) {
+  if (!game.conn) return;
+  sendInput(performance.now(), true);
+  game.conn.send(msg);
 }
 
 /// The two snapshots around "100 ms ago" and how far between them that is.
@@ -3258,6 +3602,17 @@ function myTank() {
   return game.tanks.find((t) => t.id === game.myTank) || null;
 }
 
+/// How fast the tank you drive rolls along its hull (m/s, back: negative),
+/// by the last two snapshots.
+function tankSpeed() {
+  const [a, b] = game.snaps.slice(-2);
+  const ta = a && a.tanks.get(game.myTank);
+  const tb = b && b.tanks.get(game.myTank);
+  if (!ta || !tb || b.t <= a.t) return 0;
+  const along = -(tb.x - ta.x) * Math.sin(tb.yaw) - (tb.z - ta.z) * Math.cos(tb.yaw);
+  return Math.max(-TANK.reverse, Math.min(TANK.speed, (along * 1000) / (b.t - a.t)));
+}
+
 /// An empty tank close enough to get into.
 function tankInReach() {
   if (!game.alive || game.myTank != null || game.watching) return null;
@@ -3290,19 +3645,23 @@ function interpolated(now) {
       y: pa.y + (pb.y - pa.y) * k,
       z: pa.z + (pb.z - pa.z) * k,
       yaw: pa.yaw + wrapAngle(pb.yaw - pa.yaw) * k,
+      pitch: pa.pitch + (pb.pitch - pa.pitch) * k,
     });
   }
   return out;
 }
 
+/// The field of view with a sight up to the eye: the sight's own, but never
+/// wider than without it.
+const sightFov = (fov) => Math.min(settings.get('fov'), fov);
+
 function targetFov() {
-  const base = settings.get('fov');
-  if (!game.ads) return base;
-  if (game.myTank != null) return game.zoom === 2 ? TANK.scope : TANK.ads;
+  if (!game.ads) return settings.get('fov');
+  if (game.myTank != null) return sightFov(game.zoom === 2 ? TANK.scope : TANK.ads);
   const inv = game.me && game.me.inv;
   const gi = inv ? (inv.sel === 'gun1' ? 1 : 0) : 0;
   const gun = inv && inv.guns[gi] ? GUNS[inv.guns[gi].gun] : GUNS.ar;
-  return game.zoom === 2 ? gun.scope : gun.ads;
+  return sightFov(game.zoom === 2 ? gun.scope : gun.ads);
 }
 
 function heldGun() {
@@ -3318,8 +3677,10 @@ let fpsN = 0;
 let pingTimer = 0;
 
 function frame(now) {
-  const dt = Math.min(0.1, (now - last) / 1000);
+  const passed = (now - last) / 1000;
+  const dt = Math.min(0.1, passed);
   last = now;
+  vim.expire();
   syncMode();
   if (game.conn && game.map && renderer && game.watching) {
     watchFrame(now, dt);
@@ -3334,10 +3695,18 @@ function frame(now) {
       game.turnLeft -= step;
       if (Math.abs(game.turnLeft) < 1e-4) game.turnLeft = 0;
     }
-    // Timed walk ({n}hjkl).
-    if (game.timed) {
-      game.timed.left -= dt;
-      if (game.timed.left <= 0) game.timed = null;
+    // {n}hjkl: on foot by the way gone, at whatever speed (Shift may be let
+    // go meanwhile); a wall does not hold it up for ever either.
+    const walk = game.timed;
+    if (walk && walk.metres != null) {
+      const v = Math.hypot(game.vel.x, game.vel.z);
+      walk.metres -= v * passed;
+      // Coming to a stop takes v² / 2a more (and to the nearest frame).
+      const roll = settings.get('moveaccel') ? (v * v) / (2 * ACCEL) : 0;
+      if (walk.metres <= roll + (v * dt) / 2) game.timed = null;
+    } else if (walk) {
+      walk.secs -= passed;
+      if (walk.secs <= 0) game.timed = null;
     }
     // In a tank: the server drives it; follow it smoothly, and turn with
     // the hull (the turret rides on it).
@@ -3501,16 +3870,15 @@ function netLines(now) {
   const sn = snapSummary(now);
   const sp = game.specs;
   const f = (v) => (v < 10 ? v.toFixed(1) : String(Math.round(v)));
-  return [
-    `接続     ${st.kind}${st.url ? `  ${st.url}` : ''}`,
-    r ? `Ping     ${f(r.last)} ms  (平均 ${f(r.avg)} · 最小 ${f(r.min)} · 最大 ${f(r.max)} · ゆれ ${f(r.jitter)} ms)` : 'Ping     (測定中)',
-    sn
-      ? `受信     ${sn.rate.toFixed(1)} 回/秒 (サーバーの送信 ${sp ? sp.snap_rate : 20} Hz) · 間隔 ${f(sn.mean)} ± ${f(sn.sd)} ms · 最大の空き ${f(sn.maxGap)} ms`
-      : '受信     (測定中)',
-    `通信量   下り ${fmtBytes(Math.round(netStats.rateIn))}/s · 上り ${fmtBytes(Math.round(netStats.rateOut))}/s · ${netStats.msgRate.toFixed(0)} メッセージ/秒`,
-    `合計     下り ${fmtBytes(st.bytesIn)} (${st.msgsIn}) · 上り ${fmtBytes(st.bytesOut)} (${st.msgsOut})`,
-    sp ? `サーバー ${sp.tick_rate} Hz で計算 · ${sp.snap_rate} Hz で送信 · 補間の遅れ ${settings.get('interp') ? '100 ms' : 'なし'}` : '',
-  ].filter(Boolean);
+  const rows = [
+    ['接続', `${st.kind}${st.url ? `  ${st.url}` : ''}`],
+    ['Ping', r ? `${f(r.last)} ms (平均 ${f(r.avg)} · 最小 ${f(r.min)} · 最大 ${f(r.max)} · ゆれ ${f(r.jitter)} ms)` : '(測定中)'],
+    ['受信', sn ? `${sn.rate.toFixed(1)} 回/秒 (サーバーの送信 ${sp ? sp.snap_rate : 20} Hz) · 間隔 ${f(sn.mean)} ± ${f(sn.sd)} ms · 最大の空き ${f(sn.maxGap)} ms` : '(測定中)'],
+    ['通信量', `下り ${fmtBytes(Math.round(netStats.rateIn))}/s · 上り ${fmtBytes(Math.round(netStats.rateOut))}/s · ${netStats.msgRate.toFixed(0)} メッセージ/秒`],
+    ['合計', `下り ${fmtBytes(st.bytesIn)} (${st.msgsIn}) · 上り ${fmtBytes(st.bytesOut)} (${st.msgsOut})`],
+  ];
+  if (sp) rows.push(['サーバー', `${sp.tick_rate} Hz で計算 · ${sp.snap_rate} Hz で送信 · 補間の遅れ ${settings.get('interp') ? '100 ms' : 'なし'}`]);
+  return rows;
 }
 
 function updateNetStats(now) {
@@ -3529,7 +3897,7 @@ function updateNetStats(now) {
     }
     netStats.last = { ...c.stats };
     netStats.at = now;
-    if (on) el.textContent = netLines(now).slice(1, 4).join('\n');
+    if (on) el.textContent = netLines(now).slice(1, 4).map((row) => row.join('  ')).join('\n');
   }
 }
 
@@ -3559,9 +3927,12 @@ function saveCustom() {
   profile.put('custom', { ...custom });
 }
 
+// The mode the form was opened over.
+let customBack = 'menu';
+
 function openCustom() {
-  show('title', false);
-  show('customwin');
+  if (vim.mode !== 'form') customBack = modeBehind();
+  showBase('form');
   vim.setMode('form');
   renderCustom();
 }
@@ -3589,17 +3960,14 @@ function customChange(n) {
   const r = CUSTOM_ROWS[custom.row];
   if (r.key === 'start') return;
   if (r.key === 'seed') custom.seed = Math.max(0, Math.min(99999, custom.seed + n));
-  else {
-    const i = r.values.indexOf(custom[r.key]);
-    custom[r.key] = r.values[Math.max(0, Math.min(r.values.length - 1, (i < 0 ? 0 : i) + n))];
-  }
+  else custom[r.key] = stepChoice(r.values, custom[r.key], n);
   saveCustom();
   sound.click();
   renderCustom();
 }
 
+/// The form stays until the match is there (onWelcome).
 function customSubmit() {
-  show('customwin', false);
   const seed = custom.seed || Math.floor(Math.random() * 100000);
   startPractice(custom.bots, {
     custom: true,
@@ -3614,8 +3982,9 @@ function customSubmit() {
 }
 
 function customCancel() {
-  show('customwin', false);
-  showTitle();
+  showBase(customBack);
+  vim.setMode(customBack);
+  syncMode();
 }
 
 // ---------------------------------------------------------------- watching
@@ -3807,7 +4176,7 @@ function watchFrame(now, dt) {
       z: t.z,
       yaw: t.yaw,
       pitch: t.pitch,
-      fov: !t.ads ? settings.get('fov') : inTank ? TANK.ads : gun ? gun.ads : settings.get('fov'),
+      fov: !t.ads ? settings.get('fov') : sightFov(inTank ? TANK.ads : gun ? gun.ads : 360),
     };
   };
   let cam;
@@ -3889,7 +4258,10 @@ function watchFrame(now, dt) {
   }
   if (!auto) showPip(null);
   show('scope', scoped);
-  $('crosshair').dataset.mode = auto ? 'none' : game.free ? 'other' : target && target.ads ? 'view' : 'normal';
+  // In their hands as in yours: the gun's own sight while they aim.
+  const aiming = !!target && target.ads;
+  const sight = aiming && !scoped && target.tank == null ? renderer.adsStyle() : null;
+  $('crosshair').dataset.mode = auto ? 'none' : game.free || game.sky || !target ? 'other' : sight ? `ads-${sight}` : aiming ? 'view' : 'normal';
   // The compass, markers and sound follow the camera. (Where the camera
   // is and looks is also what the map shows as your own view.)
   game.camPitch = cam.pitch;
@@ -3957,8 +4329,7 @@ function updateWatchHud() {
   const rows = [...game.roster.values()].filter((x) => !x.spectator);
   const alive = rows.filter((x) => !x.out).length;
   setText($('rank'), game.lobby ? `待機中 · ${rows.length} 人` : (game.respawnMode ? `観戦中 · ${rows.length} 人` : `残り ${alive} 人 / ${rows.length} 人`) + ringLine());
-  show('ringwarn', false);
-  show('prompt', false);
+  for (const id of ['ringwarn', 'prompt', 'hull']) show(id, false);
 }
 
 /// The ring's state, as a second line under the rank.
@@ -3978,6 +4349,7 @@ function touchScene() {
   if (!game.conn || !game.map) return 'menu';
   if (m === 'spectate' && !resultScrolls()) return game.free || game.sky ? 'fly' : 'watch';
   if (resultScrolls()) return 'results';
+  if (document.body.classList.contains('dead')) return 'down';
   if (game.intermission != null || !game.alive) return 'wait';
   if (game.myTank != null) return 'tank';
   return tankInReach() ? 'boarding' : 'combat';
@@ -4118,17 +4490,36 @@ function updateHud() {
   const hint = tank ? (vim.mode === 'view' ? '' : 'e: 戦車を降りる · v: 砲を構える') : reach ? 'e: 戦車に乗る' : '';
   show('prompt', !!hint && game.alive && game.intermission == null && (vim.mode === 'normal' || vim.mode === 'view'));
   setText($('prompt'), hint);
+  updateHull();
 
   // Rank (top right).
   if (game.range) {
     setText($('rank'), '射撃訓練場 · :q で終了');
     return;
   }
-  const ringText = ringLine();
+  setText($('rank'), rankLine() + ringLine());
+}
+
+/// Your place among those in the match, and who is first (unless that is
+/// you and others, level).
+function rankLine() {
   const rows = [...game.roster.values()].filter((r) => !r.spectator);
-  const idx = rows.findIndex((x) => x.id === game.myId);
-  const top = rows[0];
-  setText($('rank'), (idx >= 0 ? `${idx + 1} 位 / ${rows.length} 人${top ? ` · 1 位 ${top.name} ${top.kills}` : ''}` : '') + ringText);
+  const i = rows.findIndex((x) => x.id === game.myId);
+  if (i < 0) return '';
+  const at = places(rows, game.respawnMode);
+  const mine = `${placeText(at[i])} / ${rows.length} 人`;
+  const first = at.filter((p) => p.place === 1).length;
+  if (first > 1 && at[i].place === 1) return mine;
+  return `${mine} · 1 位 ${first > 1 ? `${first} 人` : rows[0].name} ${rows[0].kills}`;
+}
+
+/// Driving a tank: which way its hull points, from above, with the way you
+/// look (and the gun points) up.
+function updateHull() {
+  const tank = game.tankView;
+  const on = !!tank && game.alive && game.intermission == null;
+  show('hull', on);
+  if (on) $('hull-body').setAttribute('transform', `rotate(${(wrapAngle(game.yaw - tank.yaw) / DEG).toFixed(1)})`);
 }
 
 // ---------------------------------------------------------------- boot
@@ -4174,7 +4565,7 @@ $('chatform').addEventListener('submit', (e) => {
   if (vim.mode === 'insert') submitChat();
 });
 
-// The × of each window works as Esc there.
+// The × of each window works as Esc there (on a touch screen).
 const CLOSERS = {
   customwin: () => customCancel(),
   themewin: () => closeThemes(false),
@@ -4188,6 +4579,8 @@ for (const [id, fn] of Object.entries(CLOSERS)) {
   const x = document.querySelector(`#${id} .titlebar .x`);
   if (!x) continue;
   x.addEventListener('pointerdown', (e) => {
+    // For fingers. A mouse is no use here either (it gets told so).
+    if (e.pointerType === 'mouse' && !touch.active) return;
     e.preventDefault();
     e.stopPropagation();
     fn();

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { TouchPad, HeldKeys, SCENES, sideLayout } from '../../web/js/touch.js';
+import { TouchPad, HeldKeys, SCENES, NUMBERS, sideLayout } from '../../web/js/touch.js';
 import { Vim } from '../../web/js/vim.js';
 import { Settings } from '../../web/js/settings.js';
 
@@ -159,4 +159,50 @@ test('touch: sideLayout tells which side of the pad changes', () => {
   assert.notEqual(sideLayout(SCENES.combat, 'right'), sideLayout(SCENES.boarding, 'right'));
   assert.notEqual(sideLayout(SCENES.combat, 'left'), sideLayout(SCENES.wait, 'left'));
   assert.notEqual(sideLayout(SCENES.combat, 'left'), sideLayout(SCENES.tank, 'left'));
+});
+
+/// Taps keys of the pad, one finger each time.
+function tap(button, ev, ...keys) {
+  for (const key of keys) {
+    const b = button(key);
+    assert.ok(b, `${key} is on the pad`);
+    b.fire('pointerdown', ev(9));
+    b.fire('pointerup', ev(9));
+  }
+}
+
+test('touch: the number keys give every count (5k, 12l, 4dd)', () => {
+  const { log, button, ev } = setup();
+  const does = (name) => log.filter((l) => l[0] === name);
+  for (let d = 0; d <= 9; d++) assert.ok(NUMBERS.flat().includes(String(d)), `${d}`);
+  assert.equal(button('5'), null, 'not there until asked for');
+  tap(button, ev, '123', '5');
+  assert.ok(button('5') && button('123').classList.contains('on'), 'they stay for the next digit');
+  tap(button, ev, 'k');
+  assert.deepEqual(does('moveTimed'), [['moveTimed', 'fwd', 5]]);
+  assert.equal(button('5'), null, 'gone with the key the number was for');
+  assert.ok(button('f'));
+  tap(button, ev, '123', '1', '0', 'l');
+  assert.deepEqual(does('moveTimed').at(-1), ['moveTimed', 'right', 10]);
+  tap(button, ev, '123', '4', 'dd');
+  assert.deepEqual(does('throw'), [['throw', 4]]);
+  // Put away again without a number.
+  tap(button, ev, '123', '123');
+  assert.equal(button('5'), null);
+});
+
+test('touch: the numbers go when what is going on changes, and keep what is held', () => {
+  const { log, pad, button, ev } = setup();
+  const k = button('k');
+  k.fire('pointerdown', ev(1));
+  tap(button, ev, '123');
+  assert.equal(button('k'), k, 'walking on: the left side is not touched');
+  assert.deepEqual(moves(log), [['move', 'fwd', true]]);
+  pad.setScene('boarding');
+  assert.ok(button('5'), 'next to a tank there are numbers too');
+  pad.setScene('down');
+  assert.equal(button('5'), null);
+  assert.equal(button('s'), null, 'no window opens under the stop screen');
+  pad.setScene('combat');
+  assert.equal(button('5'), null);
 });

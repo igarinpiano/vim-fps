@@ -59,7 +59,7 @@ export function parseEq(value) {
   const seen = new Set();
   const add = (tok) => {
     const lower = tok.toLowerCase();
-    if (EQ_PRESETS[lower]) {
+    if (Object.hasOwn(EQ_PRESETS, lower)) {
       if (seen.has(lower)) return;
       seen.add(lower);
       for (const t of EQ_PRESETS[lower].curve.split(',').filter(Boolean)) add(t);

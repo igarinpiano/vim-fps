@@ -37,6 +37,10 @@ try {
     <div id="chatlog"></div>
     <div id="rank"></div>
     <div id="compass" class="hidden"></div>
+    <!-- In a tank: its hull from above, the way you look (and the gun) up -->
+    <div id="hull" class="hidden" aria-hidden="true">
+      <svg viewBox="-22 -22 44 44"><g id="hull-body"><rect x="-9" y="-11" width="18" height="24" rx="2"/><path d="M-6 -13 0 -20 6 -13Z"/></g><circle r="5"/><path class="gun" d="M0 -5V-21"/></svg>
+    </div>
     <div id="watchbar" class="hidden"></div>
     <div id="ringwarn" class="hidden"><span id="ringwarn-text"></span></div>
     <div id="prompt" class="hidden"></div>
@@ -146,7 +150,7 @@ try {
       <p class="tag" id="title-tag">マウス禁止。Vim のキーだけで戦う FPS</p>
       <ol id="menu" class="listview"></ol>
       <p class="hint" id="title-name"></p>
-      <p class="hint">j / k で選択 · Enter で決定 · <kbd>:</kbd> でコマンド (<kbd>:help</kbd> 操作説明, <kbd>:set name=名前</kbd>)</p>
+      <p class="hint">j / k か番号で選択 · Enter で決定 · <kbd>:</kbd> でコマンド (<kbd>:help</kbd> 操作説明, <kbd>:set name=名前</kbd>)</p>
       <p class="hint" id="title-version"></p>
     </div>
   </div>

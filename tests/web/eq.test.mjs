@@ -79,3 +79,10 @@ test('eq: :set eq checks the curve and keeps long values', () => {
   s.command('eq&');
   assert.equal(s.get('eq'), 'off');
 });
+
+test('eq: a name every object has is no preset', () => {
+  for (const n of ['constructor', 'toString', 'valueOf']) {
+    assert.equal(typeof eqError(n), 'string', n);
+    assert.match(new Settings(null).command(`eq=${n}`).error, /^E474/, n);
+  }
+});

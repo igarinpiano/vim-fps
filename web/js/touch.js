@@ -17,7 +17,7 @@ const UP_DOWN = [
 
 /// A key is: one character ('f', ':', 'N' — capitals are sent with Shift),
 /// 'Escape' / 'Enter' / 'Shift' (a toggle), two keys in a row ('dd', 'gt',
-/// 'gg'), or Ctrl with a letter ('^d').
+/// 'gg'), Ctrl with a letter ('^d'), or '123' (NUMBERS on and off).
 export const SCENES = {
   // Fighting on foot (NORMAL and VIEW).
   combat: {
@@ -28,7 +28,7 @@ export const SCENES = {
       [',', '.', '~'],
       ['s', 'm', '*'],
       ['Shift', 'i', ':'],
-      ['Enter', 'gt', '1'],
+      ['Enter', 'gt', '123'],
     ],
     shiftCase: true,
   },
@@ -41,7 +41,7 @@ export const SCENES = {
       [',', '.', '~'],
       ['s', 'm', '*'],
       ['Shift', 'i', ':'],
-      ['e', 'gt', '1'],
+      ['e', 'gt', '123'],
     ],
     hint: { e: '乗る' },
     shiftCase: true,
@@ -53,12 +53,18 @@ export const SCENES = {
       ['Escape', 'v', 'f'],
       [',', '.', '~'],
       ['e', 'm', '*'],
-      ['1', 'i', ':'],
+      ['i', ':', '123'],
     ],
     hint: { e: '降りる', v: '構え', f: '砲撃', k: '前進', j: '後退', h: '左旋回', l: '右旋回' },
     shiftCase: true,
   },
-  // Killed, waiting for the respawn; the result screen.
+  // Killed: under the stop screen, until the respawn.
+  down: {
+    left: [],
+    right: [['i', ':']],
+    hint: { i: '会話' },
+  },
+  // Out of the game for now, and the result screen.
   wait: {
     left: [],
     right: [['m', 'i', ':']],
@@ -145,6 +151,16 @@ export const SCENES = {
   },
 };
 
+/// The number keys, for counts (5k, 3dd, 2,): '123' puts them where the
+/// right side was. They go again with the key the number was for.
+export const NUMBERS = [
+  ['Escape', ',', '.'],
+  ['1', '2', '3'],
+  ['4', '5', '6'],
+  ['7', '8', '9'],
+  ['dd', '0', '123'],
+];
+
 const LABEL = { Escape: 'Esc', Shift: 'Shift', Enter: '⏎', '^d': '^d', '^u': '^u' };
 
 /// The key events (key, with Ctrl / Shift) one press of a pad key sends.
@@ -217,6 +233,7 @@ export class TouchPad {
     this.send = send;
     this.active = false;
     this.shiftOn = false;
+    this.numbers = false;
     this.scene = null;
     this.held = new HeldKeys(send);
     this.pads = { left: null, right: null };
@@ -292,6 +309,14 @@ export class TouchPad {
     if (name === this.scene) return;
     this.scene = name;
     this.root.dataset.scene = name;
+    if (!SCENES[name].right.flat().includes('123')) this.numbers = false;
+    this.build();
+  }
+
+  /// The number keys in place of the right side, or that side back.
+  showNumbers(on) {
+    if (on === this.numbers) return;
+    this.numbers = on;
     this.build();
   }
 
@@ -326,7 +351,7 @@ export class TouchPad {
   }
 
   build() {
-    const scene = SCENES[this.scene];
+    const scene = this.numbers ? { ...SCENES[this.scene], right: NUMBERS } : SCENES[this.scene];
     for (const side of ['left', 'right']) {
       const layout = sideLayout(scene, side);
       if (this.pads[side] && this.layout[side] === layout && this.pads[side].parentNode === this.root) continue;
@@ -356,7 +381,7 @@ export class TouchPad {
             }
             b.dataset.key = key;
             if (key === 'f') b.classList.add('fire');
-            if (key === 'Shift' && this.shiftOn) b.classList.add('on');
+            if ((key === 'Shift' && this.shiftOn) || (key === '123' && this.numbers)) b.classList.add('on');
             this.bind(b, key);
           }
           pad.appendChild(b);
@@ -387,6 +412,10 @@ export class TouchPad {
         this.send(this.ev(this.shiftOn ? 'down' : 'up', 'Shift'));
         return;
       }
+      if (key === '123') {
+        this.showNumbers(!this.numbers);
+        return;
+      }
       if (combo) {
         // Two keys in a row (dd, gt, gg) or Ctrl with a letter (^d).
         b.classList.add('down');
@@ -394,6 +423,7 @@ export class TouchPad {
           this.send(this.ev('down', k.key, !!k.ctrl));
           this.send(this.ev('up', k.key, !!k.ctrl));
         }
+        this.showNumbers(false);
         return;
       }
       // Shift on while fighting: hjkl become HJKL (fast look in VIEW).
@@ -403,13 +433,15 @@ export class TouchPad {
       // to the pad before the finger leaves.
       this.held.press(e.pointerId, key, { ...this.ev('up', key), code: `Touch-${key}` });
       this.send({ ...this.ev('down', k), code: `Touch-${key}` });
+      // (A number stays up for its next digit.)
+      if (!/^\d$/.test(key)) this.showNumbers(false);
       this.markDown();
     };
     const up = (e) => {
       e.preventDefault();
       e.stopPropagation();
       if (combo) b.classList.remove('down');
-      if (key === 'Shift' || combo) return;
+      if (key === 'Shift' || key === '123' || combo) return;
       this.held.release(e.pointerId);
       this.markDown();
     };

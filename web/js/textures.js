@@ -51,7 +51,7 @@ export function parsePack(json) {
   const out = [];
   if (!json || typeof json !== 'object') return out;
   for (const [slot, v] of Object.entries(json)) {
-    if (!TEXTURE_SLOTS[slot]) continue;
+    if (!Object.hasOwn(TEXTURE_SLOTS, slot)) continue;
     const file = typeof v === 'string' ? v : v && typeof v.file === 'string' ? v.file : null;
     if (!file || !/^[A-Za-z0-9._-]+$/.test(file) || file.startsWith('.')) continue;
     const size = v && typeof v === 'object' && Number.isFinite(v.size) && v.size > 0 ? v.size : null;
@@ -126,7 +126,7 @@ export class TextureStore {
       cur.onsuccess = () => {
         const c = cur.result;
         if (!c) return;
-        if (TEXTURE_SLOTS[c.key] && c.value && c.value.blob) out.push([c.key, c.value]);
+        if (Object.hasOwn(TEXTURE_SLOTS, c.key) && c.value && c.value.blob) out.push([c.key, c.value]);
         c.continue();
       };
       tx.oncomplete = () => resolve(out);

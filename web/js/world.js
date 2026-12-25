@@ -11,8 +11,24 @@ export const eyeHeight = (sneak) => (sneak ? 1.15 : 1.6);
 
 // Tanks (crates/vimfps-core/src/sim.rs: TANK_*): the driver's eye height,
 // the hull's radius and height, how close `e` gets you in, the gun's
-// elevation limits (radians), and the field of view when aiming.
-export const TANK = { eye: 2.6, radius: 2.0, height: 2.4, enter: 4.5, pitch: [-0.17, 0.5], ads: 45, scope: 18 };
+// elevation limits (radians), and the field of view when aiming. Then how
+// it drives: speed ahead and back (m/s), getting going and braking (m/s²),
+// and turning (rad/s).
+export const TANK = { eye: 2.6, radius: 2.0, height: 2.4, enter: 4.5, pitch: [-0.17, 0.5], ads: 45, scope: 18, speed: 9, reverse: 4, accel: 6, brake: 15, turn: 0.9 };
+
+/// How long (seconds) to drive for a tank to go `metres` in all, rolling to
+/// a stop included. It goes `v0` m/s that way now (against it: negative) and
+/// `top` at most.
+export function tankHold(metres, v0, top) {
+  const { accel: a, brake: b } = TANK;
+  // Rolling the other way: first to a stop (which leaves farther to go).
+  if (v0 < 0) return -v0 / b + tankHold(metres + (v0 * v0) / (2 * b), 0, top);
+  // Letting go at `v`: (v² − v0²) / 2a to get there and v² / 2b to stop.
+  const v = Math.min(top, Math.sqrt((metres + (v0 * v0) / (2 * a)) / (1 / (2 * a) + 1 / (2 * b))));
+  if (v <= v0) return Math.max(0, metres - (v0 * v0) / (2 * b)) / Math.max(v0, 1);
+  const rest = metres - (v * v - v0 * v0) / (2 * a) - (v * v) / (2 * b);
+  return (v - v0) / a + rest / v;
+}
 
 /// Walkers do not pass through tanks: a position inside a hull is moved out
 /// to its edge (as the server does). tanks: [{x, y, z}].

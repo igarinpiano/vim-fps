@@ -80,7 +80,7 @@ export function parseSkin(json, fallbackName) {
   }
   const t = json.textures && typeof json.textures === 'object' ? json.textures : {};
   for (const [slot, v] of Object.entries(t)) {
-    if (!TEXTURE_SLOTS[slot]) {
+    if (!Object.hasOwn(TEXTURE_SLOTS, slot)) {
       out.warnings.push(`textures.${slot}: 貼る場所が分かりません (${Object.keys(TEXTURE_SLOTS).join(' / ')})`);
       continue;
     }
@@ -94,7 +94,7 @@ export function parseSkin(json, fallbackName) {
   }
   const s = json.sounds && typeof json.sounds === 'object' ? json.sounds : {};
   for (const [ev, file] of Object.entries(s)) {
-    if (!EVENT_SOUNDS[ev]) {
+    if (!Object.hasOwn(EVENT_SOUNDS, ev)) {
       out.warnings.push(`sounds.${ev}: 場面が分かりません (${Object.keys(EVENT_SOUNDS).join(' / ')})`);
       continue;
     }
@@ -106,7 +106,7 @@ export function parseSkin(json, fallbackName) {
   }
   const ui = json.ui && typeof json.ui === 'object' ? json.ui : {};
   for (const [k, v] of Object.entries(ui)) {
-    if (!UI_VARS[k]) {
+    if (!Object.hasOwn(UI_VARS, k)) {
       out.warnings.push(`ui.${k}: 変えられる項目ではありません (${Object.keys(UI_VARS).join(' / ')})`);
       continue;
     }

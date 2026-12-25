@@ -49,6 +49,7 @@ const SCENE_MODES = {
   combat: ['normal', 'view'],
   boarding: ['normal', 'view'],
   tank: ['normal', 'view'],
+  down: ['normal'],
   wait: ['normal'],
   // j / k scroll the table (main.js takes them first); in the modes they
   // are the moving keys.
@@ -72,6 +73,8 @@ test('touch: every scene is a grid of known keys', () => {
     assert.equal(new Set(keys).size, keys.length, `${name}: a key twice`);
     for (const h of Object.keys(scene.hint || {})) assert.ok(keys.includes(h), `${name}: hint for a key that is not there: ${h}`);
     for (const key of keys) {
+      // ('123' is the pad's own: it puts the number keys up.)
+      if (key === '123') continue;
       for (const k of keysOf(key)) assert.ok(k.key.length === 1 || ['Escape', 'Enter', 'Shift'].includes(k.key), `${name}: ${key}`);
     }
   }
@@ -93,7 +96,7 @@ test('touch: the keys of a scene act in (one of) its modes', () => {
     const keys = [...scene.left, ...scene.right].flat().filter(Boolean);
     for (const key of keys) {
       // Shift is a toggle; ⏎ on the fighting pad is kept as it always was.
-      if (!modes.length || key === 'Shift' || (key === 'Enter' && modes.includes('normal'))) continue;
+      if (!modes.length || ['Shift', '123'].includes(key) || (key === 'Enter' && modes.includes('normal'))) continue;
       assert.ok(
         modes.some((mode) => acts(mode, key)),
         `${name}: ${key} does nothing`,
@@ -102,7 +105,7 @@ test('touch: the keys of a scene act in (one of) its modes', () => {
   }
 });
 
-test('touch: the fighting pad is the one it always was', () => {
+test('touch: the fighting pad is the one it always was (and leads to the numbers)', () => {
   assert.deepEqual(SCENES.combat.left, [
     [null, 'k', null],
     ['h', 'j', 'l'],
@@ -113,6 +116,6 @@ test('touch: the fighting pad is the one it always was', () => {
     [',', '.', '~'],
     ['s', 'm', '*'],
     ['Shift', 'i', ':'],
-    ['Enter', 'gt', '1'],
+    ['Enter', 'gt', '123'],
   ]);
 });

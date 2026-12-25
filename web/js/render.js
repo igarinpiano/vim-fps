@@ -5,6 +5,7 @@ import * as THREE from '../vendor/three.module.min.js';
 import { PERSPECTIVE_MAX, isFisheye, lensStrength, lensScale, maxAngle } from './lens.js';
 import { cardboardGun } from './cardboard.js';
 import { Post } from './post.js';
+import { World } from './world.js';
 
 /// How the world looks. A theme (themes.js: `world`) goes over these, item
 /// by item.
@@ -70,6 +71,13 @@ export const LABELS = {
   damageEdge: null,
 };
 
+/// How near the camera sees (metres), and how much smaller the gun in the
+/// hands is made, about the eye. That leaves the picture as it is, but its
+/// muzzle ends closer than you can get to a wall (0.4 m) and never goes into
+/// one. (The camera then sees nearer by as much, not to cut into the gun.)
+const NEAR = 0.05;
+const IN_HANDS = 0.45;
+
 /// Labels are on a layer of their own: over a processed picture (post.js)
 /// they are drawn last, as they are, so that they can be read.
 const LABEL_LAYER = 1;
@@ -120,6 +128,27 @@ const PICKUP_STYLE = {
 /// how much smaller than the one in your hands, and from how far away they
 /// are a plain box.
 const WORLD_GUN = { hands: 0.6, ground: 0.85, far: 60 };
+
+/// Marks what several objects use, so that none of them takes it along
+/// (see free). Returns it.
+function shared(x) {
+  x.userData.shared = true;
+  return x;
+}
+
+/// Frees what the graphics card holds for an object taken off the scene.
+function free(root) {
+  root.traverse((o) => {
+    // (Sprites all have one geometry between them.)
+    if (o.geometry && !o.isSprite && !o.geometry.userData.shared) o.geometry.dispose();
+    if (o.material && !o.material.userData.shared) {
+      const { map } = o.material;
+      if (map && !map.userData.shared) map.dispose();
+      o.material.dispose();
+    }
+    if (o.isInstancedMesh) o.dispose();
+  });
+}
 
 /// Every mesh under `root` merged into a few meshes, for the copies of a gun
 /// in the world (a few draw calls instead of one per part). Plain coloured
@@ -308,7 +337,7 @@ function triangle(fill, line) {
   g.closePath();
   g.stroke();
   g.fill();
-  const tex = new THREE.CanvasTexture(c);
+  const tex = shared(new THREE.CanvasTexture(c));
   triangles.set(key, tex);
   return tex;
 }
@@ -418,6 +447,14 @@ function showLabels(camera, on) {
   if (on) camera.layers.enable(LABEL_LAYER);
 }
 
+/// How high the trunk of a tree ([x, z, radius, bottom] of its crown) is
+/// drawn, at most to `top`: a crown that is a cone is too narrow near its
+/// tip to hide it, so it ends where it still fits (0.6 m square, in a cone of
+/// seven sides 5 m high).
+export function trunkTop([, , r, base], top) {
+  return Math.min(top, base + 5 - (5 * 0.45) / (r * Math.cos(Math.PI / 7)));
+}
+
 const UP = new THREE.Vector3(0, 1, 0);
 
 /// The directions of the cube's faces, in the order of CubeCamera's
@@ -435,14 +472,13 @@ export class Renderer {
   constructor(canvas, settings) {
     this.s = settings;
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
-    this.renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
     this.scene = new THREE.Scene();
     this.scene.fog = new THREE.Fog(PLAIN.fog, 70, 230);
-    this.camera = new THREE.PerspectiveCamera(80, 1, 0.05, 600);
+    this.camera = new THREE.PerspectiveCamera(80, 1, NEAR, 600);
     this.camera.rotation.order = 'YXZ';
     this.scene.add(this.camera);
     // The small second view (the wipe while watching with the automatic camera).
-    this.insetCamera = new THREE.PerspectiveCamera(80, 16 / 9, 0.05, 600);
+    this.insetCamera = new THREE.PerspectiveCamera(80, 16 / 9, NEAR, 600);
     this.insetCamera.rotation.order = 'YXZ';
     // In the scene, so the gun it carries for an inset view is drawn.
     this.scene.add(this.insetCamera);
@@ -458,9 +494,11 @@ export class Renderer {
     this.grenades = new Map();
     this.tanks = new Map();
     this.effects = [];
-    // The map on the field, and the meshes whose instances have colours of
-    // their own (houses), with those colours.
+    // The map on the field (and how high its ground is: world.js), and the
+    // meshes whose instances have colours of their own (houses), with those
+    // colours.
     this.map = null;
+    this.ground = null;
     this.tinted = [];
     // Materials a texture can go on, and the textures set (slot -> {tex,
     // size, tint}). Their colours come with the look (setLook).
@@ -472,6 +510,7 @@ export class Renderer {
     }
     this.mats.leaves = new THREE.MeshLambertMaterial();
     this.mats.tank = new THREE.MeshLambertMaterial();
+    for (const mat of Object.values(this.mats)) shared(mat);
     // The ring: a wall of light around the circle.
     this.ring = new THREE.Mesh(
       new THREE.CylinderGeometry(1, 1, 1, 128, 1, true),
@@ -482,27 +521,34 @@ export class Renderer {
     this.scene.add(this.ring);
     this.buildViewmodel();
     this.setLook(null);
+    this.resize();
     window.addEventListener('resize', () => this.resize());
   }
 
+  /// Draws at the size the canvas is shown at: what is left of the window
+  /// beside the task bar and the like.
   resize() {
+    const r = this.renderer;
+    const el = r.domElement;
+    const w = Math.max(1, el.clientWidth);
+    const h = Math.max(1, el.clientHeight);
+    const ratio = Math.min(2, window.devicePixelRatio || 1);
+    const size = `${w} ${h} ${ratio}`;
+    if (size === this.size) return;
+    this.size = size;
     // (Setting the size empties the canvas.)
     this.stale = true;
-    const el = this.renderer.domElement;
-    const w = this.exact ? Math.max(1, el.clientWidth) : window.innerWidth;
-    const h = this.exact ? Math.max(1, el.clientHeight) : window.innerHeight;
-    this.renderer.setSize(w, h, false);
+    r.setPixelRatio(ratio);
+    r.setSize(w, h, false);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
   }
 
   /// How the world looks: a theme's `world` (themes.js) over PLAIN, or null
-  /// for PLAIN alone. `exact`: the canvas is drawn at the size it is shown
-  /// at (otherwise at the window's, as it always was).
-  setLook(world, exact = false) {
-    if (this.look && this.world === world && this.exact === exact) return;
+  /// for PLAIN alone.
+  setLook(world) {
+    if (this.look && this.world === world) return;
     this.world = world;
-    this.exact = exact;
     const look = { ...PLAIN, ...(world || {}) };
     look.labels = { ...LABELS, ...(look.labels || {}) };
     look.labels.bar = { ...LABELS.bar, ...(look.labels.bar || {}) };
@@ -523,23 +569,22 @@ export class Renderer {
     this.post = look.post ? new Post(this.renderer, look.post) : null;
     for (const [id, p] of this.players) this.dress(id, p);
     // What has words on it is made again (name plates see to it themselves).
-    for (const p of this.pickups.values()) this.scene.remove(p);
+    for (const p of this.pickups.values()) this.drop(p);
     this.pickups.clear();
     this.setPickups(this.lying);
     if (this.map) this.buildField(this.map);
-    this.resize();
+    this.stale = true;
+  }
+
+  /// Takes an object off the scene for good.
+  drop(obj) {
+    this.scene.remove(obj);
+    free(obj);
   }
 
   /// Takes the field away.
   dropField() {
-    for (const o of this.mapGroup.children) {
-      // (Sprites share one geometry between them.)
-      if (o.isSprite) {
-        o.material.map.dispose();
-        o.material.dispose();
-      } else o.geometry.dispose();
-      if (o.isInstancedMesh) o.dispose();
-    }
+    for (const o of this.mapGroup.children) free(o);
     this.mapGroup.clear();
     this.tinted = [];
   }
@@ -547,23 +592,25 @@ export class Renderer {
   clear() {
     this.dropField();
     this.map = null;
-    for (const p of this.players.values()) this.scene.remove(p.group);
+    this.ground = null;
+    for (const p of this.players.values()) this.drop(p.group);
     this.players.clear();
-    for (const p of this.pickups.values()) this.scene.remove(p);
+    for (const p of this.pickups.values()) this.drop(p);
     this.pickups.clear();
     this.lying = [];
-    for (const g of this.grenades.values()) this.scene.remove(g);
+    for (const g of this.grenades.values()) this.drop(g);
     this.grenades.clear();
-    for (const t of this.tanks.values()) this.scene.remove(t.group);
+    for (const t of this.tanks.values()) this.drop(t.group);
     this.tanks.clear();
     this.ring.visible = false;
-    for (const e of this.effects) this.scene.remove(e.obj);
+    for (const e of this.effects) this.drop(e.obj);
     this.effects = [];
   }
 
   buildMap(map) {
     this.clear();
     this.map = map;
+    this.ground = new World(map);
     this.buildField(map);
   }
 
@@ -638,12 +685,18 @@ export class Renderer {
     const q = new THREE.Quaternion();
     const v = new THREE.Vector3();
     const sc = new THREE.Vector3();
+    const topOf = (s, kind) => {
+      if (kind !== 'trunk' || (CROWNS[look.crown] || CROWNS.cone) !== CROWNS.cone) return s.max.y;
+      const tree = map.trees.find(([x, z]) => Math.abs((s.min.x + s.max.x) / 2 - x) < 0.01 && Math.abs((s.min.z + s.max.z) / 2 - z) < 0.01);
+      return tree ? trunkTop(tree, s.max.y) : s.max.y;
+    };
     for (const [key, list] of byKind) {
       const kind = key.split('|')[0];
       const inst = new THREE.InstancedMesh(box, this.mats[kind], list.length);
       list.forEach((s, i) => {
-        v.set((s.min.x + s.max.x) / 2, (s.min.y + s.max.y) / 2, (s.min.z + s.max.z) / 2);
-        sc.set(s.max.x - s.min.x, s.max.y - s.min.y, s.max.z - s.min.z);
+        const top = topOf(s, kind);
+        v.set((s.min.x + s.max.x) / 2, (s.min.y + top) / 2, (s.min.z + s.max.z) / 2);
+        sc.set(s.max.x - s.min.x, top - s.min.y, s.max.z - s.min.z);
         inst.setMatrixAt(i, m4.compose(v, q, sc));
       });
       inst.instanceMatrix.needsUpdate = true;
@@ -658,7 +711,7 @@ export class Renderer {
     // Signs (firing range distances).
     for (const l of map.labels || []) {
       const s = labelSprite(l.text, look.labels, { paper: look.labels.edge ? look.labels.paper : 'rgba(20,40,120,0.8)', scale: 2.2 });
-      s.position.set(l.pos.x, this.groundAt(map, l.pos.x, l.pos.z) + l.pos.y, l.pos.z);
+      s.position.set(l.pos.x, this.ground.height(l.pos.x, l.pos.z) + l.pos.y, l.pos.z);
       this.mapGroup.add(s);
     }
     const leaves = this.mats.leaves;
@@ -776,7 +829,7 @@ export class Renderer {
     }
     for (const [id, m] of this.tanks) {
       if (!seen.has(id)) {
-        this.scene.remove(m.group);
+        this.drop(m.group);
         this.tanks.delete(id);
       }
     }
@@ -833,14 +886,6 @@ export class Renderer {
     m.position.set(from.x, from.y, from.z);
     this.scene.add(m);
     this.effects.push({ obj: m, t: 0, life: Math.max(0.03, flight), kind: 'shell', from, vel, g: gravity });
-  }
-
-  groundAt(map, x, z) {
-    const n = map.grid;
-    if (!n || !map.heights) return 0;
-    const i = Math.max(0, Math.min(n - 1, Math.round((x + map.half) / map.cell)));
-    const j = Math.max(0, Math.min(n - 1, Math.round((z + map.half) / map.cell)));
-    return map.heights[j * n + i];
   }
 
   /// A number rising from where a hit landed.
@@ -953,7 +998,10 @@ export class Renderer {
     this.muzzles = muzzles;
     this.models = models;
     this.viewmodel = vm;
-    this.camera.add(vm);
+    this.hands = new THREE.Group();
+    this.hands.scale.setScalar(IN_HANDS);
+    this.hands.add(vm);
+    this.camera.add(this.hands);
     this.vmHip = new THREE.Vector3(0.16, -0.14, -0.34);
     this.vmTarget = new THREE.Vector3();
     void red;
@@ -977,6 +1025,10 @@ export class Renderer {
       const src = this.models[kind].group;
       const box = new THREE.Box3();
       const flat = mergeByMaterial(src);
+      for (const m of flat.children) {
+        shared(m.geometry);
+        shared(m.material);
+      }
       box.setFromObject(flat);
       // Lying on its right side: x goes down (y' = -x).
       this.gunInfo[kind] = { rear: box.max.z, lie: box.max.x, merged: flat, box };
@@ -993,7 +1045,7 @@ export class Renderer {
       const b = info.box;
       const geo = new THREE.BoxGeometry(0.07, 0.08, b.max.z - b.min.z);
       geo.translate(0, -0.01, (b.max.z + b.min.z) / 2);
-      info.far = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ color: 0xc4a77b }));
+      info.far = new THREE.Mesh(shared(geo), shared(new THREE.MeshLambertMaterial({ color: 0xc4a77b })));
     }
     const lod = new THREE.LOD();
     lod.addLevel(info.merged.clone(), 0);
@@ -1050,7 +1102,7 @@ export class Renderer {
   removePlayer(id) {
     const p = this.players.get(id);
     if (p) {
-      this.scene.remove(p.group);
+      this.drop(p.group);
       this.players.delete(id);
     }
   }
@@ -1070,7 +1122,7 @@ export class Renderer {
     if (p.gunKey !== key) {
       p.gun.clear();
       if (key === 'plain') {
-        this.plainGun ||= { geo: new THREE.BoxGeometry(0.08, 0.1, 0.6), mat: new THREE.MeshLambertMaterial({ color: 0x222222 }) };
+        this.plainGun ||= { geo: shared(new THREE.BoxGeometry(0.08, 0.1, 0.6)), mat: shared(new THREE.MeshLambertMaterial({ color: 0x222222 })) };
         p.gun.add(new THREE.Mesh(this.plainGun.geo, this.plainGun.mat));
       } else {
         const c = this.worldGun(key, WORLD_GUN.hands);
@@ -1107,7 +1159,7 @@ export class Renderer {
       const had = this.pickups.get(pk.id);
       // Kept, unless :set cardboard changed what a gun on the ground is.
       if (had && (had.userData.cardboard === cardboard || this.muzzles[pk.kind] == null)) continue;
-      if (had) this.scene.remove(had);
+      if (had) this.drop(had);
       const [col, text] = PICKUP_STYLE[pk.kind] || [0xffffff, '?'];
       const g = new THREE.Group();
       g.userData.cardboard = cardboard;
@@ -1129,13 +1181,13 @@ export class Renderer {
       const label = labelSprite(text, this.look.labels, { scale: 0.9 });
       label.position.y = 0.85;
       g.add(label);
-      g.position.set(pk.x, 0, pk.z);
+      g.position.set(pk.x, this.ground ? this.ground.height(pk.x, pk.z) : 0, pk.z);
       this.scene.add(g);
       this.pickups.set(pk.id, g);
     }
     for (const [id, g] of this.pickups) {
       if (!seen.has(id)) {
-        this.scene.remove(g);
+        this.drop(g);
         this.pickups.delete(id);
       }
     }
@@ -1155,7 +1207,7 @@ export class Renderer {
     }
     for (const [id, m] of this.grenades) {
       if (!seen.has(id)) {
-        this.scene.remove(m);
+        this.drop(m);
         this.grenades.delete(id);
       }
     }
@@ -1242,12 +1294,7 @@ export class Renderer {
     }
     this.effects = this.effects.filter((e) => {
       if (e.t >= e.life) {
-        this.scene.remove(e.obj);
-        if (e.obj.isSprite) {
-          // Sprites share one geometry: free only their own texture.
-          if (e.obj.material.map) e.obj.material.map.dispose();
-          e.obj.material.dispose();
-        } else e.obj.geometry.dispose();
+        this.drop(e.obj);
         return false;
       }
       return true;
@@ -1269,8 +1316,10 @@ export class Renderer {
     // (Wider than a flat camera can go, it only carries the gun in your
     // hands and gives the direction; renderFisheye draws the view.)
     const flat = Math.min(cam.fov, PERSPECTIVE_MAX);
-    if (Math.abs(this.camera.fov - flat) > 1e-3) {
+    const near = vm.hide ? NEAR : NEAR * IN_HANDS;
+    if (Math.abs(this.camera.fov - flat) > 1e-3 || this.camera.near !== near) {
       this.camera.fov = flat;
+      this.camera.near = near;
       this.camera.updateProjectionMatrix();
     }
     this.viewmodel.visible = !vm.hide;
@@ -1398,7 +1447,7 @@ export class Renderer {
       this.fish.quad.material.uniforms.cube.value = target.texture;
       return;
     }
-    const cubeCamera = new THREE.CubeCamera(this.camera.near, this.camera.far, target);
+    const cubeCamera = new THREE.CubeCamera(NEAR * IN_HANDS, this.camera.far, target);
     // (Its six cameras share its layers.)
     showLabels(cubeCamera, true);
     const material = new THREE.ShaderMaterial({
@@ -1457,7 +1506,9 @@ export class Renderer {
     c.position.set(cam.x, cam.y, cam.z);
     c.rotation.set(cam.pitch, cam.yaw, 0);
     // The small view stays a flat camera (a fisheye there would be unreadable).
+    const pose = vm && !vm.hide && vm.held;
     c.fov = Math.min(cam.fov, PERSPECTIVE_MAX);
+    c.near = pose ? NEAR * IN_HANDS : NEAR;
     c.aspect = rect.w / rect.h;
     c.updateProjectionMatrix();
     const body = hide != null ? this.players.get(hide) : null;
@@ -1466,41 +1517,37 @@ export class Renderer {
     const shownVm = this.viewmodel.visible;
     const held = this.held;
     const flash = this.flash.visible;
-    const pose = vm && !vm.hide && vm.held;
     if (pose) {
       // The gun goes to this camera for the one view, then back.
-      c.add(this.viewmodel);
+      c.add(this.hands);
       c.updateMatrixWorld();
       this.setHeld(vm.held);
       this.poseViewmodel(vm);
       this.flash.visible = !!vm.flash;
     }
     this.viewmodel.visible = !!pose;
-    // The canvas may be shown at another size than it is drawn at.
-    const el = r.domElement;
     const size = r.getSize(this.insetSize || (this.insetSize = new THREE.Vector2()));
-    const kx = size.x / (el.clientWidth || size.x);
-    const ky = size.y / (el.clientHeight || size.y);
-    const x = rect.x * kx;
-    const y = size.y - (rect.y + rect.h) * ky;
+    // (From the bottom up, as the graphics card counts.)
+    const { x, w, h } = rect;
+    const y = size.y - rect.y - h;
     showLabels(c, !(this.post && this.post.crisp));
     if (this.post) {
-      this.post.frame('inset', { x, y, w: rect.w * kx, h: rect.h * ky }, true, (v) => {
+      this.post.frame('inset', { x, y, w, h }, true, (v) => {
         c.setViewOffset(v.w, v.h, v.x, v.y, v.width, v.height);
         r.render(this.scene, c);
         c.clearViewOffset();
       });
     } else {
       r.setScissorTest(true);
-      r.setViewport(x, y, rect.w * kx, rect.h * ky);
-      r.setScissor(x, y, rect.w * kx, rect.h * ky);
+      r.setViewport(x, y, w, h);
+      r.setScissor(x, y, w, h);
       r.render(this.scene, c);
       r.setScissorTest(false);
       r.setViewport(0, 0, size.x, size.y);
     }
     if (body) body.group.visible = shown;
     if (pose) {
-      this.camera.add(this.viewmodel);
+      this.camera.add(this.hands);
       this.setHeld(held);
       this.flash.visible = flash;
     }

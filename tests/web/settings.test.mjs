@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { Settings, OPTIONS, SMOOTH_GROUP } from '../../web/js/settings.js';
+import { Settings, OPTIONS, SMOOTH_GROUP, NAME_MAX, cutText } from '../../web/js/settings.js';
 
 function mem() {
   const m = new Map();
@@ -63,4 +63,106 @@ test('enum and persistence', () => {
   assert.equal(t.get('accel'), Infinity);
   t.command('all&');
   assert.equal(t.get('forward'), 'k');
+});
+
+test('names are cut to what the server takes, never inside a character, and it is said', () => {
+  const s = new Settings(null);
+  const r = s.command('name=abcdefghijklmnopqrstuvwxyz');
+  assert.equal(s.get('name'), 'abcdefghijklmnop');
+  assert.equal(s.get('name').length, NAME_MAX);
+  assert.match(r.notes.join(), /16 文字まで.*abcdefghijklmnop/);
+  assert.deepEqual(s.command('name=short').notes, []);
+  // The server counts characters: an emoji is one (two units of a string),
+  // a family several; half of either is left out.
+  assert.equal(cutText('abcdefghijklmno😀', 16), 'abcdefghijklmno😀');
+  assert.equal(cutText('abcdefghijklmnop😀', 16), 'abcdefghijklmnop');
+  assert.equal(cutText('abcdefghijklmn👩‍👩‍👧', 16), 'abcdefghijklmn');
+  assert.equal(cutText('a\ud83d', 16), 'a', 'half a pair is no text');
+  // One kept by an older version is mended as it is read.
+  const store = mem();
+  store.setItem('vimfps.settings.v1', JSON.stringify({ name: 'abcdefghijklmno\ud83d' }));
+  assert.equal(new Settings(store).get('name'), 'abcdefghijklmno');
+});
+
+test('only the options there are: no `constructor`', () => {
+  const s = new Settings(null);
+  for (const n of ['constructor', 'toString', 'noconstructor', '__proto__']) {
+    assert.match(s.command(n).error, /^E518/, n);
+    assert.match(s.command(`${n}=5`).error, /^E518/, n);
+  }
+  assert.deepEqual(s.completeValue('constructor', ''), []);
+  const store = mem();
+  store.setItem('vimfps.settings.v1', JSON.stringify({ constructor: 5, volume: 50 }));
+  const t = new Settings(store);
+  assert.equal(t.get('volume'), 50);
+  assert.equal(Object.hasOwn(t.values, 'constructor'), false);
+});
+
+test('inf - inf is not a number, and not a value', () => {
+  const s = new Settings(null);
+  s.command('accel=inf');
+  for (const a of ['accel-=inf', 'accel^=0']) {
+    assert.match(s.command(a).error, /^E474/, a);
+    assert.equal(s.get('accel'), Infinity);
+  }
+});
+
+test('an error ends :set there; what came before stays, and is kept', () => {
+  const store = mem();
+  const s = new Settings(store);
+  const r = s.command('volume=30 name=foo bar turnangle=30');
+  assert.match(r.error, /^E518: Unknown option: bar/);
+  assert.deepEqual(r.changed, ['volume', 'name']);
+  const t = new Settings(store);
+  assert.equal(t.get('volume'), 30);
+  assert.equal(t.get('name'), 'foo');
+  assert.equal(t.get('turnangle'), OPTIONS.turnangle.def);
+});
+
+test('what is already so is told apart from what changed', () => {
+  const s = new Settings(null);
+  assert.deepEqual(s.command('fov=80'), { lines: [], error: null, changed: [], same: ['fov'], notes: [] });
+  const r = s.command('fov=90 volume=70 nocompass');
+  assert.deepEqual([r.changed, r.same], [['fov', 'compass'], ['volume']]);
+  assert.deepEqual(s.command('smooth').same, ['smooth']);
+  assert.deepEqual(s.command('nosmooth').same, []);
+  s.command('all&');
+  assert.deepEqual(s.command('all&').same, ['all']);
+});
+
+test('Tab: no… and inv… for on/off options only; values, never names', () => {
+  const s = new Settings(null);
+  assert.ok(s.complete('no').every((n) => n === 'nosmooth' || OPTIONS[n.slice(2)].type === 'bool'));
+  assert.ok(s.complete('no').length > 10);
+  assert.deepEqual(s.complete('noc'), ['nocompass', 'nocardboard']);
+  assert.deepEqual(s.complete('nose'), []);
+  assert.deepEqual(s.complete('invi'), ['invinvert', 'invinterp']);
+  assert.deepEqual(s.complete('spe'), ['speakers']);
+  assert.deepEqual(s.completeValue('speakers', 'st'), ['stereo']);
+  assert.deepEqual(s.completeValue('fov', ''), ['80'], 'the value it has');
+  assert.deepEqual(s.completeValue('fov', '9'), []);
+  assert.deepEqual(s.completeValue('compass', ''), []);
+  // All of them are names :set takes.
+  for (const n of s.complete('').concat(s.complete('no'), s.complete('inv'))) assert.equal(s.command(n).error, null, n);
+});
+
+test('a system set to move less starts without shaking and flashing', async () => {
+  const load = async (calm) => {
+    globalThis.matchMedia = (q) => ({ matches: calm && q === '(prefers-reduced-motion: reduce)' });
+    try {
+      return await import(`../../web/js/settings.js?calm=${calm}`);
+    } finally {
+      delete globalThis.matchMedia;
+    }
+  };
+  const calm = await load(true);
+  const s = new calm.Settings(null);
+  assert.deepEqual([s.get('bob'), s.get('uianim'), s.get('moveaccel')], [false, false, true]);
+  // Turned on all the same, that is a change to keep.
+  s.command('bob');
+  assert.deepEqual(s.changedArgs(), ['bob']);
+  s.command('all&');
+  assert.equal(s.get('bob'), false);
+  const usual = await load(false);
+  assert.equal(new usual.Settings(null).get('bob'), true);
 });

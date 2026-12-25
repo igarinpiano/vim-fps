@@ -6,9 +6,35 @@ import { eqError } from './eq.js';
 import { SPEAKER_MODES } from './surround.js';
 import { DEFAULT_THEME, THEME_NAMES, findTheme } from './themes.js';
 
-/// (`canon`, for an enum: the value a spelling stands for, or null.)
+/// Longest player name, as the server counts it (NAME_MAX in
+/// crates/vimfps-core: characters, not UTF-16 units).
+export const NAME_MAX = 16;
+
+/// The start of a text that fits in `max` characters, never cut inside one:
+/// an emoji is two units of a string, and some are several characters in a
+/// row. Half a pair is not text the server can read; it is left out.
+export function cutText(text, max) {
+  const whole = String(text).replace(/\p{Cs}/gu, '');
+  const parts = typeof Intl !== 'undefined' && Intl.Segmenter ? [...new Intl.Segmenter().segment(whole)].map((p) => p.segment) : [...whole];
+  let out = '';
+  let n = 0;
+  for (const p of parts) {
+    n += [...p].length;
+    if (n > max) break;
+    out += p;
+  }
+  return out;
+}
+
+/// Whether the system is set to move less (Windows: animation effects off;
+/// macOS, iOS: reduce motion): what shakes and flashes then starts out off.
+const CALM = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+/// (`canon`, for an enum: the value a spelling stands for, or null. `max`,
+/// for a string: longer ones are cut to so many characters; `maxlen`:
+/// longer ones are refused.)
 export const OPTIONS = {
-  name: { type: 'string', def: '', desc: 'プレイヤー名 (次の接続から)' },
+  name: { type: 'string', def: '', max: NAME_MAX, desc: 'プレイヤー名 (16 文字まで、次の接続から)' },
   theme: {
     type: 'enum',
     values: THEME_NAMES,
@@ -56,8 +82,8 @@ export const OPTIONS = {
   moveaccel: { type: 'bool', def: true, smooth: true, desc: '移動の加速・減速 (off: 加速度無限大)' },
   turnanim: { type: 'bool', def: true, smooth: true, desc: ', . ~ の旋回を滑らかに (off: 瞬時)' },
   interp: { type: 'bool', def: true, smooth: true, desc: '他プレイヤーの位置を補間 (off: 受信した位置そのまま)' },
-  bob: { type: 'bool', def: true, smooth: true, desc: '歩行の揺れ・射撃の反動の表示' },
-  uianim: { type: 'bool', def: true, smooth: true, desc: '画面のアニメーション (通知のフェード、爆発など)' },
+  bob: { type: 'bool', def: !CALM, smooth: true, desc: '歩行の揺れ・射撃の反動の表示 (OS で動きを減らす設定にしていると、はじめは off)' },
+  uianim: { type: 'bool', def: !CALM, smooth: true, desc: '画面のアニメーション (通知のフェード、爆発など。はじめの値は bob と同じ)' },
 };
 
 /// Pseudo-option: all smoothing options at once.
@@ -80,7 +106,8 @@ function toStore(storage) {
 
 export function resolveName(name) {
   if (name === 'smooth') return 'smooth';
-  if (OPTIONS[name]) return name;
+  // (Only our own names: every object also has a `constructor`.)
+  if (Object.hasOwn(OPTIONS, name)) return name;
   for (const [k, o] of Object.entries(OPTIONS)) {
     if (o.alias && o.alias.includes(name)) return k;
   }
@@ -99,6 +126,8 @@ export class Settings {
     this.values = {};
     for (const [k, o] of Object.entries(OPTIONS)) this.values[k] = o.def;
     this.listeners = [];
+    // What was set here since the last save.
+    this.unsaved = new Set();
     this.load();
   }
 
@@ -111,8 +140,10 @@ export class Settings {
     this.listeners.push(fn);
   }
 
-  set(k, v) {
+  /// `keep`: false for one that is only tried on, and not to be saved.
+  set(k, v, keep = true) {
     this.values[k] = v;
+    if (keep) this.unsaved.add(k);
     for (const fn of this.listeners) fn(k, v);
   }
 
@@ -122,27 +153,38 @@ export class Settings {
       const saved = this.store.read();
       if (!saved || typeof saved !== 'object') return;
       for (const [k, v] of Object.entries(saved)) {
-        if (!OPTIONS[k]) continue;
+        if (!Object.hasOwn(OPTIONS, k)) continue;
         const o = OPTIONS[k];
         if (o.type === 'number' && (typeof v === 'number' || v === 'inf')) this.values[k] = v === 'inf' ? Infinity : v;
         else if (o.type === 'bool' && typeof v === 'boolean') this.values[k] = v;
         else if (o.type === 'enum' && enumValue(o, v) != null) this.values[k] = enumValue(o, v);
-        else if (o.type === 'string' && typeof v === 'string' && !(o.validate && o.validate(v))) this.values[k] = v;
+        else if (o.type === 'string' && typeof v === 'string' && !(o.validate && o.validate(v))) this.values[k] = o.max ? cutText(v, o.max) : v;
       }
     } catch {
       // Unreadable storage: keep the defaults.
     }
   }
 
-  save() {
+  /// Writes what was set here into what is stored now: another tab may
+  /// have saved options of its own since this one read them. `all`: every
+  /// option as it is here (:w).
+  save(all = false) {
     if (!this.store) return;
-    const out = {};
-    for (const [k, o] of Object.entries(OPTIONS)) {
+    let out = {};
+    try {
+      out = { ...(this.store.read() || {}) };
+    } catch {
+      // Unreadable: written anew.
+      all = true;
+    }
+    for (const k of all ? Object.keys(OPTIONS) : this.unsaved) {
       const v = this.values[k];
-      if (v !== o.def) out[k] = v === Infinity ? 'inf' : v;
+      if (v === OPTIONS[k].def) delete out[k];
+      else out[k] = v === Infinity ? 'inf' : v;
     }
     try {
       this.store.write(out);
+      this.unsaved.clear();
     } catch {
       // Private mode etc.: settings last for this page only.
     }
@@ -172,10 +214,16 @@ export class Settings {
 
   /// Runs the arguments of `:set` (a string, or tokens already split, as
   /// .vimfpsrc does: there `name=a\ b` keeps its space). Returns
-  /// { lines, error, changed }.
+  /// { lines, error, changed, same, notes }: what to print, what went
+  /// wrong, the options changed, those named that already were so, and what
+  /// else there is to say. As in Vim, an error ends it there and what came
+  /// before stays set (and saved).
   command(args) {
     const lines = [];
     const changed = [];
+    const same = [];
+    const notes = [];
+    const out = (error) => ({ lines, error, changed: [...new Set(changed)], same: same.filter((k) => !changed.includes(k)), notes });
     const tokens = Array.isArray(args) ? args : args.trim().split(/\s+/).filter(Boolean);
     if (tokens.length === 0) {
       // Like Vim: the options that differ from their defaults.
@@ -183,17 +231,28 @@ export class Settings {
         if (this.values[k] !== o.def) lines.push(this.format(k));
       }
       if (lines.length === 0) lines.push('(すべて初期値です)');
-      return { lines, error: null, changed };
+      return out(null);
     }
+    let error = null;
     for (const tok of tokens) {
-      const err = this.one(tok, lines, changed);
-      if (err) return { lines, error: err, changed };
+      error = this.one(tok, lines, changed, same, notes);
+      if (error) break;
     }
     if (changed.length) this.save();
-    return { lines, error: null, changed };
+    return out(error);
   }
 
-  one(tok, lines, changed) {
+  /// Sets an option, unless it is so already.
+  put(k, v, changed, same) {
+    if (this.values[k] === v) {
+      same.push(k);
+      return;
+    }
+    this.set(k, v);
+    changed.push(k);
+  }
+
+  one(tok, lines, changed, same, notes) {
     if (tok === 'all') {
       for (const k of Object.keys(OPTIONS)) lines.push(this.format(k));
       lines.push(this.format('smooth'));
@@ -201,10 +260,13 @@ export class Settings {
     }
     if (tok === 'all&') {
       for (const [k, o] of Object.entries(OPTIONS)) {
-        if (this.values[k] !== o.def) {
-          this.set(k, o.def);
-          changed.push(k);
-        }
+        if (this.values[k] !== o.def) this.put(k, o.def, changed, same);
+        // (Another tab may have stored one that is as it was here.)
+        this.unsaved.add(k);
+      }
+      if (!changed.length) {
+        this.save();
+        same.push('all');
       }
       return null;
     }
@@ -232,12 +294,9 @@ export class Settings {
       else if (op === '!' || inv) v = !this.get('smooth');
       else if (!op) v = !neg;
       else return `E474: Invalid argument: ${tok}`;
-      for (const g of SMOOTH_GROUP) {
-        if (this.values[g] !== v) {
-          this.set(g, v);
-          changed.push(g);
-        }
-      }
+      const left = SMOOTH_GROUP.filter((g) => this.values[g] !== v);
+      if (!left.length) same.push('smooth');
+      for (const g of left) this.put(g, v, changed, same);
       return null;
     }
 
@@ -247,10 +306,7 @@ export class Settings {
       return null;
     }
     if (op === '&') {
-      if (this.values[name] !== o.def) {
-        this.set(name, o.def);
-        changed.push(name);
-      }
+      this.put(name, o.def, changed, same);
       return null;
     }
     if (o.type === 'bool') {
@@ -258,10 +314,7 @@ export class Settings {
       if (op === '!' || inv) v = !this.values[name];
       else if (!op) v = !neg;
       else return `E474: Invalid argument: ${tok}`;
-      if (this.values[name] !== v) {
-        this.set(name, v);
-        changed.push(name);
-      }
+      this.put(name, v, changed, same);
       return null;
     }
     if (neg || inv || op === '!') return `E474: Invalid argument: ${tok}`;
@@ -279,34 +332,45 @@ export class Settings {
       else if (op === '-=') v = cur - n;
       else if (op === '^=') v = cur * n;
       else v = n;
-      if (v < o.min || v > o.max) return `E474: Invalid argument: ${tok} (${o.min}〜${o.max === Infinity ? 'inf' : o.max})`;
+      // (inf - inf is not a number, and no comparison catches it.)
+      if (Number.isNaN(v) || v < o.min || v > o.max) return `E474: Invalid argument: ${tok} (${o.min}〜${o.max === Infinity ? 'inf' : o.max})`;
     } else if (o.type === 'enum') {
       v = ['=', ':'].includes(op) ? enumValue(o, val) : null;
       if (v == null) return `E474: Invalid argument: ${tok} (${o.values.join(' / ')})`;
     } else {
       if (!['=', ':'].includes(op)) return `E474: Invalid argument: ${tok}`;
       if (o.maxlen && val.length > o.maxlen) return `E474: Invalid argument: ${name} (${o.maxlen} 文字まで)`;
-      v = val.slice(0, o.maxlen || 16);
+      v = o.max ? cutText(val, o.max) : val;
+      if (v !== val) notes.push(`${name} は ${o.max} 文字までです。「${v}」にしました`);
       const bad = o.validate && o.validate(v);
       if (bad) return `E474: Invalid argument: ${tok} (${bad})`;
     }
-    if (this.values[name] !== v) {
-      this.set(name, v);
-      changed.push(name);
-    }
+    this.put(name, v, changed, same);
     return null;
   }
 
-  /// Completion candidates for a partial option name.
+  /// Completion candidates for a partial option name. `no…` and `inv…` go
+  /// with on/off options only.
   complete(prefix) {
-    const names = [...Object.keys(OPTIONS), 'smooth', 'all'];
-    return names.filter((n) => n.startsWith(prefix));
+    const names = [...Object.keys(OPTIONS), 'smooth', 'all'].filter((n) => n.startsWith(prefix));
+    for (const p of ['no', 'inv']) {
+      if (!prefix.startsWith(p)) continue;
+      const rest = prefix.slice(p.length);
+      for (const [k, o] of Object.entries(OPTIONS)) if (o.type === 'bool' && k.startsWith(rest)) names.push(p + k);
+      if ('smooth'.startsWith(rest)) names.push(`${p}smooth`);
+    }
+    return names;
   }
 
-  /// ... and for a partial value, after `name=` (options with a fixed list
-  /// of values only).
+  /// ... and for a partial value, after `name=`: the values of an option
+  /// that has a list of them; of any other the value it has now, to change
+  /// (as Vim does).
   completeValue(rawName, prefix) {
-    const o = OPTIONS[resolveName(rawName)];
-    return o && o.type === 'enum' ? o.values.filter((v) => v.startsWith(prefix)) : [];
+    const name = resolveName(rawName);
+    const o = Object.hasOwn(OPTIONS, name) ? OPTIONS[name] : null;
+    if (!o || o.type === 'bool') return [];
+    if (o.type === 'enum') return o.values.filter((v) => v.startsWith(prefix));
+    const v = this.values[name];
+    return prefix || v === '' ? [] : [v === Infinity ? 'inf' : String(v)];
   }
 }
