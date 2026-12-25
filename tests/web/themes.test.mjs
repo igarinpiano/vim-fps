@@ -10,7 +10,7 @@ import { applyRc, buildRc, parseRc, CUSTOM_DEFAULTS } from '../../web/js/rc.js';
 import { EVENT_SOUNDS } from '../../web/js/audio.js';
 import { TEXTURE_SLOTS } from '../../web/js/textures.js';
 import { PAINTER_NAMES } from '../../web/js/worldart.js';
-import { PLAIN, LABELS, CROWNS } from '../../web/js/render.js';
+import { PLAIN, LABELS, CROWNS, trunkTop } from '../../web/js/render.js';
 import { MODES as POST_MODES } from '../../web/js/post.js';
 import { MAP_COLORS, mapColors, mapLegend } from '../../web/js/mapview.js';
 import { KINDS as HUD_KINDS } from '../../web/js/themehud.js';
@@ -18,6 +18,7 @@ import { lettering } from '../../web/js/themedeco.js';
 
 const page = readFileSync(new URL('../../web/index.html', import.meta.url), 'utf8');
 const css = readFileSync(new URL('../../web/themes.css', import.meta.url), 'utf8');
+const baseCss = readFileSync(new URL('../../web/style.css', import.meta.url), 'utf8');
 const own = THEMES.filter((t) => t.name !== DEFAULT_THEME);
 
 function mem(init = {}) {
@@ -246,8 +247,9 @@ test('themes: what they say about kills, deaths and results', () => {
     deaths.push({ name: 'hjkl', killer: null, ring: false, how: 'グレネード', count, kills: 0 });
   }
   const results = [
-    { name: 'hjkl', rank: 1, total: 8, kills: 12, deaths: 3, won: true },
-    { name: 'hjkl', rank: 8, total: 8, kills: 0, deaths: 9, won: false },
+    { name: 'hjkl', rank: 1, tied: false, total: 8, kills: 12, deaths: 3, won: true },
+    { name: 'hjkl', rank: 8, tied: false, total: 8, kills: 0, deaths: 9, won: false },
+    { name: 'hjkl', rank: 1, tied: true, total: 8, kills: 0, deaths: 0, won: false },
   ];
   for (const t of own) {
     const w = t.words || {};
@@ -265,6 +267,8 @@ test('themes: what they say about kills, deaths and results', () => {
     }
     for (const d of w.boot ? deaths : []) checkLines(w.boot(d), `${t.name}.boot`);
     for (const r of w.result ? results : []) checkLines(w.result(r), `${t.name}.result`);
+    // Where a place is told in words, so is that it is shared.
+    if (w.result && /位|い /.test(w.result(results[1]).flat().join(' '))) assert.match(w.result(results[2]).flat().join(' '), /タイ/, t.name);
     if (w.ringwarn) assert.match(w.ringwarn(12, 5), /12.*5/, t.name);
     if (w.mode) assert.ok(w.mode('NORMAL').includes('NORMAL'), t.name);
   }
@@ -340,4 +344,50 @@ test('the theme picker: moving tries one on, Enter keeps it, Esc does not', () =
   assert.deepEqual(press(':'), [['themeCancel'], ['command']]);
   // Keys that mean nothing here do nothing.
   assert.deepEqual(press('f'), []);
+});
+
+test('the theme picker on a phone: k and j are in one place in every theme', () => {
+  // The keys stand over the task bar, which is as high as the theme has it:
+  // here they stand clear of the highest one instead.
+  const bars = [...(baseCss + css).matchAll(/--bar:\s*(\d+)px/g)].map((m) => Number(m[1]));
+  assert.ok(bars.length > 5 && Math.max(...bars) > 0);
+  const up = /#touchpad\[data-scene="theme"\]\s*\{\s*bottom:\s*(\d+)px;?\s*\}/.exec(baseCss);
+  assert.ok(up, 'a place of its own');
+  assert.ok(Number(up[1]) > Math.max(...bars), `${up[1]} px, over ${Math.max(...bars)} px`);
+  // And no theme moves or resizes the pad or its keys: they only paint them.
+  const rules = [...css.matchAll(/([^{};]*#touchpad[^{}]*)\{([^{}]*)\}/g)];
+  assert.ok(rules.length > 10);
+  for (const [, sel, body] of rules) {
+    for (const p of body.split(';').map((d) => d.split(':')[0].trim()).filter(Boolean)) {
+      assert.match(p, /^(border(-.*)?|background|color|box-shadow|text-shadow|font-family|font-weight)$/, `${sel.trim()}: ${p}`);
+    }
+  }
+});
+
+test('trees: a trunk ends inside its crown', () => {
+  // The crown as drawn (render.js): 5 m high, `r` in radius, from `base` up.
+  const g = CROWNS.cone();
+  const p = g.index ? g.toNonIndexed().attributes.position : g.attributes.position;
+  const heightAt = (x, z, r, base) => {
+    let top = -Infinity;
+    for (let i = 0; i < p.count; i += 3) {
+      const [a, b, c] = [0, 1, 2].map((k) => [p.getX(i + k) * r, base + 2.5 + p.getY(i + k) * 5, p.getZ(i + k) * r]);
+      const d = (b[2] - c[2]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[2] - c[2]);
+      if (Math.abs(d) < 1e-9) continue;
+      const u = ((b[2] - c[2]) * (x - c[0]) + (c[0] - b[0]) * (z - c[2])) / d;
+      const v = ((c[2] - a[2]) * (x - c[0]) + (a[0] - c[0]) * (z - c[2])) / d;
+      if (u < -1e-9 || v < -1e-9 || u + v > 1 + 1e-9) continue;
+      top = Math.max(top, u * a[1] + v * b[1] + (1 - u - v) * c[1]);
+    }
+    return top;
+  };
+  for (const r of [1.8, 2.2, 3]) {
+    for (const base of [2.2, 2.7, 3.2]) {
+      const top = trunkTop([0, 0, r, base], 7);
+      assert.ok(top > base + 1, `up into the crown: ${top}`);
+      for (const [x, z] of [[0.3, 0.3], [0.3, -0.3], [-0.3, 0.3], [-0.3, -0.3]]) {
+        assert.ok(heightAt(x, z, r, base) > top, `r ${r}, from ${base} m: the corner at ${top.toFixed(2)} m under ${heightAt(x, z, r, base).toFixed(2)} m`);
+      }
+    }
+  }
 });

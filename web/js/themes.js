@@ -26,10 +26,14 @@
 /// What `words` get about a kill: { killer, victim, mine (you did it), self,
 /// ring, how ("AR · ヘッドショット · 45 m") }; about a death: { name (you),
 /// killer (or null), ring, how, count (seconds left, or null), kills };
-/// about a result: { name, rank, total, kills, deaths, won }.
+/// about a result: { name, rank, tied (others share the place), total,
+/// kills, deaths, won }.
 /// Lines come back as [class, text, more text …] (themes.css styles the
 /// classes; with `px` among them the text is set in big dots: capitals and
 /// digits only, themedeco.js). `logo` is markup, or { px: 'IN BIG DOTS' }.
+
+/// "2 位 / 8 人"; shared with others, "2 位タイ / 8 人".
+const placed = (r) => `${r.rank} 位${r.tied ? 'タイ' : ''} / ${r.total} 人`;
 
 // The word in letters made of letters.
 const VIM_BANNER = [
@@ -223,7 +227,7 @@ export const THEMES = [
         ['load', ''],
         ['sub', '治療費 −$250'],
       ],
-      result: (r) => (r.won ? [['big', 'MISSION PASSED'], ['sub', 'リスペクト +']] : [['big fail', 'MISSION FAILED'], ['sub', `${r.rank} 位 / ${r.total} 人`]]),
+      result: (r) => (r.won ? [['big', 'MISSION PASSED'], ['sub', 'リスペクト +']] : [['big fail', 'MISSION FAILED'], ['sub', placed(r)]]),
       ringwarn: (m, dps) => `街を出ようとしている — 円の中へ ${m} m (毎秒 −${dps})`,
     },
     world: {
@@ -556,7 +560,7 @@ export const THEMES = [
         ['btn', `リスポーン${d.count == null ? '' : ` (${d.count})`}`],
       ],
       boot: () => [['sub', '地形を読み込み中'], ['bar', '']],
-      result: (r) => [['big', r.won ? '進捗を達成した！' : '試合終了'], ['sub', r.won ? '[いちばん撃った人]' : `${r.rank} 位 / ${r.total} 人`]],
+      result: (r) => [['big', r.won ? '進捗を達成した！' : '試合終了'], ['sub', r.won ? '[いちばん撃った人]' : placed(r)]],
     },
     world: {
       hemi: [0xffffff, 0xa0a890, 1.9],
@@ -651,7 +655,7 @@ export const THEMES = [
       result: (r) =>
         r.won
           ? [['', `${r.name}は たたかいに かった！`], ['', `けいけんち ${r.kills * 12}ポイント かくとく！ ${r.kills * 35}ゴールドを てにいれた！`]]
-          : [['', `${r.name}は ${r.rank}い だった。`], ['', `それでも けいけんち ${r.kills * 12}ポイントを かくとくした！`]],
+          : [['', `${r.name}は ${r.rank}い${r.tied ? ' タイ' : ''} だった。`], ['', `それでも けいけんち ${r.kills * 12}ポイントを かくとくした！`]],
       ringwarn: (m, dps) => `けっかいの そとに いる！ なかへ ${m}m (まいびょう −${dps})`,
     },
     world: {

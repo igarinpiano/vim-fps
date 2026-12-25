@@ -14,6 +14,8 @@ export class Profile {
   constructor(storage) {
     this.storage = storage || null;
     this.data = {};
+    // Whether `data` holds something the storage did not take.
+    this.ahead = false;
     this.load();
   }
 
@@ -49,10 +51,23 @@ export class Profile {
     if (!this.storage) return false;
     try {
       this.storage.setItem(PROFILE_KEY, JSON.stringify(this.data));
+      this.ahead = false;
       return true;
     } catch {
       // Private mode, full: for this page only.
+      this.ahead = true;
       return false;
+    }
+  }
+
+  /// What is stored now: another tab may have saved since this one read it.
+  refresh() {
+    if (!this.storage || this.ahead) return;
+    try {
+      const d = JSON.parse(this.storage.getItem(PROFILE_KEY) || 'null');
+      if (d && typeof d === 'object') this.data = d;
+    } catch {
+      // Unreadable: what we have.
     }
   }
 
@@ -60,7 +75,9 @@ export class Profile {
     return this.data[section];
   }
 
+  /// Writes one section, and leaves the others as they are stored.
   put(section, value) {
+    this.refresh();
     if (value === undefined || value === null) delete this.data[section];
     else this.data[section] = value;
     this.save();
@@ -68,6 +85,12 @@ export class Profile {
 
   /// A store for one section: { read, write } (what Settings takes).
   section(name) {
-    return { read: () => this.get(name) || null, write: (v) => this.put(name, v) };
+    return {
+      read: () => {
+        this.refresh();
+        return this.get(name) || null;
+      },
+      write: (v) => this.put(name, v),
+    };
   }
 }

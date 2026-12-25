@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { deflateRawSync } from 'node:zlib';
-import { tokenize, escapeWord, parseRc, applyRc, buildRc, customCommand, isRcName, CUSTOM_DEFAULTS } from '../../web/js/rc.js';
+import { tokenize, escapeWord, parseRc, applyRc, buildRc, customCommand, stepChoice, isRcName, CUSTOM_DEFAULTS } from '../../web/js/rc.js';
 import { Profile, PROFILE_KEY } from '../../web/js/profile.js';
 import { Settings } from '../../web/js/settings.js';
 import { parseSkin, safeSkinPath, safeCssValue, skinName, inferSkin, readBundle, skinLayer, readZip, writeZip, crc32 } from '../../web/js/skin.js';
@@ -223,4 +223,75 @@ test('zip: what writeZip writes, readZip reads (and deflated entries)', async ()
   const got = await readZip(zip);
   assert.equal(await got.get('a.txt').text(), text);
   await assert.rejects(readZip(new TextEncoder().encode('not a zip at all, sorry')), /zip/);
+});
+
+test('rc: h / l in the custom match form go the way they say, from any value', () => {
+  const times = [3, 5, 10, 15, 20, 30, 60];
+  assert.equal(stepChoice(times, 10, 1), 15);
+  assert.equal(stepChoice(times, 10, -1), 5);
+  assert.equal(stepChoice(times, 60, 1), 60);
+  assert.equal(stepChoice(times, 3, -5), 3);
+  assert.equal(stepChoice(times, 3, 5), 30);
+  // `:custom time=7`: up is more, down is less.
+  for (let v = 1; v <= 70; v++) {
+    assert.ok(stepChoice(times, v, 1) >= v, `${v} up`);
+    assert.ok(stepChoice(times, v, -1) <= v, `${v} down`);
+  }
+  assert.equal(stepChoice(times, 7, 1), 10);
+  assert.equal(stepChoice(times, 7, -1), 5);
+  assert.equal(stepChoice(times, 7, 2), 15);
+  assert.equal(stepChoice(['on', 'off'], 'on', 1), 'off');
+});
+
+test('rc, skin: no names every object has', () => {
+  assert.match(customCommand(['constructor=5'], { ...CUSTOM_DEFAULTS }), /^E518/);
+  const m = parseSkin({ name: 'x', textures: { constructor: 'a.png' }, sounds: { toString: 'a.wav' }, ui: { valueOf: '#fff' } });
+  assert.deepEqual([Object.keys(m.textures), Object.keys(m.sounds), Object.keys(m.ui)], [[], [], []]);
+  assert.equal(m.warnings.length, 3);
+});
+
+test('profile: two tabs keep what each of them sets', () => {
+  const store = mem();
+  const [a, b] = [new Profile(store), new Profile(store)];
+  const [sa, sb] = [new Settings(a.section('set')), new Settings(b.section('set'))];
+  sa.command('turnangle=30');
+  sb.command('volume=50');
+  a.put('custom', { bots: 7 });
+  sb.command('nocompass');
+  const kept = new Profile(store);
+  assert.deepEqual(kept.get('set'), { turnangle: 30, volume: 50, compass: false });
+  assert.deepEqual(kept.get('custom'), { bots: 7 });
+  // Back to the default in one tab, whatever the other one had.
+  sa.command('volume&');
+  assert.deepEqual(new Profile(store).get('set').volume, 50, 'it was so already in this tab');
+  sa.command('all&');
+  assert.deepEqual(new Profile(store).get('set'), {});
+  // One only tried on here (the theme picker) is not saved with the rest.
+  sb.set('theme', '95', false);
+  sb.set('theme', 'xp', false);
+  sa.command('theme=gta6');
+  sb.command('compass!');
+  sb.command('compass!');
+  assert.deepEqual(new Profile(store).get('set'), { theme: 'gta6', compass: false });
+  sa.command('all&');
+  // :w writes everything as it is here.
+  sb.save(true);
+  assert.deepEqual(new Profile(store).get('set'), { volume: 50, compass: false });
+});
+
+test('profile: what could not be stored is not lost to what is', () => {
+  const store = mem();
+  const p = new Profile(store);
+  p.put('skin', 'a');
+  const { setItem } = store;
+  store.setItem = () => {
+    throw new Error('full');
+  };
+  p.put('custom', { bots: 3 });
+  assert.deepEqual([p.get('skin'), p.get('custom')], ['a', { bots: 3 }]);
+  p.put('skin', 'b');
+  assert.deepEqual([p.get('skin'), p.get('custom')], ['b', { bots: 3 }]);
+  store.setItem = setItem;
+  p.put('host', ['host bots=5']);
+  assert.deepEqual(new Profile(store).data, { skin: 'b', custom: { bots: 3 }, host: ['host bots=5'] });
 });

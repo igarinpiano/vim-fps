@@ -1,6 +1,8 @@
 // Connections. Both kinds look the same to the game: send(obj), and
 // onmessage(msg) / onclose(reason) callbacks.
 
+import { MAX_BOTS_BROWSER } from './rc.js';
+
 export const PROTOCOL = 6;
 
 /// WebSocket to a CLI host. The page's own host when url is omitted.
@@ -10,8 +12,12 @@ export class WsConnection {
     this.onclose = () => {};
     this.onopen = () => {};
     this.closed = false;
+    this.opened = false;
     this.ws = new WebSocket(url);
-    this.ws.onopen = () => this.onopen();
+    this.ws.onopen = () => {
+      this.opened = true;
+      this.onopen();
+    };
     this.stats = { bytesIn: 0, bytesOut: 0, msgsIn: 0, msgsOut: 0, kind: 'WebSocket', url };
     this.ws.onmessage = (e) => {
       this.stats.bytesIn += e.data.length;
@@ -25,7 +31,7 @@ export class WsConnection {
     this.ws.onclose = () => {
       if (!this.closed) {
         this.closed = true;
-        this.onclose('サーバーとの接続が切れました');
+        this.onclose(this.opened ? 'サーバーとの接続が切れました' : 'サーバーが見つからないか、応答がありません');
       }
     };
     this.ws.onerror = () => {};
@@ -60,6 +66,16 @@ async function loadWasm() {
   return exports;
 }
 
+/// How practice keeps time. A page that draws slowly calls late: the match
+/// then goes on in several steps (of STEP seconds, or as many longer ones as
+/// STEPS allows; the room takes 0.1 at most), so that a second stays a
+/// second. After more than CATCH_UP seconds, while the page is hidden, or
+/// once a call has taken BUDGET ms, the rest is left out: the match waits.
+const STEP = 1 / 30;
+const STEPS = 5;
+const CATCH_UP = 0.5;
+const BUDGET = 40;
+
 /// Practice mode: the server's simulation running in the page (wasm).
 export class LocalConnection {
   /// The game's numbers without joining (for :spec on the title screen).
@@ -77,6 +93,8 @@ export class LocalConnection {
   }
 
   constructor(ex, seed, bots, mode = {}) {
+    // (The wasm takes unsigned numbers: -1 would be four billion bots.)
+    bots = Math.max(0, Math.min(MAX_BOTS_BROWSER, Math.floor(bots) || 0));
     this.ex = ex;
     this.onmessage = () => {};
     this.onclose = () => {};
@@ -86,9 +104,9 @@ export class LocalConnection {
     this.dec = new TextDecoder();
     this.stats = { bytesIn: 0, bytesOut: 0, msgsIn: 0, msgsOut: 0, kind: 'ブラウザ内 (wasm)', url: null };
     const bits = (mode.range ? 1 : 0) | (mode.noRespawn ? 2 : 0) | (mode.noRing ? 4 : 0) | (mode.noTanks ? 8 : 0);
-    if (mode.custom && ex.vf_new_custom) ex.vf_new_custom(seed >>> 0, bots >>> 0, bits, mode.skill || 3, mode.time || 600, mode.frags || 0);
-    else if (bits && ex.vf_new_mode) ex.vf_new_mode(seed >>> 0, bots >>> 0, bits);
-    else ex.vf_new(seed >>> 0, bots >>> 0);
+    if (mode.custom && ex.vf_new_custom) ex.vf_new_custom(seed >>> 0, bots, bits, mode.skill || 3, mode.time || 600, mode.frags || 0);
+    else if (bits && ex.vf_new_mode) ex.vf_new_mode(seed >>> 0, bots, bits);
+    else ex.vf_new(seed >>> 0, bots);
     this.last = performance.now();
     this.timer = setInterval(() => this.tick(), 1000 / 60);
     setTimeout(() => this.onopen(), 0);
@@ -107,16 +125,33 @@ export class LocalConnection {
   tick() {
     if (this.closed) return;
     const now = performance.now();
-    const dt = Math.min(0.1, (now - this.last) / 1000);
+    const hidden = typeof document !== 'undefined' && document.hidden;
+    const time = Math.min(hidden ? 0.1 : CATCH_UP, (now - this.last) / 1000);
     this.last = now;
+    const steps = Math.max(1, Math.min(STEPS, Math.ceil(time / STEP)));
+    const msgs = [];
+    for (let i = 0; i < steps; i++) {
+      msgs.push(...this.step(time / steps));
+      if (performance.now() - now > BUDGET) break;
+    }
+    // Of the snapshots made at once only the newest counts.
+    const newest = msgs.map((m) => m.t).lastIndexOf('snap');
+    for (const [i, m] of msgs.entries()) {
+      if (m.t === 'snap' && i !== newest) continue;
+      if (this.closed) return;
+      this.onmessage(m);
+    }
+  }
+
+  /// The match goes on by `dt` seconds. Returns what it has to say.
+  step(dt) {
     const n = this.ex.vf_tick(dt);
-    if (!n) return;
+    if (!n) return [];
     const ptr = this.ex.vf_out();
-    const text = this.dec.decode(new Uint8Array(this.ex.memory.buffer, ptr, n));
+    const msgs = JSON.parse(this.dec.decode(new Uint8Array(this.ex.memory.buffer, ptr, n)));
     this.stats.bytesIn += n;
-    const msgs = JSON.parse(text);
     this.stats.msgsIn += msgs.length;
-    for (const m of msgs) this.onmessage(m);
+    return msgs;
   }
 
   close() {

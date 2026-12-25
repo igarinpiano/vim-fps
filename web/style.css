@@ -34,6 +34,8 @@
 html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); font-family: var(--font); font-size: 14px; color: var(--text); }
 #app { position: fixed; inset: 0; cursor: none; user-select: none; }
 #view { position: absolute; left: var(--bar-left); top: var(--bar-top); width: calc(100% - var(--bar-left)); height: calc(100% - var(--bar) - var(--bar-top)); display: block; }
+/* On the title screen there is no match to see (nor what is left of one). */
+body[data-scene="title"] #view { visibility: hidden; }
 .hidden { display: none !important; }
 
 /* ---------- windows ---------- */
@@ -98,13 +100,17 @@ kbd { font-family: var(--mono); background: #fff; border: 1px solid #aaa; border
 /* While playing: to the side, so the world behind it can be seen. */
 body[data-scene="game"] #themewin { left: calc(var(--bar-left) + 12px); top: var(--mid); transform: translateY(-50%); width: min(360px, calc(100vw - var(--bar-left) - 24px)); }
 @media (max-height: 760px) { #themewin { top: var(--mid); } }
-body.touch #themewin { top: calc(var(--bar-top) + 8px); transform: translateX(-50%); max-height: calc(100vh - var(--bar) - var(--bar-top) - 160px); }
+/* Touch: from the top down to the keys (which stay in one place here, see
+   #touchpad below: 118 px of them, 50 px up). */
+body.touch #themewin { top: calc(var(--bar-top) + 8px); transform: translateX(-50%); max-height: calc(100vh - var(--bar-top) - 184px); max-height: calc(100dvh - var(--bar-top) - 184px); }
 body.touch[data-scene="game"] #themewin { transform: none; }
 #result-banner div { font-weight: 700; margin: 0 0 6px; }
 /* What is what on the map, in a theme's colours (mapview.js: mapLegend). */
 #map-hint i { display: inline-block; width: 9px; height: 9px; border: 1px solid; border-radius: 50%; vertical-align: -1px; }
 #map-hint i.sq { border-radius: 0; }
 #map-hint i.ring { width: 11px; height: 11px; border-width: 2px; }
+/* The window is as wide as the map, not as what is written under it. */
+#map-hint { width: 0; min-width: 100%; }
 
 /* The minimap (:set minimap). */
 #radar { position: absolute; left: calc(var(--bar-left) + 12px); bottom: calc(var(--bar) + 12px); z-index: 3; width: 168px; height: 168px; overflow: hidden; border-radius: 50%;
@@ -197,6 +203,13 @@ body.touch .xpbtn { min-height: 40px; font-size: 15px; flex: 1; }
    always shows whole. */
 #msg-body { margin: 0; font: 13px/20px var(--mono); background: #fff; border: solid #fff; border-width: 8px 10px; box-shadow: 0 0 0 1px #7f9db9; padding: 0; max-height: calc(100vh - 200px); max-height: calc(round(down, 100vh - 216px, 20px) + 16px); max-width: calc(100vw - 60px); overflow: auto; white-space: pre; min-width: min(560px, calc(100vw - 60px)); }
 #msg-body .err { color: #c00000; }
+/* An empty line is a line too. */
+#msg-body div:empty::before { content: "\200b"; }
+/* Rows of cells (main.js: textTable), each as tall as a line. */
+#msg-body .tbl { display: table; }
+#msg-body .tbl > div { display: table-row; height: 20px; }
+#msg-body .tbl span { display: table-cell; padding-right: 2.5ch; }
+#msg-body .tbl .num { text-align: right; }
 /* Death: stop screen and reboot (they cover everything, the taskbar too). */
 #bsod { position: fixed; inset: 0; z-index: 100; background: #0000aa; color: #fff; display: flex; align-items: center; justify-content: center; padding: 16px; }
 #bsod-text { margin: 0; font: 15px/1.45 var(--mono); white-space: pre-wrap; max-width: 760px; width: 100%; }
@@ -234,6 +247,15 @@ body.uianim #boot .boot-bar i { animation: bootbar 1.2s linear infinite; }
 /* Touch: up top, clear of the keys on screen (about 130 px over the task bar). */
 body.touch #resultwin { top: calc(var(--bar-top) + 56px); transform: translateX(-50%); }
 body.touch #result-scroll { max-height: calc(100vh - 380px); max-height: calc(round(down, 100vh - 406px, 26px) + 26px); }
+/* What is opened over the results (the map, :help …) has the screen to
+   itself: they come back when it closes. */
+body:is([data-mode="MAP"], [data-mode="INVENTORY"], [data-mode="MESSAGE"], [data-mode="CUSTOM"]) #resultwin { visibility: hidden; }
+/* Down: a command or a message to the others is typed over the stop screen,
+   and what comes of it shows there too. News of the match does not. */
+body.dead :is(#cmdwin, #chatwin, #msgwin, #themewin, #customwin) { z-index: 110 !important; }
+body.dead #balloons { z-index: 111; }
+body.dead .balloon.kill { display: none; }
+body.dead #balloons:not(:has(.balloon:not(.kill))) { visibility: hidden; }
 
 /* ---------- taskbar ---------- */
 #taskbar {
@@ -294,7 +316,7 @@ body.touch #result-scroll { max-height: calc(100vh - 380px); max-height: calc(ro
 #pip-name { position: absolute; left: 0; top: 0; max-width: 100%; box-sizing: border-box; padding: 2px 8px; font-size: 12px; color: #fff;
   background: linear-gradient(180deg, #2b71e0, #0a3fb8); border-radius: 0 0 4px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #netstat { position: absolute; right: 12px; top: calc(var(--bar-top) + 44px); z-index: 4; margin: 0; padding: 4px 8px; font: 11px/1.4 var(--mono);
-  color: #fff; background: rgba(0,0,0,0.55); border-radius: 4px; pointer-events: none; white-space: pre; }
+  color: #fff; background: rgba(0,0,0,0.55); border-radius: 4px; pointer-events: none; white-space: pre-wrap; max-width: calc(100vw - var(--bar-left) - 24px); }
 @media (max-width: 640px) { #netstat { top: calc(var(--bar-top) + 128px); font-size: 10px; } }
 @media (max-width: 640px) { #followcard { width: min(260px, calc(100vw - 24px)); } }
 #followcard .row { flex-wrap: wrap; }
@@ -330,9 +352,21 @@ body.uianim #ringwarn { animation: ringpulse 1s ease-in-out infinite alternate; 
 #prompt { position: absolute; left: 50%; bottom: calc(var(--bar) + 24px); transform: translateX(-50%); z-index: 3; padding: 4px 12px; border-radius: 4px;
   background: rgba(0, 0, 0, 0.5); color: #fff; font-size: 13px; white-space: nowrap; pointer-events: none; }
 #compass b.ring { background: transparent; color: #ff7a3a; font-size: 13px; text-shadow: 0 0 2px #000; }
+/* Driving: the hull from above, its front in --front, under the gun (which
+   points where you look, up). */
+#hull { --front: #ffd400; position: absolute; left: var(--cx); top: calc(var(--bar-top) + 48px); transform: translateX(-50%); z-index: 3; width: 58px; height: 58px; padding: 2px;
+  border-radius: 4px; background: rgba(0, 0, 0, 0.35); color: #fff; pointer-events: none; }
+#hull svg { display: block; width: 100%; height: 100%; }
+#hull rect { fill: currentColor; fill-opacity: 0.25; stroke: currentColor; stroke-width: 1.5; }
+#hull #hull-body path { fill: var(--front); }
+#hull circle { fill: currentColor; }
+#hull .gun { fill: none; stroke: currentColor; stroke-width: 2.6; }
 
 /* ---------- touch pad (phones, tablets) ---------- */
 #touchpad { position: absolute; left: 0; right: 0; bottom: calc(var(--bar) + 6px); z-index: 35; pointer-events: none; display: flex; justify-content: space-between; align-items: flex-end; padding: 0 10px; }
+/* Trying themes on: k and j stay under the thumb from one theme to the next,
+   whatever the height of its task bar (the tallest is 44 px). */
+#touchpad[data-scene="theme"] { bottom: 50px; }
 #touchpad .pad { display: grid; gap: 6px; pointer-events: auto; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
 /* No double-tap zoom anywhere while the pad is up (fast taps on keys, or on
    the gaps between them, zoomed the page on phones). Swipe scrolling stays. */
@@ -348,7 +382,7 @@ body.touch, body.touch #app { touch-action: manipulation; }
 #touchpad button.fire { background: linear-gradient(180deg, rgba(232,121,93,0.85), rgba(194,64,31,0.85)); }
 #touchpad button.down, #touchpad button.on { background: linear-gradient(180deg, #ffd36b, #e0a020); color: #000; }
 #touchpad button.blank { visibility: hidden; }
-#touchpad button[data-key="Shift"], #touchpad button[data-key="Escape"] { font-size: 12px; }
+#touchpad button:is([data-key="Shift"], [data-key="Escape"], [data-key="123"]) { font-size: 12px; }
 body.touch #chatlog { bottom: 220px; }
 body.touch #balloons { bottom: 380px; }
 @media (max-width: 640px) {
@@ -358,7 +392,22 @@ body.touch #balloons { bottom: 380px; }
   #touchpad .pad.right { grid-template-columns: repeat(var(--cols, 3), 42px); }
   #touchpad button small { font-size: 8px; }
   #touchpad button { height: 40px; font-size: 14px; }
+  #touchpad button:is([data-key="Shift"], [data-key="Escape"], [data-key="123"]) { font-size: 11px; }
   #touchpad .pad.left button { height: 48px; }
+}
+/* A phone on its side: the keys on the right take all of its height; what
+   is in the corner there goes next to them, not under. */
+@media (orientation: landscape) and (max-height: 520px) {
+  body.touch :is(#rank, #netstat) { right: 192px; }
+  /* (Notices too: main.js, layoutHud.) */
+  body.touch #balloons { right: 188px; bottom: calc(var(--bar) + 8px); }
+  /* The list of themes has its place between the two hands. */
+  body.touch #themewin { left: 200px; right: 126px; width: auto; transform: none; max-height: calc(100vh - var(--bar) - var(--bar-top) - 16px); }
+}
+/* Held upright, the keys have the bottom of the screen and the title
+   window what is over them. */
+@media (orientation: portrait) {
+  body.touch #title { top: calc(var(--mid) - 59px); max-height: calc(100vh - var(--bar) - var(--bar-top) - 134px); max-height: calc(100dvh - var(--bar) - var(--bar-top) - 134px); }
 }
 
 @keyframes pop { from { transform: scale(0.85); opacity: 0; } to { transform: scale(1); opacity: 1; } }
@@ -366,9 +415,19 @@ body.touch #balloons { bottom: 380px; }
 
 @media (max-width: 640px) {
   #tb-items, #tb-ping { display: none; }
-  #start { min-width: 0; padding-right: 10px; }
+  #start { min-width: 0; padding: 0 9px 0 7px; gap: 5px; font-size: 13px; }
+  #start .flag { width: 13px; height: 13px; }
   .tb { padding: 0 6px; }
   .hpbar { width: 44px; }
+  #tray { gap: 8px; padding: 0 8px; }
+  /* What is in the hands is there whole: the rest makes room for it. */
+  #tb-weapon { flex: none; }
+  /* The health is written on its bar, not beside it (where a theme has a
+     bar like that). */
+  html:is(:not([data-theme]), [data-theme="7"]) #taskbar { gap: 3px; font-size: 12px; }
+  html:is(:not([data-theme]), [data-theme="7"]) #tb-hp { position: relative; flex: none; width: 48px; justify-content: center; }
+  html:is(:not([data-theme]), [data-theme="7"]) #tb-hp .hpbar { position: absolute; inset: 4px; width: auto; height: auto; }
+  html:is(:not([data-theme]), [data-theme="7"]) #hp-text { position: relative; font-weight: 700; text-shadow: 0 0 2px #000, 0 0 3px #000; }
 }
 /* A short screen: the title window centred between the top and the task bar. */
 @media (max-height: 760px) { #title { top: var(--mid); } }

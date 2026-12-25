@@ -13,8 +13,6 @@
 /* Lines a theme words itself (js/main.js: paintLines): an empty one is a
    line too. */
 html[data-theme] :is(#bsod-text, #boot-text) div:not([class]) { min-height: 1.3em; }
-/* The map is as wide as the map, not as what is written under it. */
-html[data-theme] #mapwin .hint { width: 0; min-width: 100%; }
 /* Dead: what can be heard and seen on the way back is nobody's business
    (the usual stop screen covers it all; main.js holds the view still). */
 html[data-theme] body.dead #hud { visibility: hidden; }
@@ -143,6 +141,7 @@ html[data-theme="95"] {
   & #compass b.step { background: #ff8000; border-radius: 0; }
   & #compass b:is(.spot, .ring) { color: #a00000; text-shadow: none; }
   & #compass::after { background: #f00; }
+  & #hull { --front: #000080; border-radius: 0; background: #c0c0c0; color: #000; box-shadow: var(--up); }
   & :is(#prompt, #watchbar, #imewarn) { border: 1px solid #000; border-radius: 0; background: #ffffe1; color: #000; font-size: 12px; }
   & #prompt { padding: 3px 7px; }
   & body.uianim #ringwarn { animation: none; }
@@ -179,7 +178,16 @@ html[data-theme="95"] {
 @keyframes stripe95 { to { background-position: 100% 0; } }
 html[data-theme="95"] body.touch #deco .icons { display: none; }
 @media (max-width: 760px) { html[data-theme="95"] #deco .icons { display: none; } }
-@media (max-width: 640px) { html[data-theme="95"] { & #tb-weapon { min-width: 0; } & .hpbar { width: 48px; } } }
+/* (No room for the health's bar next to what is in the hands: its number.) */
+@media (max-width: 640px) {
+  :is(html[data-theme="95"], html[data-theme="mac"]) #tb-hp {
+    & .hpbar { display: none; }
+    &::before { content: "HP"; }
+  }
+  html[data-theme="95"] #tb-hp:has(.low) { color: #d00000; }
+  html[data-theme="mac"] #tb-hp:has(.low) { background: #000; color: #fff; }
+  html[data-theme="95"] #tb-weapon { min-width: 0; }
+}
 
 /* ================================================================== gta6 */
 
@@ -311,6 +319,7 @@ html[data-theme="gta6"] {
   & #compass .tick.big { font: 800 16px/1 var(--big); }
   & #compass .hdg { display: none; }
   & #compass::after { background: var(--pink); width: 2px; top: 16px; }
+  & #hull { --front: var(--pink); border-radius: 50%; background: rgba(10, 4, 18, 0.5); }
   & #prompt { left: 20px; top: 112px; bottom: auto; transform: none; padding: 10px 16px; border-radius: 8px; background: rgba(10, 4, 18, 0.82); font-size: 14px; }
   & body.touch #prompt { left: 50%; top: auto; bottom: 230px; transform: translateX(-50%); }
   & #progress { top: 60%; min-width: 0; background: none; box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
@@ -530,6 +539,7 @@ html[data-theme="7"] {
   & #compass { border: 0; border-radius: 5px; background: var(--dark); box-shadow: var(--rim); text-shadow: 0 1px 2px #000; }
   & #compass .hdg { background: none; }
   & #compass::after { background: #ffe169; }
+  & #hull { --front: #ffe169; border-radius: 5px; background: var(--dark); box-shadow: var(--rim); }
   & #watchbar, & #imewarn { border-color: #767676; border-radius: 4px; background: linear-gradient(180deg, #fff, #e4e6f1); color: #333; }
   & #prompt { padding: 6px 14px; border-radius: 5px; background: var(--dark); box-shadow: var(--rim); text-shadow: 0 1px 2px #000; }
   & #ringwarn span { padding: 9px 16px 9px 40px; border-radius: 4px; border: 1px solid #a08a3a; color: #333; font-weight: 400; font-size: 14px;
@@ -685,7 +695,8 @@ html[data-theme="vim"] {
   & #chatlog div { padding: 0 1ch; margin: 0; width: fit-content; background: rgba(13, 15, 18, 0.82); text-shadow: none; }
   & #chatlog div b { color: var(--yellow); }
   & #chatlog div.sys { color: var(--blue); }
-  & :is(#rank, #watchbar, #prompt, #imewarn) { border: 1px solid var(--line); border-radius: 0; background: rgba(22, 24, 29, 0.92); color: var(--text); font-size: 13px; }
+  & :is(#rank, #watchbar, #prompt, #imewarn, #hull) { border: 1px solid var(--line); border-radius: 0; background: rgba(22, 24, 29, 0.92); color: var(--text); font-size: 13px; }
+  & #hull { --front: var(--yellow); }
   & #rank { padding: 2px 1ch; }
   & #prompt { color: var(--yellow); }
   & #compass { border-color: var(--line); border-radius: 0; background: rgba(22, 24, 29, 0.92); }
@@ -818,7 +829,8 @@ html[data-theme="mac"] {
   & #chatlog div { width: fit-content; padding: 0 5px; margin: 0; background: #fff; color: #000; text-shadow: none; }
   & #chatlog div:is(.sys) { color: #000; }
   & #chatlog div b { color: #000; }
-  & :is(#rank, #watchbar, #prompt, #imewarn) { border: 1px solid #000; border-radius: 0; background: #fff; color: #000; }
+  & :is(#rank, #watchbar, #prompt, #imewarn, #hull) { border: 1px solid #000; border-radius: 0; background: #fff; color: #000; }
+  & #hull { --front: #000; }
   & #compass { border: 1px solid #000; border-radius: 0; background: #fff; color: #000; }
   & #compass .tick { color: #000; }
   & #compass .tick::after { background: #000; }
@@ -946,7 +958,8 @@ html[data-theme="gameboy"] {
   & #balloons { padding: 4px; }
   & #chatlog div { width: fit-content; padding: 0 6px; margin: 0; background: var(--g3); color: var(--g0); text-shadow: none; font-size: 14px; }
   & #chatlog div.sys, & #chatlog div b { color: var(--g1); }
-  & :is(#rank, #watchbar, #prompt, #imewarn) { border: 0; border-radius: 0; background: var(--g3); color: var(--g0); font-size: 14px; box-shadow: 0 0 0 2px var(--g0); }
+  & :is(#rank, #watchbar, #prompt, #imewarn, #hull) { border: 0; border-radius: 0; background: var(--g3); color: var(--g0); font-size: 14px; box-shadow: 0 0 0 2px var(--g0); }
+  & #hull { --front: var(--g0); }
   & #compass { border: 0; border-radius: 0; background: var(--g3); color: var(--g0); box-shadow: 0 0 0 2px var(--g0); }
   & #compass .tick { color: var(--g1); }
   & #compass .tick::after { width: 2px; background: var(--g1); }
@@ -1128,7 +1141,8 @@ html[data-theme="minecraft"] {
   & body:not(.touch) :is(#chatinput, #cmdinput) { padding: 0; border: 0; background: none; color: #fff; text-shadow: var(--drop); }
   & body:not(.touch):is([data-mode="COMMAND"], [data-mode="INSERT"]) #themehud.craft { bottom: 40px; }
   & body:not(.touch):is([data-mode="COMMAND"], [data-mode="INSERT"]) :is(#start, #tray, #tb-showcmd) { display: none; }
-  & :is(#rank, #watchbar, #imewarn, #compass) { border: 0; border-radius: 0; background: rgba(0, 0, 0, 0.42); color: #fff; text-shadow: var(--drop); }
+  & :is(#rank, #watchbar, #imewarn, #compass, #hull) { border: 0; border-radius: 0; background: rgba(0, 0, 0, 0.42); color: #fff; text-shadow: var(--drop); }
+  & #hull { --front: #ffff55; }
   & #rank { font-size: 14px; }
   & #watchbar { font-size: 14px; }
   & #prompt { bottom: 112px; background: none; font-size: 16px; text-shadow: var(--drop); }
@@ -1318,6 +1332,9 @@ html[data-theme="rpg"] {
   & body:not(.touch) #prompt { bottom: 176px; }
   /* What you write goes over what is told. */
   & body:not(.touch) :is(#chatwin, #cmdwin) { left: var(--cx); bottom: 176px; transform: translateX(-50%); z-index: 31; }
+  /* (Down: over what the king says as well.) */
+  & body.dead:not(.touch) :is(#chatwin, #cmdwin) { bottom: calc(12vh + 176px); }
+  & #hull { --front: #fcd848; padding: 0; border: 3px solid var(--ink); border-radius: 8px; background: #000; }
   & #compass { top: 12px; height: 42px; width: min(480px, calc(100vw - 470px)); }
   & #compass .tick { color: #a8a8a8; font-size: 12px; }
   & #compass .tick::after { width: 2px; background: #7c7c7c; }
@@ -1531,7 +1548,8 @@ html[data-theme="excel"] {
   & #chatlog div { width: fit-content; margin: 0 0 -1px; padding: 1px 6px; border: 1px solid var(--line); background: rgba(255, 255, 255, 0.92); color: #262626; font: 13px/18px var(--cell); text-shadow: none; }
   & #chatlog div b { color: var(--green); }
   & #chatlog div.sys { color: #7f7f7f; }
-  & :is(#rank, #watchbar, #prompt, #imewarn) { border: 1px solid #a9d08e; border-radius: 0; background: rgba(255, 255, 255, 0.94); color: #262626; font: 12px/18px var(--font); }
+  & :is(#rank, #watchbar, #prompt, #imewarn, #hull) { border: 1px solid #a9d08e; border-radius: 0; background: rgba(255, 255, 255, 0.94); color: #262626; font: 12px/18px var(--font); }
+  & #hull { --front: var(--green); border-color: #ababab; }
   & #rank { padding: 3px 8px; border-top: 3px solid #70ad47; }
   /* A ruler. */
   & #compass { border: 1px solid #ababab; border-radius: 0; background: rgba(255, 255, 255, 0.94); color: #262626; }

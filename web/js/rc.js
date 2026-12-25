@@ -120,13 +120,27 @@ export const CUSTOM_SPEC = {
   seed: [0, 99999],
 };
 
+/// The value `n` steps on in a row of choices (h / l in the custom match
+/// form), stopping at the ends. A number that is none of them (`:custom
+/// time=7`) goes to the nearest one that way first, and stays where it is
+/// when there is none (more is never less).
+export function stepChoice(values, cur, n) {
+  let i = values.indexOf(cur);
+  if (i < 0) {
+    const up = values.findIndex((v) => v > cur);
+    if (n > 0 ? up < 0 : up === 0) return cur;
+    i = n > 0 ? up - 1 : up < 0 ? values.length : up;
+  }
+  return values[Math.max(0, Math.min(values.length - 1, i + n))];
+}
+
 /// `custom bots=8 rule=last` into `custom` (changed in place). Returns an
 /// error message or null; nothing changes on an error.
 export function customCommand(args, custom) {
   const next = {};
   for (const a of args) {
     const m = a.match(/^([a-z]+)=(.*)$/);
-    if (!m || !CUSTOM_SPEC[m[1]]) return `E518: Unknown custom option: ${a} (${Object.keys(CUSTOM_SPEC).join(' / ')})`;
+    if (!m || !Object.hasOwn(CUSTOM_SPEC, m[1])) return `E518: Unknown custom option: ${a} (${Object.keys(CUSTOM_SPEC).join(' / ')})`;
     const spec = CUSTOM_SPEC[m[1]];
     if (typeof spec[0] === 'number') {
       const n = Number(m[2]);

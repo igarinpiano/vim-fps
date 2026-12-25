@@ -4,7 +4,8 @@
 //   NORMAL     hjkl walk (Shift held = sneak), {n}hjkl walk n metres,
 //              f fire/use, {n}dd grenade, r reload, y pick up, gt swap gun,
 //              {n}, {n}. turn, ~ about-face, * spot, v VIEW, s inventory,
-//              m map, i/I chat, : command (any other key does nothing)
+//              m map, i/I chat, : command (any other key does nothing),
+//              Esc stops a walk or turn that is still going
 //              e get into / out of a tank (in one: k/j drive, h/l turn)
 //   VIEW       hjkl look (Shift = fast), {n}hjkl n steps, f fire, {n}dd
 //              throw, r reload, v scope, Esc back. Held hjkl turn at one
@@ -20,6 +21,7 @@
 //              start, Esc back
 //   THEME      (:theme) j/k, gg/G, {n} try a theme on, Enter keep it,
 //              Esc/q back to the one before
+//   MENU       the title: j/k, gg/G, {n} select, Enter pick
 //   MESSAGE    (:help, :options, :spec ...) j/k scroll, Ctrl-d/u half page,
 //              Ctrl-f/b page, gg/G top/bottom, h/l sideways, Enter/Esc/q close
 //
@@ -44,6 +46,16 @@ const REPEAT_MODES = ['inventory', 'menu', 'msg', 'theme'];
 
 const MOVE_KEYS = ['h', 'j', 'k', 'l'];
 
+/// The largest count; one typed longer is this.
+const COUNT_MAX = '99999';
+
+/// The key of an event, as without Caps Lock: a capital is a letter with
+/// Shift, whatever the light on the keyboard says.
+export function plainKey({ key, shift, caps }) {
+  if (!caps || !/^[a-z]$/i.test(key)) return key;
+  return shift ? key.toUpperCase() : key.toLowerCase();
+}
+
 export class Vim {
   /// settings: { get(name) }, act: object of callbacks (all optional).
   constructor(settings, act, now = () => Date.now()) {
@@ -56,6 +68,8 @@ export class Vim {
     this.pendingAt = 0;
     // physical key code -> {kind:'move'|'look'|'fire', dir}
     this.held = new Map();
+    // The walking keys held when a mode was left: { mode, keys }.
+    this.parked = null;
   }
 
   call(name, ...args) {
@@ -67,16 +81,43 @@ export class Vim {
   setMode(mode) {
     if (mode === this.mode) return;
     if (mode === 'map') this.mapReturn = this.mode === 'spectate' ? 'spectate' : 'normal';
+    // Walking stops (the keys mean something else in another mode), but a
+    // key still down on the way back walks on: its press does not come again.
+    const walking = [...this.held].filter(([, h]) => h.kind === 'move');
+    const parked = walking.length ? { mode: this.mode, keys: new Map(walking) } : this.parked;
     this.releaseAll();
+    this.parked = parked;
     this.count = '';
     this.pending = '';
     const prev = this.mode;
     this.mode = mode;
     this.call('mode', mode, prev);
     this.showcmd();
+    this.walkOn();
   }
 
+  /// Into a mode with a window or a view of its own, unless the game says
+  /// (with true) that it is closed just now: you are down, and the stop
+  /// screen would cover it.
+  enter(mode) {
+    this.count = '';
+    if (this.call('closed', mode) !== true) this.setMode(mode);
+  }
+
+  /// Back in the mode they were pressed in: the keys that are still down.
+  walkOn() {
+    if (!this.parked || this.parked.mode !== this.mode) return;
+    const { keys } = this.parked;
+    this.parked = null;
+    for (const [code, h] of keys) {
+      this.held.set(code, h);
+      this.call('move', h.dir, true);
+    }
+  }
+
+  /// Lets go of every key, for good (killed, the page left).
   releaseAll() {
+    this.parked = null;
     for (const [code, h] of this.held) {
       if (h.kind === 'move') this.call('move', h.dir, false);
       else if (h.kind === 'look') this.call('look', h.dir, false);
@@ -109,11 +150,12 @@ export class Vim {
     return n;
   }
 
-  /// ev: { type: 'down'|'up', key, code, shift, ctrl, repeat }.
+  /// ev: { type: 'down'|'up', key, code, shift, ctrl, caps, repeat }.
   /// Returns true when the key was used (the caller then prevents default).
   key(ev) {
-    let key = ev.key;
+    let key = plainKey(ev);
     if (ev.ctrl && (key === '[' || ev.code === 'BracketLeft')) key = 'Escape';
+    if (this.parked && !ev.repeat) this.parked.keys.delete(ev.code);
     if (ev.type === 'up') return this.keyUp(ev, key);
     if (key === 'Shift') {
       this.call('sneak', true);
@@ -143,12 +185,14 @@ export class Vim {
     return true;
   }
 
+  /// The first of two keys (d, g) is given up after timeoutlen. Called
+  /// every frame, so that it goes from the screen too.
+  expire() {
+    if (this.pending && this.now() - this.pendingAt > this.s.get('timeoutlen')) this.clear();
+  }
+
   keyDown(ev, key) {
-    // Pending two-key commands expire after timeoutlen.
-    if (this.pending && this.now() - this.pendingAt > this.s.get('timeoutlen')) {
-      this.pending = '';
-      this.count = '';
-    }
+    this.expire();
     switch (this.mode) {
       case 'normal':
         return this.normal(ev, key);
@@ -176,7 +220,7 @@ export class Vim {
 
   digit(key) {
     if (/^[1-9]$/.test(key) || (key === '0' && this.count)) {
-      if (this.count.length < 3) this.count += key;
+      this.count = this.count.length < COUNT_MAX.length ? this.count + key : COUNT_MAX;
       this.showcmd();
       return true;
     }
@@ -215,6 +259,7 @@ export class Vim {
   normal(ev, key) {
     if (key === 'Escape') {
       this.clear();
+      this.call('stop');
       return true;
     }
     if (this.twoKey(key, ['g'])) return true;
@@ -269,13 +314,13 @@ export class Vim {
         this.call('use');
         break;
       case 'v':
-        this.setMode('view');
+        this.enter('view');
         break;
       case 's':
-        this.setMode('inventory');
+        this.enter('inventory');
         break;
       case 'm':
-        this.setMode('map');
+        this.enter('map');
         break;
       case 'i':
       case 'I':
@@ -293,6 +338,7 @@ export class Vim {
 
   view(ev, key) {
     if (key === 'Escape') {
+      this.call('stop');
       if (this.count || this.pending) this.clear();
       else this.setMode('normal');
       return true;
@@ -338,7 +384,7 @@ export class Vim {
         this.call('spot');
         break;
       case 's':
-        this.setMode('inventory');
+        this.enter('inventory');
         break;
       case ':':
         this.call('command');
@@ -399,6 +445,10 @@ export class Vim {
   spectate(ev, key) {
     if (this.digit(key)) return true;
     switch (key) {
+      case 'Escape':
+        this.count = '';
+        this.call('stop');
+        break;
       case 'n':
         this.call('follow', this.takeCount(1));
         break;
@@ -637,17 +687,37 @@ export class Vim {
     return true;
   }
 
+  /// The title menu. The row of a number shows as it is typed (Enter picks
+  /// it); any other key goes on from the row before.
   menu(ev, key) {
-    if (this.digit(key)) return true;
+    if (this.pending === 'g') {
+      this.pending = '';
+      if (key === 'g') this.call('menuMove', 0, true);
+      this.clear();
+      return true;
+    }
+    if (this.digit(key)) {
+      this.call('menuShow', parseInt(this.count, 10));
+      return true;
+    }
+    if (this.count) this.call('menuShow', null);
     switch (key) {
       case 'j':
       case 'ArrowDown':
-        this.call('menuMove', this.takeCount(1));
+        this.call('menuMove', this.takeCount(1), false);
         break;
       case 'k':
       case 'ArrowUp':
-        this.call('menuMove', -this.takeCount(1));
+        this.call('menuMove', -this.takeCount(1), false);
         break;
+      case 'g':
+        this.pend('g');
+        return true;
+      case 'G': {
+        const n = this.takeCount();
+        this.call('menuMove', n ? n - 1 : -1, true);
+        break;
+      }
       case 'Enter':
       case 'l':
         if (this.count) this.call('menuPick', this.takeCount() - 1);

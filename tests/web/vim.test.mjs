@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { Vim, Aim } from '../../web/js/vim.js';
+import { Vim, Aim, plainKey } from '../../web/js/vim.js';
 import { Settings } from '../../web/js/settings.js';
 
 function setup(opts = '') {
@@ -300,4 +300,132 @@ test('a held j / k keeps scrolling a message one line at a time', () => {
   w.down('k');
   w.down('k', { repeat: true });
   assert.equal(only(w.log, 'move').length, 1);
+});
+
+test('Esc stops what is under way (30j, 999,), in VIEW and while watching too', () => {
+  const { log, down, vim } = setup();
+  for (const k of ['3', '0', 'j', 'Escape']) down(k);
+  assert.deepEqual(only(log, 'moveTimed'), [['moveTimed', 'back', 30]]);
+  assert.equal(only(log, 'stop').length, 1);
+  down('v');
+  down('Escape');
+  assert.equal(only(log, 'stop').length, 2);
+  vim.mode = 'spectate';
+  down('Escape');
+  assert.equal(only(log, 'stop').length, 3);
+});
+
+test('a long count is taken whole, up to a limit', () => {
+  const { log, down, vim } = setup();
+  for (const k of '1000k') down(k);
+  assert.deepEqual(only(log, 'moveTimed').at(-1), ['moveTimed', 'fwd', 1000]);
+  for (const k of '123456789') down(k);
+  assert.equal(vim.count, '99999');
+  down('k');
+  assert.deepEqual(only(log, 'moveTimed').at(-1), ['moveTimed', 'fwd', 99999]);
+});
+
+test('a walking key held while the inventory is open walks on after it', () => {
+  const { log, down, up, vim } = setup();
+  down('k');
+  down('s');
+  assert.deepEqual(only(log, 'move'), [['move', 'fwd', true], ['move', 'fwd', false]]);
+  down('s');
+  assert.equal(vim.mode, 'normal');
+  assert.deepEqual(only(log, 'move').at(-1), ['move', 'fwd', true]);
+  up('k');
+  assert.deepEqual(only(log, 'move').at(-1), ['move', 'fwd', false]);
+  // Let go of meanwhile: it does not.
+  down('k');
+  down('s');
+  up('k');
+  const n = only(log, 'move').length;
+  down('s');
+  assert.equal(only(log, 'move').length, n);
+  // Nor after being killed, however the mode changes then.
+  down('k');
+  down('s');
+  vim.setMode('normal');
+  vim.releaseAll();
+  assert.deepEqual(only(log, 'move').at(-1), ['move', 'fwd', false]);
+  down('m');
+  down('m');
+  assert.deepEqual(only(log, 'move').at(-1), ['move', 'fwd', false]);
+});
+
+test('Caps Lock changes nothing: Shift makes the capitals', () => {
+  const { log, vim } = setup();
+  const press = (key, shift = false) => vim.key({ type: 'down', key, code: `Key${key.toUpperCase()}`, shift, caps: true });
+  press('F');
+  assert.deepEqual(only(log, 'fire'), [['fire', true]]);
+  press('R');
+  assert.equal(only(log, 'reload').length, 1);
+  press('V');
+  assert.equal(vim.mode, 'view');
+  // (With Shift some systems send the small letter, some the capital.)
+  press('l', true);
+  assert.deepEqual(only(log, 'look').at(-1), ['look', 'right', true, true]);
+  press('L');
+  assert.deepEqual(only(log, 'look').at(-1), ['look', 'right', true, false]);
+  assert.equal(plainKey({ key: 'Escape', caps: true }), 'Escape');
+  assert.equal(plainKey({ key: 'G', shift: true }), 'G');
+});
+
+test('the first of two keys goes from the screen too when its time is up', () => {
+  const { log, down, tick, vim } = setup('timeoutlen=500');
+  down('d');
+  assert.deepEqual(only(log, 'showcmd').at(-1), ['showcmd', 'd']);
+  tick(400);
+  vim.expire();
+  assert.deepEqual(only(log, 'showcmd').at(-1), ['showcmd', 'd']);
+  tick(200);
+  vim.expire();
+  assert.deepEqual(only(log, 'showcmd').at(-1), ['showcmd', '']);
+  // A number has no such limit.
+  down('5');
+  tick(5000);
+  vim.expire();
+  assert.deepEqual(only(log, 'showcmd').at(-1), ['showcmd', '5']);
+});
+
+test('v, s and m do nothing while the game has them closed (you are down)', () => {
+  const s = new Settings(null);
+  let dead = true;
+  const vim = new Vim(s, { closed: () => dead }, () => 0);
+  vim.mode = 'normal';
+  const down = (key) => vim.key({ type: 'down', key, code: `Key${key.toUpperCase()}` });
+  for (const k of ['v', 's', 'm']) {
+    down(k);
+    assert.equal(vim.mode, 'normal', k);
+  }
+  dead = false;
+  down('v');
+  down('s');
+  assert.equal(vim.mode, 'inventory');
+});
+
+test('title menu: a number shows its row, Enter picks it; gg and G', () => {
+  const { log, down, vim } = setup();
+  vim.mode = 'menu';
+  down('1');
+  down('2');
+  assert.deepEqual(only(log, 'menuShow'), [['menuShow', 1], ['menuShow', 12]]);
+  down('Enter');
+  assert.deepEqual(only(log, 'menuShow').at(-1), ['menuShow', null]);
+  assert.deepEqual(only(log, 'menuPick'), [['menuPick', 11]]);
+  down('3');
+  down('j');
+  down('G');
+  down('4');
+  down('G');
+  down('g');
+  down('g');
+  assert.deepEqual(only(log, 'menuMove'), [
+    ['menuMove', 3, false],
+    ['menuMove', -1, true],
+    ['menuMove', 3, true],
+    ['menuMove', 0, true],
+  ]);
+  down('Enter');
+  assert.deepEqual(only(log, 'menuPick').at(-1), ['menuPick', null]);
 });

@@ -365,16 +365,11 @@ async function buildRenderer() {
       const { Renderer } = await import('./render.js');
       const settings = { get: (k) => ({ nameplates: true, hpbars: true, cardboard: true, uianim: false })[k] };
       renderer = new Renderer($('gl'), settings);
-      // The canvas covers the monitor, not the window.
-      renderer.resize = () => {
-        const c = $('gl');
-        renderer.renderer.setSize(c.clientWidth || 1, c.clientHeight || 1, false);
-      };
+      // (The canvas covers the monitor, not the window.)
       new ResizeObserver(() => {
         renderer.resize();
         layoutTiles(true);
       }).observe($('screens'));
-      renderer.resize();
     } catch (e) {
       note(`E: 視点の表示 (WebGL) を開始できません: ${e.message || e}`, true);
       renderer = null;
