@@ -8,139 +8,154 @@
 <title>vim-fps 管理</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='3' fill='%23245edb'/><circle cx='8' cy='8' r='4' fill='%23e5372c'/></svg>">
 <link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="themes.css">
 <link rel="stylesheet" href="admin.css">
 </head>
-<body class="admin" data-phase="none">
+<body class="admin" data-phase="none" data-tab="setup">
 
 <!-- Log on: the admin key (from the URL's #key=..., or typed) -->
 <div id="signin" class="window">
-  <div class="titlebar"><span>vim-fps の管理にログオン</span><span class="tb-btns"><i class="x">×</i></span></div>
+  <div class="titlebar"><span>vim-fps の管理にログオン</span></div>
   <form id="signin-form" class="body" autocomplete="off">
-    <div class="logo"><span class="v">vim</span><span class="dash">-</span><span class="f">fps</span></div>
-    <p>試合の開始・終了と、全員の様子を見るためのページです。ホストから受け取った管理者の鍵を入れてください。</p>
-    <label for="signin-key">管理者の鍵:</label>
+    <p>試合を始めたり終えたりして、全員の様子を見るページです。管理者の鍵を入れてください。</p>
+    <label for="signin-key">管理者の鍵</label>
     <input id="signin-key" type="password" spellcheck="false" autocapitalize="off" required minlength="8">
     <p id="signin-error" role="alert"></p>
-    <div class="btns"><button type="submit" class="xpbtn">OK (Enter)</button></div>
-    <p class="hint">鍵は <code>vimfps host</code> の起動時に表示されます (<code>--admin 名前:鍵</code> で指定も可)。ホストの端末で <code>admins</code> と入力すると鍵つきの URL が出ます。</p>
+    <div class="btns"><button type="submit" class="xpbtn">ログオン(<u>Enter</u>)</button></div>
+    <p class="hint">鍵は、ホストの端末に出ています (<code>admins</code> と打つと、鍵つきの URL が出ます)。</p>
   </form>
 </div>
 
 <div id="desk" hidden>
-  <!-- 1: everyone's view -->
-  <section id="w-monitor" class="window" data-win="1" data-title="モニター">
-    <div class="titlebar"><span><b class="wn">1</b> <span id="monitor-title">モニター</span></span><span class="tb-btns"><i>_</i><i id="btn-max" title="全画面 (F)">□</i></span></div>
-    <div class="body">
-      <div id="monitor-bar" class="mbar"></div>
+  <!-- The two screens -->
+  <main id="stage" class="window">
+    <div class="titlebar"><span id="stage-title">vim-fps の管理</span></div>
+    <div id="tabs" role="tablist" aria-label="画面">
+      <button type="button" role="tab" data-tab="setup" tabindex="-1">準備</button>
+      <button type="button" role="tab" data-tab="watch" tabindex="-1">モニター</button>
+      <button type="button" role="tab" data-tab="people" tabindex="-1">参加者</button>
+    </div>
+
+    <!-- 準備 -->
+    <div id="setup" class="page" role="tabpanel" aria-label="準備">
+      <fieldset class="group" id="g-rules" data-place="rules" tabindex="-1">
+        <legend id="rules-cap">ルール</legend>
+        <div id="rules-rows"></div>
+      </fieldset>
+      <fieldset class="group" id="g-bots" data-place="bots" tabindex="-1">
+        <legend><span id="bots-cap">bot</span></legend>
+        <div id="bots-rows"></div>
+        <p class="aside"><span id="bots-note"></span><button type="button" id="bots-none" class="link" tabindex="-1" hidden>すべて外す</button></p>
+      </fieldset>
+      <fieldset class="group" id="g-look" data-place="look" tabindex="-1">
+        <legend>全員の画面</legend>
+        <div id="look-rows"></div>
+        <p class="aside oldhost">このホストの版では、全員の画面はそろえられません。<code>vimfps update</code> で更新すると使えます。</p>
+      </fieldset>
+      <fieldset class="group" id="g-join" data-place="join" tabindex="-1">
+        <legend>参加のしかた</legend>
+        <div class="joinbox">
+          <button type="button" id="qr" tabindex="-1" title="QR を大きく映す (z)" hidden><canvas></canvas><span class="veil">QR を映す(<u>z</u>)</span></button>
+          <div>
+            <p id="join-lead">この URL をブラウザーで開くと参加できます。スマートフォンは QR を読み取ってください。</p>
+            <div id="join-rows"></div>
+            <p id="join-none" hidden>参加用の URL は、ホストの端末に出ています。</p>
+            <p id="join-pw" class="aside"></p>
+          </div>
+        </div>
+      </fieldset>
+    </div>
+
+    <!-- モニター -->
+    <div id="watch" class="page" role="tabpanel" aria-label="モニター" data-place="watch" tabindex="0" hidden>
+      <div id="tools">
+        <button type="button" id="t-back" class="xpbtn" tabindex="-1" hidden>一覧に戻る(<u>Esc</u>)</button>
+        <button type="button" id="t-full" class="xpbtn" tabindex="-1">画面いっぱいに映す(<u>F</u>)</button>
+        <label>カメラ<select id="t-cam"><option value="auto">自動</option><option value="free">手動</option><option value="off">なし</option></select></label>
+        <label>並べ方<select id="t-order"><option value="rank">順位</option><option value="name">名前</option></select></label>
+        <label>1 ページ<select id="t-per"></select></label>
+        <span id="t-pages"><button type="button" id="t-prev" class="xpbtn step" tabindex="-1" aria-label="前のページ">◀</button><span id="t-page"></span><button type="button" id="t-next" class="xpbtn step" tabindex="-1" aria-label="次のページ">▶</button></span>
+        <label id="t-turn">めくる<select id="t-cycle"></select></label>
+        <label><input type="checkbox" id="t-map">マップ</label>
+        <label><input type="checkbox" id="t-bots">bot も</label>
+      </div>
+      <div id="maxbar"><span id="max-title"></span><button type="button" id="max-off" class="xpbtn" tabindex="-1">元の大きさ(<u>F</u>)</button></div>
       <div id="screens">
         <canvas id="gl"></canvas>
         <div id="tiles"></div>
-        <canvas id="bigmap" hidden></canvas>
+        <p id="tiles-empty" hidden></p>
       </div>
-      <div class="hint keys" id="monitor-hint"><kbd>hjkl</kbd> 選ぶ · <kbd>Enter</kbd> 1 人を大きく · <kbd>+</kbd>/<kbd>-</kbd> 表示数 (<kbd>=</kbd> 自動) · <kbd>s</kbd> 並び (順位 / 名前) · <kbd>]</kbd>/<kbd>[</kbd> ページ · <kbd>c</kbd> 巡回 · <kbd>b</kbd> bot · <kbd>a</kbd>/<kbd>o</kbd> カメラ 自動 / 手動 · <kbd>F</kbd> 全画面 · <kbd>m</kbd> マップ · <kbd>Esc</kbd> 一覧へ</div>
-      <div class="hint touchonly">タイルをタップで 1 人を大きく (もう一度で一覧へ) · カメラはドラッグで向き、ボタンで移動 · □ で全画面</div>
+    </div>
+  </main>
+
+  <!-- Always there -->
+  <section id="p-match" class="window" data-place="match" tabindex="-1">
+    <div class="titlebar"><span>試合</span></div>
+    <div class="body">
+      <div id="phase"><span id="phase-name">接続中</span><b id="phase-clock">--:--</b><span id="phase-note"></span></div>
+      <div id="phase-bar" class="xpbar" aria-hidden="true"><div></div></div>
+      <button type="button" id="go" class="stop" data-does="start"><span class="flag" aria-hidden="true"></span><span><span id="go-text"></span>(<u>S</u>)</span></button>
+      <button type="button" id="to-lobby" class="xpbtn stop" hidden>待機に戻す</button>
+      <div id="match-rows"></div>
     </div>
   </section>
 
-  <div id="side">
-    <!-- 2: the match -->
-    <section id="w-match" class="window" data-win="2" data-title="試合">
-      <div class="titlebar"><span><b class="wn">2</b> 試合</span><span class="tb-btns"><i>_</i></span></div>
-      <div class="body">
-        <div id="phase"><i></i><span id="phase-name">接続中</span><b id="phase-clock">--:--</b></div>
-        <ol id="match-list" class="listview plain"></ol>
-        <div class="hint keys"><kbd>j</kbd>/<kbd>k</kbd> 選ぶ · <kbd>Enter</kbd> 実行 · <kbd>h</kbd>/<kbd>l</kbd> 秒読み・切り替え</div>
-      </div>
-    </section>
-
-    <!-- 3: map -->
-    <section id="w-map" class="window" data-win="3" data-title="マップ">
-      <div class="titlebar"><span><b class="wn">3</b> マップ</span><span class="tb-btns"><i>_</i></span></div>
-      <div class="body"><canvas id="minimap" width="560" height="560"></canvas>
-        <div class="hint"><span class="keys"><kbd>j</kbd>/<kbd>k</kbd> 選手を選ぶ · <kbd>Enter</kbd> モニターで大きく · </span>扇は見ている向き · 赤い縁は撃ち合い中</div></div>
-    </section>
-
-    <!-- 4: ranking -->
-    <section id="w-rank" class="window" data-win="4" data-title="順位">
-      <div class="titlebar"><span><b class="wn">4</b> 順位</span><span class="tb-btns"><i>_</i></span></div>
-      <div class="body">
-        <table id="ranking" class="grid">
-          <thead><tr><th>順</th><th>名前</th><th>HP</th><th>キル</th><th>デス</th><th>ping</th></tr></thead>
-          <tbody></tbody>
-        </table>
-        <p id="watchers" class="hint"></p>
-        <div class="btns acts" id="rank-acts">
-          <button type="button" class="xpbtn" data-act="solo">視点を大きく (Enter)</button>
-          <button type="button" class="xpbtn" data-act="watch">観戦に回す (w)</button>
-          <button type="button" class="xpbtn" data-act="kick">退出させる (dd)</button>
-        </div>
-        <div class="hint keys"><kbd>j</kbd>/<kbd>k</kbd> 選ぶ · <kbd>h</kbd>/<kbd>l</kbd> bot の強さ · ボタンは選んだ人に</div>
-      </div>
-    </section>
-
-    <!-- 5: bots -->
-    <section id="w-bots" class="window" data-win="5" data-title="bot">
-      <div class="titlebar"><span><b class="wn">5</b> bot</span><span class="tb-btns"><i>_</i></span></div>
-      <div class="body">
-        <ol id="bot-list" class="listview plain"></ol>
-        <div class="hint"><span class="keys"><kbd>j</kbd>/<kbd>k</kbd> 選ぶ · <kbd>h</kbd>/<kbd>l</kbd> 数・強さ・番号 (<kbd>H</kbd>/<kbd>L</kbd> で 5 ずつ) · <kbd>a</kbd> 全体の強さに戻す · </span>◀ ▶ で変更 · すぐ反映</div>
-      </div>
-    </section>
-
-    <!-- 6: rules of the match about to start (or of the next one) -->
-    <section id="w-rules" class="window" data-win="6" data-title="ルール">
-      <div class="titlebar"><span><b class="wn">6</b> <span id="rules-title">ルール</span></span><span class="tb-btns"><i>_</i></span></div>
-      <div class="body">
-        <ol id="rules-list" class="listview plain"></ol>
-        <p id="rules-note" class="hint"></p>
-        <div class="hint"><span class="keys"><kbd>j</kbd>/<kbd>k</kbd> 項目 · <kbd>h</kbd>/<kbd>l</kbd> 変更 · <kbd>Enter</kbd> または <kbd>:w</kbd> で保存 · <kbd>u</kbd> 元に戻す</span><span class="touchonly">◀ ▶ で変更して「保存する」</span></div>
-      </div>
-    </section>
-
-    <!-- 7: log and messages -->
-    <section id="w-log" class="window" data-win="7" data-title="ログ">
-      <div class="titlebar"><span><b class="wn">7</b> ログ</span><span class="tb-btns"><i>_</i></span></div>
-      <div class="body">
-        <ol id="log"></ol>
-        <div class="btns acts"><button type="button" class="xpbtn" id="btn-say">全員にメッセージ (i)</button></div>
-        <div class="hint keys"><kbd>j</kbd>/<kbd>k</kbd> スクロール</div>
-      </div>
-    </section>
-  </div>
-
-  <!-- : command line -->
-  <div id="cmdwin" class="window overlay" hidden>
-    <div class="titlebar"><span>コマンドの実行</span><span class="tb-btns"><i class="x">×</i></span></div>
+  <section id="p-people" class="window" data-place="people" tabindex="0" aria-label="参加者">
+    <div class="titlebar"><span id="people-title">参加者</span></div>
     <div class="body">
-      <form id="cmdform" action="#"><label for="cmdinput">:</label><input id="cmdinput" autocomplete="off" spellcheck="false" autocapitalize="off"></form>
-      <div class="hint">start [秒] · end · lobby · cancel · auto on|off · bots 数 · bots 5:5 4:2 · order strong|weak|random · level 名前 1〜5 · level all 1〜5 · set time=分 … (ルール) · set theme=95 … (全員の設定。set だけで一覧) · kick 名前 · watch 名前 · say 文 · status · w (ルール保存) · help · q · ↑↓ 履歴</div>
+      <div class="bar"><span id="people-more"></span><input id="find" placeholder="名前で探す(/)" autocomplete="off" spellcheck="false" autocapitalize="off" tabindex="-1" aria-label="名前で探す"></div>
+      <div class="scroll">
+        <table id="people"><thead><tr><th class="rank"><span class="sr">順位</span></th><th class="name">名前</th><th class="hp">体力</th><th class="n k">キル</th><th class="n d">デス</th><th class="ping">ping</th></tr></thead><tbody role="listbox" aria-label="参加者"></tbody></table>
+        <p id="people-empty" hidden></p>
+      </div>
+      <div id="acts" hidden>
+        <b id="who"></b>
+        <button type="button" id="a-solo" class="xpbtn" tabindex="-1">視点を映す(<u>Enter</u>)</button>
+        <button type="button" id="a-watch" class="xpbtn" tabindex="-1">観戦に回す(<u>w</u>)</button>
+        <button type="button" id="a-kick" class="xpbtn" tabindex="-1">退出させる(<u>dd</u>)</button>
+        <span id="a-skill"><button type="button" id="a-weaker" class="xpbtn step" tabindex="-1" aria-label="弱く">−</button><span id="a-level"></span><button type="button" id="a-stronger" class="xpbtn step" tabindex="-1" aria-label="強く">+</button></span>
+      </div>
     </div>
-  </div>
+  </section>
 
-  <!-- i: a message to everyone -->
-  <div id="saywin" class="window overlay" hidden>
-    <div class="titlebar"><span>チャット — 全員に送信 (管理者として)</span><span class="tb-btns"><i class="x">×</i></span></div>
+  <section id="p-log" class="window" data-place="log" tabindex="0" aria-label="記録">
+    <div class="titlebar"><span>記録</span></div>
     <div class="body">
-      <form id="sayform" action="#"><input id="sayinput" maxlength="120" autocomplete="off" spellcheck="false"></form>
-      <div class="hint">Enter で送信 · Esc で取り消し</div>
+      <ol id="log"></ol>
+      <form id="say-form" action="#"><input id="say" maxlength="120" autocomplete="off" spellcheck="false" placeholder="全員にメッセージ(i)" aria-label="全員にメッセージ" tabindex="-1"></form>
     </div>
+  </section>
+
+  <!-- : -->
+  <div id="cmd" hidden>
+    <ul id="cands" hidden></ul>
+    <form id="cmd-form" action="#"><label for="cmd-input">:</label><input id="cmd-input" autocomplete="off" spellcheck="false" autocapitalize="off" aria-label="コマンド"></form>
   </div>
 
-  <!-- Messages and questions -->
-  <div id="msgwin" class="window overlay" hidden role="dialog" aria-modal="true">
-    <div class="titlebar"><span id="msg-title">メッセージ</span><span class="tb-btns"><i class="x">×</i></span></div>
+  <footer id="foot">
+    <button type="button" id="m-mode" data-mode="" tabindex="-1" title="操作の一覧 (?)"></button>
+    <button type="button" id="cmd-open" tabindex="-1">コマンド(<u>:</u>)</button>
+    <span id="keys"></span>
+    <div id="hints"></div>
+    <div id="msg" role="status" hidden><span id="msg-text"></span><button type="button" id="msg-undo" tabindex="-1" hidden>元に戻す(<u>u</u>)</button></div>
+    <span id="link" hidden></span>
+    <button type="button" id="mine" tabindex="-1" title="この画面だけのテーマ (T)"><span>この画面</span><span id="mine-chips" class="chips"></span><span><span id="mine-name"></span>(<u>T</u>)</span></button>
+  </footer>
+
+  <!-- Over the page -->
+  <div id="shade" hidden></div>
+  <div id="dialog" class="window over" role="dialog" aria-modal="true" aria-labelledby="dialog-title" hidden>
+    <div class="titlebar"><span id="dialog-title"></span><span class="tb-btns"><i class="x" id="dialog-x">×</i></span></div>
+    <div class="body"><div id="dialog-body"></div><div class="btns" id="dialog-btns"></div></div>
+  </div>
+  <div id="picker" class="window over" role="dialog" aria-modal="true" aria-labelledby="picker-title" hidden>
+    <div class="titlebar"><span id="picker-title"></span><span class="tb-btns"><i class="x" id="picker-x">×</i></span></div>
     <div class="body">
-      <div id="msg-row"><span id="msg-icon" hidden>?</span><pre id="msg-body"></pre></div>
-      <div class="btns" id="msg-btns"></div>
+      <p id="picker-lead"></p>
+      <ol id="picker-list" class="listview" role="listbox" tabindex="0" aria-labelledby="picker-title"></ol>
+      <label id="picker-extra" hidden></label>
+      <div class="btns"><button type="button" class="xpbtn" id="picker-ok" tabindex="-1">決定(<u>Enter</u>)</button><button type="button" class="xpbtn leave" id="picker-no" tabindex="-1">やめる(<u>Esc</u>)</button></div>
     </div>
-  </div>
-
-  <div id="taskbar">
-    <div id="start" title="キーの一覧 (?)"><span class="flag"></span><span id="mode">NORMAL</span></div>
-    <div class="tb" id="cmdbtn" title="コマンド (:)">: コマンド</div>
-    <div id="tasks"></div>
-    <div class="tb grow" id="showcmd"></div>
-    <div id="tray"><span id="link"></span><span id="admin-name"></span><span id="clock">--:--</span></div>
   </div>
 </div>
 
