@@ -279,6 +279,9 @@ html:not([data-theme]) .tile .ttl { text-shadow: 1px 1px 0 rgba(0, 0, 0, 0.45); 
 .sbar .hpn { min-width: 2em; text-align: right; }
 .sbar i { font-style: normal; }
 .sbar .vsx { box-shadow: none; padding: 0 2px; }
+/* The camera's two on a small tile: their names, rather than bars. */
+.tile .sbar { container-type: inline-size; }
+@container (max-width: 230px) { .tile.cam .sbar :is(.a, .b) .xpbar { display: none; } }
 body.admin .xpbar { flex: 1; width: auto; min-width: 24px; height: 12px; padding: 1px; }
 body.admin .xpbar > div { height: 100%; transition: none; }
 html:not([data-theme]) .xpbar > div { background: repeating-linear-gradient(90deg, #2bb52b 0 6px, transparent 6px 8px); }
