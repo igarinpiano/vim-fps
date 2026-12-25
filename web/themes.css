@@ -417,14 +417,14 @@ html[data-theme="gta6"] {
   }
 }
 /* On its side: the keys on the right take all of its height, so what goes
-   under the stars goes next to them. */
+   under the stars goes to the left of the keys. */
 @media (orientation: landscape) and (max-height: 520px) {
   html[data-theme="gta6"] body.touch {
     & #title { left: 208px; }
-    & #th-tr { display: grid; grid-template: auto auto / auto auto; column-gap: 18px; }
+    & #th-tr { display: grid; grid-template: auto auto / auto 172px; }
     & .stars { grid-area: 1 / 2; }
-    & .cash { grid-area: 2 / 2; }
-    & .gun { grid-area: 1 / 1 / 3 / 2; align-self: start; }
+    & .cash { grid-area: 2 / 1; font-size: 20px; }
+    & .gun { grid-area: 1 / 1; margin: 0; }
     & #rank { right: 192px; }
     & #radar { top: 96px; }
     &.radar #chatlog { left: 174px; bottom: 196px; }
