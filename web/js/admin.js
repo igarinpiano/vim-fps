@@ -104,9 +104,9 @@ function connect() {
 }
 
 /// What was asked of the host and not answered yet, in order: it answers
-/// each message once. `quiet`: the page has said it itself (the answer goes
-/// into the log); `of`: the changes it carries (see `expect`); `line`, the
-/// command as typed, and `before`, what it may change.
+/// each message once. `quiet`: the page has said it itself; `of`: the
+/// changes it carries (see `expect`); `line`, the command as typed, and
+/// `before`, what it may change.
 const asked = [];
 
 function send(msg, how = {}) {
@@ -178,7 +178,9 @@ function onReply(m) {
   if (m.text.includes('\n')) tell(`:${how.line || 'status'}`, m.text);
   else {
     if (!m.ok || !how.quiet) note(m.text, !m.ok);
-    log(esc(m.text), m.ok ? 'mine' : 'err');
+    // The log is of the match (which the host tells everyone of), and of
+    // what was typed.
+    if (!m.ok || how.line) log(esc(m.text), m.ok ? 'mine' : 'err');
   }
 }
 
@@ -230,7 +232,7 @@ function onState(st) {
 function onPhase(now, was) {
   if (!was) return;
   if (now === 'live') log('試合が始まりました', 'mine');
-  if (now === 'lobby') log('待機に戻りました', 'mine');
+  if (now === 'lobby' && was !== 'countdown') log('待機に戻りました', 'mine');
   if (S.max || (typing() && $('setup').contains(document.activeElement))) return;
   else if (now === 'live' && was !== 'results') goTab('watch');
   else if (now === 'lobby') goTab('setup');
@@ -958,7 +960,11 @@ setInterval(() => notedUntil && performance.now() > notedUntil && clearNote(), 2
 
 function log(html, cls) {
   const ol = $('log');
+  // (What the host answers here and tells everyone is one thing.)
+  if ([...ol.children].slice(-4).some((q) => q._html === html && performance.now() - q._at < 2000)) return;
   const li = document.createElement('li');
+  li._html = html;
+  li._at = performance.now();
   li.className = cls;
   const t = new Date();
   li.innerHTML = `<time>${t.getHours()}:${String(t.getMinutes()).padStart(2, '0')}</time><span>${html}</span>`;
