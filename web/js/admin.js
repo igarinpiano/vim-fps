@@ -701,7 +701,17 @@ function bigQr() {
   box.className = 'bigqr';
   box.append(c, url);
   dialog({ title: '参加のしかた', body: box, cls: 'code', buttons: [{ label: '閉じる', key: 'Enter' }] });
+  codeRoom();
 }
+
+/// The address goes beside the code where the window is wide enough for that
+/// to leave the code larger than with the address below it (px: the column
+/// for it, less the line it would take).
+function codeRoom() {
+  const el = $('dialog');
+  if (el.classList.contains('code')) el.classList.toggle('beside', window.innerWidth - window.innerHeight > 196);
+}
+window.addEventListener('resize', codeRoom);
 
 // ---------------------------------------------------------------- the match
 
