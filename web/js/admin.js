@@ -17,7 +17,8 @@ import { THEMES, DEFAULT_THEME, findTheme } from './themes.js';
 import { VERSION } from './version.js';
 import { SHARED, candidates, fullName, optionOf } from './admincmd.js';
 import { rows, paintChips } from './adminform.js';
-import { $, S, SKILLS, own, keep, bots, byName, clamp, emit, esc, fmtTime, gunName, hpClass, nameOf, on, person, phase, pingClass, players, setText, waiting, watchers } from './adminstate.js';
+import { letter, meantKey } from './adminkeys.js';
+import { $, S, SKILLS, own, keep, bots, byName, clamp, emit, esc, fmtTime, gunName, hpClass, nameOf, on, person, phase, pingClass, players, setText, urlPieces, waiting, watchers } from './adminstate.js';
 import { CAM, MAP, birdsEye, layoutTiles, setCam, startWatch, takeMap, toggleSolo, updateTiles, watchKey, watchMessage, watchState, watchTitle, wearTheme } from './adminwatch.js';
 
 // ---------------------------------------------------------------- log on
@@ -597,6 +598,16 @@ let qrOf = 0;
 /// password is not for the screen.
 const plainUrl = (url) => url.replace(/\/(#.*)?$/, '');
 
+/// An address to read, without http://. The style sizes it by how long it
+/// is, and its longest piece.
+function urlInto(el, url) {
+  const text = plainUrl(url).replace(/^https?:\/\//, '');
+  const parts = urlPieces(text);
+  el.innerHTML = parts.map(esc).join('<wbr>');
+  el.style.setProperty('--len', text.length);
+  el.style.setProperty('--word', Math.max(...parts.map((p) => p.length)));
+}
+
 function renderJoin() {
   const box = $('join-rows');
   box.innerHTML = '';
@@ -607,7 +618,8 @@ function renderJoin() {
     row.className = 'joinrow stop';
     row.tabIndex = 0;
     row._enter = () => copyUrl(i);
-    row.innerHTML = `<span class="reach">${REACH[j.reach] || ''}</span><b class="url">${esc(plainUrl(j.url).replace(/^https?:\/\//, ''))}</b><button type="button" class="xpbtn" tabindex="-1">コピー(<u>y</u>)</button>`;
+    row.innerHTML = `<span class="reach">${REACH[j.reach] || ''}</span><b class="url"></b><button type="button" class="xpbtn" tabindex="-1">コピー(<u>y</u>)</button>`;
+    urlInto(row.querySelector('.url'), j.url);
     row.querySelector('button').addEventListener('click', () => copyUrl(i));
     row.addEventListener('focus', () => showQr(i));
     box.append(row);
@@ -623,9 +635,11 @@ const secret = (j) => j.url.includes('#pw=');
 function showQr(i) {
   qrOf = i;
   const j = S.join[i];
-  const has = !!(j && j.qr && j.qr.length);
+  const coded = (q) => !!(q && q.qr && q.qr.length);
+  const has = coded(j);
   $('qr').hidden = !has;
-  $('qr').classList.toggle('veiled', has && secret(j));
+  $('joinbox').classList.toggle('none', !S.join.some(coded));
+  $('joinbox').classList.toggle('veiled', has && secret(j));
   if (has && !secret(j)) paintQr($('qr').querySelector('canvas'), j.qr);
 }
 
@@ -670,7 +684,8 @@ async function copy(text) {
   }
 }
 
-/// The code large enough for a room.
+/// The code for a room: as large as the window has room for, the address in
+/// what is left beside it.
 function bigQr() {
   const j = S.join[qrOf];
   if (!j || !j.qr || !j.qr.length) {
@@ -681,15 +696,17 @@ function bigQr() {
   paintQr(c, j.qr);
   const url = document.createElement('p');
   url.className = 'bigurl';
-  url.textContent = plainUrl(j.url).replace(/^https?:\/\//, '');
+  urlInto(url, j.url);
   const box = document.createElement('div');
   box.className = 'bigqr';
   box.append(c, url);
-  dialog({ title: '参加のしかた', body: box, wide: true, buttons: [{ label: '閉じる', key: 'Enter' }] });
+  dialog({ title: '参加のしかた', body: box, cls: 'code', buttons: [{ label: '閉じる', key: 'Enter' }] });
 }
 
 // ---------------------------------------------------------------- the match
 
+/// Where the time goes while something else covers the match.
+const whens = [...document.querySelectorAll('.when')];
 const PHASES = { lobby: '待機中', countdown: 'まもなく開始', live: '試合中', results: '結果' };
 
 function renderMatch() {
@@ -727,6 +744,7 @@ function renderMatch() {
   );
   $('to-lobby').hidden = ph !== 'results';
   $('match-rows').classList.toggle('on', ph === 'live' || ph === 'countdown');
+  for (const el of whens) setText(el, `${PHASES[ph] || ''} ${clock}`);
   const solo = watchTitle();
   document.title = `${PHASES[ph] || ''} ${clock}  ${S.server}`;
   setText($('max-title'), `${PHASES[ph] || ''} ${clock}${solo ? `  ${solo}` : ''}`);
@@ -1034,7 +1052,7 @@ function dialog({ title, text = '', body = null, buttons, esc: leave = '', cls =
   openOver(el, {
     mode: buttons.some((b) => b.run) ? 'CONFIRM' : 'MESSAGE',
     keys(k) {
-      const b = all.find((q) => q.key === k) || (k === 'Escape' || k === 'q' ? all[all.length - 1] : null) || (k === 'n' && leave ? all[all.length - 1] : null);
+      const b = all.find((q) => q.key === k || q.key === letter(k)) || (k === 'Escape' || k === 'q' ? all[all.length - 1] : null) || (k === 'n' && leave ? all[all.length - 1] : null);
       if (b) return b.btn.click();
       const by = { h: -1, l: 1, ArrowLeft: -1, ArrowRight: 1 }[k];
       if (by) {
@@ -1122,7 +1140,7 @@ function pick({ title, lead = '', items, value, move = null, done: take, left = 
       else if (k === 'G' || k === 'End') at = items.length - 1;
       else if (k === 'Enter' || k === ' ') return ok();
       else if (k === 'Escape' || k === 'q') return leave();
-      else if (extra && k === extra.key) {
+      else if (extra && letter(k) === extra.key) {
         box.firstChild.checked = !box.firstChild.checked;
         extra.set(box.firstChild.checked);
         return undefined;
@@ -1234,10 +1252,36 @@ function stepPlace(d) {
 function besidePlace(way) {
   const all = places();
   const inRail = RAIL.includes(place);
-  if (way === 'l' && !inRail) goPlace('match');
+  if (way === 'l' && !inRail) goPlace(all.find((n) => RAIL.includes(n)) || place);
   else if (way === 'h' && inRail) goPlace(all.find((n) => !RAIL.includes(n)) || place);
   else if (way === 'j') stepPlace(1);
   else if (way === 'k') stepPlace(-1);
+}
+
+/// The people or the log over the whole column on the right, or (null) the
+/// three of them as they were.
+function setBig(name) {
+  const ol = $('log');
+  const atEnd = ol.scrollTop + ol.clientHeight >= ol.scrollHeight - 24;
+  S.big = name;
+  if (name) document.body.dataset.big = name;
+  else delete document.body.dataset.big;
+  for (const b of document.querySelectorAll('.zoom')) {
+    const on = b.dataset.zoom === name;
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    b.title = `${on ? '元の大きさ' : '右の列いっぱいに大きく'} (z)`;
+    b.setAttribute('aria-label', `${b.dataset.zoom === 'log' ? '記録' : '参加者'}を${on ? '元の大きさに' : '大きく'}`);
+  }
+  if (atEnd) ol.scrollTop = ol.scrollHeight;
+  const tr = personRows.get(S.sel);
+  if (tr && tr.isConnected) tr.scrollIntoView({ block: 'nearest' });
+  if (!seen(placeEl(place))) home();
+  renderHints();
+}
+
+function toggleBig(name) {
+  setBig(S.big === name ? null : name);
+  goPlace(name);
 }
 
 document.addEventListener('focusin', (e) => {
@@ -1314,8 +1358,8 @@ function hintsHere() {
     list.push(['j k', '選ぶ']);
     if (S.sel === 'bots') list.push(['Enter', botsOpen ? 'たたむ' : '開く']);
     else if (p && !p.spectator && !waiting()) list.push(['Enter', '視点を大きく映す']);
-    list.push(['/', '名前で探す']);
-  } else if (place === 'log') list.push(['j k', 'スクロール'], ['i', '全員にメッセージ']);
+    list.push(['/', '名前で探す'], ['z', S.big ? '元の大きさ' : '大きく']);
+  } else if (place === 'log') list.push(['j k', 'スクロール'], ['i', '全員にメッセージ'], ['z', S.big ? '元の大きさ' : '大きく']);
   return [...list, ['}', '次の枠'], ['gt', S.tab === 'setup' ? 'モニター' : '準備'], ['?', '操作の一覧']];
 }
 
@@ -1346,8 +1390,10 @@ function normal(e) {
   if (pending === 'C-w') {
     pending = '';
     showKeys();
-    if ('hjkl'.includes(k)) besidePlace(k);
+    if (/^[hjkl]$/i.test(k)) besidePlace(k.toLowerCase());
     else if (k === 'w' || k === 'W') stepPlace(k === 'w' ? 1 : -1);
+    else if (k === '_' && ['people', 'log'].includes(place)) setBig(place);
+    else if (k === '=') setBig(null);
     return true;
   }
   if (e.ctrlKey && k === 'w') {
@@ -1373,6 +1419,8 @@ function normal(e) {
     showKeys();
     return true;
   }
+  // Large or small is the same, but where it is two keys (after a `g`, too).
+  if (pending !== 'g') k = letter(k);
   const n = Math.max(1, Number(count) || 0);
   const given = Number(count) || 0;
   if (!pending && 'gd'.includes(k) && (k === 'g' || place === 'people')) {
@@ -1434,8 +1482,10 @@ function normal(e) {
       stepPlace(k === '}' ? n : -n);
       return true;
     case 'Escape':
-      if (S.solo != null && S.tab === 'watch') toggleSolo(null);
+      if (S.big && S.big === place) setBig(null);
+      else if (S.solo != null && S.tab === 'watch') toggleSolo(null);
       else if (S.max) setMax(false);
+      else if (S.big) setBig(null);
       else if (find) {
         $('find').value = '';
         setFind('');
@@ -1491,8 +1541,7 @@ function here(k, n, given) {
       else el.click();
       return true;
     case 'c':
-    case 's':
-      // (Vim's own ways into a value.)
+      // (Vim's own way into a value.)
       if (row) row.enter();
       return true;
     case 'x':
@@ -1529,6 +1578,9 @@ function peopleKey(k, n, given) {
     case 'w':
       toWatch();
       return true;
+    case 'z':
+      toggleBig('people');
+      return true;
     case 'Enter':
     case ' ':
       seePerson();
@@ -1545,6 +1597,7 @@ function logKey(k, n) {
   else if (k === 'gg') ol.scrollTop = 0;
   else if (k === 'G') ol.scrollTop = ol.scrollHeight;
   else if (k === 'h') besidePlace('h');
+  else if (k === 'z') toggleBig('log');
   else return false;
   return true;
 }
@@ -1557,7 +1610,11 @@ function cameraKey(e, once) {
     setCam('auto');
     leaveCamera();
   } else if (e.key === 'O') birdsEye();
-  else if (e.key === 'F') setMax(!S.max);
+  else if (letter(e.key) === 'F') setMax(!S.max);
+  else if ('ST'.includes(letter(e.key))) {
+    leaveCamera();
+    normal({ key: letter(e.key) });
+  }
   else if (CAM_KEYS[e.key]) {
     S.cam.held.set(e.code, CAM_KEYS[e.key]);
     if (once) setTimeout(() => S.cam.held.delete(e.code), 250);
@@ -1575,8 +1632,7 @@ let ctrlAt = 0;
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Control') ctrlAt = performance.now();
   if ($('desk').hidden || e.isComposing) return;
-  // Ctrl-[ is Esc (the browser takes Esc out of full screen).
-  const k = e.ctrlKey && e.key === '[' ? 'Escape' : e.key;
+  const k = meantKey(e, !!e.getModifierState && e.getModifierState('CapsLock'));
   if (over) {
     if (k === 'Tab' || e.ctrlKey || e.metaKey || e.altKey) return;
     // A button that has the focus is pressed by the browser.
@@ -1610,7 +1666,7 @@ document.addEventListener('keydown', (e) => {
   const el = document.activeElement;
   if ((k === 'Enter' || k === ' ') && el && el.matches('button, select, input') && !el.matches('.stop')) return;
   if (el && el.matches('select') && /^Arrow/.test(k)) return;
-  if (normal(k === e.key ? e : { key: k })) e.preventDefault();
+  if (normal({ key: k, ctrlKey: e.ctrlKey && k !== 'Escape', metaKey: e.metaKey, altKey: e.altKey })) e.preventDefault();
 });
 
 document.addEventListener('keyup', (e) => S.cam.held.delete(e.code));
@@ -1626,6 +1682,7 @@ window.addEventListener('beforeunload', (e) => {
 /// To a line that is typed into; `back`: the place to go back to. (Narrow
 /// pages have it on a tab, or not at all: then `:` does.)
 function typeInto(id, back) {
+  if (S.big && S.big !== (id === 'say' ? 'log' : 'people')) setBig(null);
   if (!seen($(id))) goTab('people');
   if (!seen($(id))) return openCommand(`${id} `);
   from = back;
@@ -1661,6 +1718,9 @@ function fill(yes) {
     // No full screen here: the page is still filled.
   }
 }
+
+// Out of full screen by the browser's own Esc: the monitor goes back as well.
+document.addEventListener('fullscreenchange', () => !document.fullscreenElement && S.max && setMax(false));
 
 // ---------------------------------------------------------------- the command line
 
@@ -1844,7 +1904,7 @@ const HELP = [
       ['a  o', 'カメラを自動に、手で動かす'],
       ['+ - =', '1 ページの人数を増やす、減らす、自動'],
       ['] [', '次のページ、前のページ'],
-      ['c  s  b', '自動でめくる、並べ方、bot も映す'],
+      ['c  r  b', '自動でめくる、並べ方、bot も映す'],
     ],
   ],
   [
@@ -1856,6 +1916,7 @@ const HELP = [
       ['w', '観戦に回す'],
       ['dd', '退出させる'],
       ['h l', 'bot の強さ'],
+      ['z', '右の列いっぱいに大きく、元の大きさに (記録も)'],
     ],
   ],
 ];
@@ -1863,7 +1924,7 @@ const HELP = [
 function help() {
   const box = document.createElement('div');
   box.className = 'help';
-  box.innerHTML = `<p>マウスだけでも、すべて操作できます。ボタンの名前の (S) のような文字が、そのキーです。</p>${HELP.map(([name, list]) => `<section><h3>${name}</h3><dl>${list.map(([k, what]) => `<dt>${esc(k)}</dt><dd>${esc(what)}</dd>`).join('')}</dl></section>`).join('')}`;
+  box.innerHTML = `<p>マウスだけでも、すべて操作できます。ボタンの名前の (S) のような文字が、そのキーです (Shift は要りません)。</p>${HELP.map(([name, list]) => `<section><h3>${name}</h3><dl>${list.map(([k, what]) => `<dt>${esc(k)}</dt><dd>${esc(what)}</dd>`).join('')}</dl></section>`).join('')}`;
   dialog({ title: '操作の一覧', body: box, wide: true, buttons: [{ label: '閉じる', key: 'Enter' }] });
 }
 
@@ -1911,6 +1972,11 @@ click('dialog-x', () => over && over.keys('Escape', 1));
 click('picker-x', () => over && over.keys('Escape', 1));
 click('shade', () => over && over.keys('Escape', 1));
 for (const b of document.querySelectorAll('#tabs [role="tab"]')) b.addEventListener('click', () => goTab(b.dataset.tab));
+// The button in the title, or two clicks on the title, as windows have it.
+for (const b of document.querySelectorAll('.zoom')) {
+  b.addEventListener('click', () => toggleBig(b.dataset.zoom));
+  b.parentElement.addEventListener('dblclick', (e) => !b.contains(e.target) && toggleBig(b.dataset.zoom));
+}
 
 $('people').addEventListener('click', (e) => {
   const tr = e.target.closest('tr[data-id]');
@@ -1962,6 +2028,7 @@ on('camera', () => {
     window.history.replaceState(null, '', location.pathname + location.search);
   }
   makeRows();
+  setBig(null);
   startWatch();
   wear(own.theme);
   document.body.dataset.tab = S.tab;

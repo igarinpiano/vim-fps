@@ -41,6 +41,8 @@ export const S = {
   cam: { mode: 'auto', free: { x: 0, y: 60, z: 120, yaw: 0, pitch: -0.4 }, held: new Map(), director: null, out: null, last: null },
   /// The monitor fills the page.
   max: false,
+  /// What has the whole column on the right: 'people', 'log', or null.
+  big: null,
 };
 
 // ---------------------------------------------------------------- one's own
@@ -106,6 +108,10 @@ export const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 export function setText(el, text) {
   if (el && el.textContent !== text) el.textContent = text;
 }
+
+/// An address in the pieces its lines may end after: a - or a dot of the
+/// name, but not before its last one (`example.com`), nor inside a number.
+export const urlPieces = (text) => (/^[\d.:]+$/.test(text) ? [text] : text.match(/[^-.]+(\.[^-.]+$|[-.]?)/g) || [text]);
 
 /// Names in the order a Japanese reader looks them up: kana by 五十音,
 /// letters A–Z (either case), numbers by value (bot-2 before bot-10).
