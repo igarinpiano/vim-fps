@@ -16,7 +16,8 @@ const LFE_LEVEL = 0.35;
 
 /// Event sounds: files named by the skins (skin.js: "sounds" in
 /// skin.json). Without a skin.json, web/assets/sounds/<event>.wav (or .mp3 /
-/// .ogg). Without a file the moment passes in silence.
+/// .ogg). Without a file the moment passes in silence. A theme (themes.js:
+/// `tunes`) plays notes instead of files.
 export const EVENT_SOUNDS = {
   startup: 'スポーン時 (起動音)',
   error: 'キルされた時 (エラー音)',
@@ -30,11 +31,12 @@ export class Sound {
     this.s = settings;
     this.ctx = null;
     this.noise = null;
-    // Event sounds: name -> AudioBuffer (decoded), 'missing', or a promise
-    // while loading.
+    // Event sounds: name -> AudioBuffer (decoded), { notes } (a theme's),
+    // 'missing', or a promise while loading.
     this.samples = new Map();
     this.base = new URL('../assets/sounds/', import.meta.url);
-    // event -> where its file is: a URL, a Blob, or a list of URLs to try.
+    // event -> where its file is: a URL, a Blob, or a list of URLs to try;
+    // or { notes }, a tune to play.
     // null: the old fixed names under assets/sounds/ (until the skins load).
     this.sources = null;
     // What to play once its file has loaded (asked for before that).
@@ -348,7 +350,8 @@ export class Sound {
   }
 
   /// Where the event sounds come from (from the skins): { event: URL |
-  /// Blob | [URL, ...] }. An event left out has no sound. Reloads them.
+  /// Blob | [URL, ...] | { notes } }. An event left out has no sound.
+  /// Reloads them.
   setSources(map) {
     this.sources = map || {};
     this.gen = (this.gen || 0) + 1;
@@ -360,6 +363,7 @@ export class Sound {
   async loadSample(name) {
     const src = this.sources ? this.sources[name] : SOUND_EXTS.map((ext) => new URL(`${name}.${ext}`, this.base).href);
     if (!src) return 'missing';
+    if (src.notes) return src;
     if (typeof src !== 'string' && !Array.isArray(src)) {
       try {
         return await this.ctx.decodeAudioData(await src.arrayBuffer());
@@ -401,13 +405,13 @@ export class Sound {
     }
   }
 
-  /// For each event sound: 'file' (loaded), 'none' (no file: silent) or
-  /// '?' (not loaded yet).
+  /// For each event sound: 'file' (loaded), 'tune' (a theme's notes),
+  /// 'none' (no file: silent) or '?' (not loaded yet).
   sampleStatus() {
     const out = {};
     for (const name of Object.keys(EVENT_SOUNDS)) {
       const v = this.samples.get(name);
-      out[name] = v === 'missing' ? 'none' : v && typeof v.then !== 'function' ? 'file' : '?';
+      out[name] = v === 'missing' ? 'none' : v && v.notes ? 'tune' : v && typeof v.then !== 'function' ? 'file' : '?';
     }
     return out;
   }
@@ -426,16 +430,48 @@ export class Sound {
     this.stopEvent();
     // No file: nothing plays.
     if (buf === 'missing') return;
+    if (buf.notes) {
+      this.playing = this.tune(buf.notes);
+      return;
+    }
     const src = this.ctx.createBufferSource();
     src.buffer = buf;
     const g = this.ctx.createGain();
     g.gain.value = 0.9;
     src.connect(g).connect(this.front);
     src.start();
-    this.playing = { src, g };
+    this.playing = { srcs: [src], g };
     src.onended = () => {
-      if (this.playing && this.playing.src === src) this.playing = null;
+      if (this.playing && this.playing.srcs[0] === src) this.playing = null;
     };
+  }
+
+  /// Plays a theme's tune: a list of notes, each [when (s), Hz, length (s),
+  /// wave shape, loudness, Hz at its end (a slide; optional)].
+  tune(notes) {
+    const { ctx } = this;
+    const g = ctx.createGain();
+    g.gain.value = 0.9;
+    g.connect(this.front);
+    const srcs = notes.map(([at, freq, dur, type, gain, to]) => {
+      const t = ctx.currentTime + at;
+      const o = ctx.createOscillator();
+      o.type = type;
+      o.frequency.setValueAtTime(freq, t);
+      if (to) o.frequency.exponentialRampToValueAtTime(to, t + dur);
+      // Struck and dying away; a short beep holds first. (Straight on and
+      // off would click.)
+      const e = ctx.createGain();
+      e.gain.setValueAtTime(0.0001, t);
+      e.gain.exponentialRampToValueAtTime(gain, t + 0.006);
+      if (type === 'square' && dur <= 0.2) e.gain.setValueAtTime(gain, t + dur * 0.7);
+      e.gain.exponentialRampToValueAtTime(0.0005, t + dur);
+      o.connect(e).connect(g);
+      o.start(t);
+      o.stop(t + dur + 0.02);
+      return o;
+    });
+    return { srcs, g };
   }
 
   /// Taking damage: error2 from its file, over whatever else plays (it
@@ -449,6 +485,10 @@ export class Sound {
     const now = performance.now();
     if (this.lastDamage && now - this.lastDamage < 180) return true;
     this.lastDamage = now;
+    if (buf.notes) {
+      this.tune(buf.notes);
+      return true;
+    }
     const src = this.ctx.createBufferSource();
     src.buffer = buf;
     const g = this.ctx.createGain();
@@ -464,7 +504,7 @@ export class Sound {
     this.playing = null;
     try {
       p.g.gain.setTargetAtTime(0, this.ctx.currentTime, 0.03);
-      p.src.stop(this.ctx.currentTime + 0.15);
+      for (const src of p.srcs) src.stop(this.ctx.currentTime + 0.15);
     } catch {
       // Already stopped.
     }

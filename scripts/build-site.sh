@@ -40,7 +40,8 @@ for page, script in (("index.html", "main.js"), ("admin.html", "admin.js")):
     if not os.path.exists(idx):
         continue
     html = open(idx, encoding="utf-8").read()
-    html = html.replace(f'src="js/{script}"', f'src="js/{script}?v={tag}"').replace('href="style.css"', f'href="style.css?v={tag}"').replace('href="admin.css"', f'href="admin.css?v={tag}"')
+    html = html.replace(f'src="js/{script}"', f'src="js/{script}?v={tag}"')
+    html = re.sub(r'href="([\w-]+\.css)"', lambda m: f'href="{m[1]}?v={tag}"', html)
     open(idx, "w", encoding="utf-8").write(html)
 print(f"cache-busting tag: {tag}")
 version = re.search(r"VERSION = '([^']+)'", open("web/js/version.js").read()).group(1)

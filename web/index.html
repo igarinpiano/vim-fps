@@ -7,10 +7,23 @@
 <meta name="description" content="Vimのキーで遊ぶ、マウス禁止のブラウザFPS">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='3' fill='%23245edb'/><path d='M3 4h3l2 6 2-6h3l-4 9H7z' fill='%23fff'/></svg>">
 <link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="themes.css">
+<script>
+// The theme (:theme) of the last visit, before anything is painted: main.js
+// comes too late for that. (Where the settings are: js/profile.js.)
+try {
+  const t = JSON.parse(localStorage.getItem('vimfps.profile.v2')).set.theme;
+  if (typeof t === 'string' && /^[a-z0-9]+$/.test(t)) document.documentElement.dataset.theme = t;
+} catch {
+  // Nothing kept, or no storage: the usual look.
+}
+</script>
 </head>
 <body class="uianim">
 <div id="app">
   <canvas id="view"></canvas>
+  <!-- What a theme puts behind the windows of the title screen -->
+  <div id="deco" aria-hidden="true"></div>
 
   <div id="hud" class="hidden">
     <div id="scope" class="hidden"><div id="holdover"></div></div>
@@ -31,6 +44,9 @@
     <div id="pip" class="hidden"><span id="pip-name"></span></div>
     <pre id="netstat" class="hidden"></pre>
     <div id="fps" class="hidden"></div>
+    <div id="radar" class="hidden"><canvas width="360" height="360"></canvas></div>
+    <!-- Read-outs a theme brings along (js/themehud.js) -->
+    <div id="themehud"></div>
   </div>
 
   <div id="balloons"></div>
@@ -48,7 +64,7 @@
   <div id="mapwin" class="window hidden">
     <div class="titlebar"><span>マップ</span><span class="tb-btns"><i class="x">×</i></span></div>
     <div class="body"><canvas id="mapcanvas" width="480" height="480"></canvas>
-      <div class="hint">▲ 自分 · 青 武器 · 赤 回復 · 緑 グレネード · 黄 弾薬 · ■ 戦車 · 赤い円 リング (白の破線 次の円) · 観戦中は黄色の扇が自分の視点 · Esc / m で閉じる</div></div>
+      <div class="hint" id="map-hint">▲ 自分 · 青 武器 · 赤 回復 · 緑 グレネード · 黄 弾薬 · ■ 戦車 · 赤い円 リング (白の破線 次の円) · 観戦中は黄色の扇が自分の視点 · Esc / m で閉じる</div></div>
   </div>
 
   <!-- Chat (i) -->
@@ -84,13 +100,13 @@
   <div id="boot" class="hidden">
     <div class="boot-logo"><span class="flag"></span><span class="v">vim</span><span class="dash">-</span><span class="f">fps</span></div>
     <div class="boot-bar"><i></i><i></i><i></i></div>
-    <p>再起動しています…</p>
+    <div id="boot-text"><p>再起動しています…</p></div>
   </div>
 
   <!-- Result -->
   <div id="resultwin" class="window hidden">
     <div class="titlebar"><span>試合結果</span></div>
-    <div class="body"><div id="result-scroll"><table id="result-table"></table></div><p id="result-hint" class="hidden"></p><p id="result-next"></p></div>
+    <div class="body"><div id="result-banner" class="hidden"></div><div id="result-scroll"><table id="result-table"></table></div><p id="result-hint" class="hidden"></p><p id="result-next"></p></div>
   </div>
 
   <!-- Waiting room: the host's admin starts the match -->
@@ -113,12 +129,21 @@
     </div>
   </div>
 
+  <!-- Themes (:theme) -->
+  <div id="themewin" class="window hidden">
+    <div class="titlebar"><span>テーマ</span><span class="tb-btns"><i class="x">×</i></span></div>
+    <div class="body">
+      <ol id="theme-list" class="listview"></ol>
+      <p class="hint">j / k で着せ替え · Enter で決定 · Esc で元のテーマに戻す · <kbd>:theme 95</kbd> のように直接でも</p>
+    </div>
+  </div>
+
   <!-- Title -->
   <div id="title" class="window">
     <div class="titlebar"><span>vim-fps</span><span class="tb-btns"><i>_</i><i>□</i><i class="x">×</i></span></div>
     <div class="body">
-      <div class="logo"><span class="v">vim</span><span class="dash">-</span><span class="f">fps</span></div>
-      <p class="tag">マウス禁止。Vim のキーだけで戦う FPS</p>
+      <div class="logo" id="title-logo"><span class="v">vim</span><span class="dash">-</span><span class="f">fps</span></div>
+      <p class="tag" id="title-tag">マウス禁止。Vim のキーだけで戦う FPS</p>
       <ol id="menu" class="listview"></ol>
       <p class="hint" id="title-name"></p>
       <p class="hint">j / k で選択 · Enter で決定 · <kbd>:</kbd> でコマンド (<kbd>:help</kbd> 操作説明, <kbd>:set name=名前</kbd>)</p>
