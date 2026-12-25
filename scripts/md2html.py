@@ -42,7 +42,7 @@ table { border-collapse: collapse; min-width: 60%; font-size: 14px; }
 th, td { border: 1px solid var(--rule); padding: 4px 10px; text-align: left; vertical-align: top; }
 th { background: color-mix(in srgb, var(--rule) 35%, transparent); }
 hr { border: 0; border-top: 1px solid var(--rule); margin: 28px 0; }
-ul { padding-left: 1.4em; }
+ul, ol { padding-left: 1.4em; }
 """
 
 
@@ -53,16 +53,27 @@ def slug(text):
 
 
 def inline(s):
-    out = []
-    for i, part in enumerate(re.split(r"(`[^`]*`)", s)):
-        if i % 2:
-            out.append(f"<code>{html.escape(part[1:-1])}</code>")
-            continue
-        t = html.escape(part, quote=False)
-        t = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", t)
-        t = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", lambda m: f'<a href="{html.escape(m[2])}">{m[1]}</a>', t)
-        out.append(t)
-    return "".join(out)
+    # Code is put aside while the rest is done: there is no markup in it, but
+    # it may be in the text of a link, or in bold.
+    codes = []
+
+    def aside(m):
+        codes.append(f"<code>{html.escape(m[1])}</code>")
+        return f"\0{len(codes) - 1}\0"
+
+    t = html.escape(re.sub(r"`([^`]*)`", aside, s), quote=False)
+    t = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", t)
+    t = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", lambda m: f'<a href="{html.escape(m[2])}">{m[1]}</a>', t)
+    return re.sub(r"\0(\d+)\0", lambda m: codes[int(m[1])], t)
+
+
+ITEM = re.compile(r"^\s*([-*]|\d+\.)\s+")
+
+
+def item_kind(line):
+    """The list a line is an item of: ul, ol (`1. `), or None."""
+    m = ITEM.match(line)
+    return m and ("ol" if m[1][0].isdigit() else "ul")
 
 
 def cells(line):
@@ -123,18 +134,19 @@ def convert(md):
             t.append("</tbody></table></div>")
             out.append("".join(t))
             continue
-        if re.match(r"^\s*[-*]\s+", line):
+        kind = item_kind(line)
+        if kind:
             flush()
             items = []
-            while i < len(lines) and re.match(r"^\s*[-*]\s+", lines[i]):
-                item = re.sub(r"^\s*[-*]\s+", "", lines[i])
+            while i < len(lines) and item_kind(lines[i]) == kind:
+                item = ITEM.sub("", lines[i])
                 i += 1
                 # Continuation lines (indented, not a new item).
-                while i < len(lines) and lines[i].startswith("  ") and not re.match(r"^\s*[-*]\s+", lines[i]) and lines[i].strip():
+                while i < len(lines) and lines[i].startswith("  ") and not ITEM.match(lines[i]) and lines[i].strip():
                     item += " " + lines[i].strip()
                     i += 1
                 items.append(f"<li>{inline(item)}</li>")
-            out.append("<ul>" + "".join(items) + "</ul>")
+            out.append(f"<{kind}>{''.join(items)}</{kind}>")
             continue
         if not line.strip():
             flush()

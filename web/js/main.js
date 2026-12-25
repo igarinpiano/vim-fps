@@ -12,7 +12,7 @@ import { Profile } from './profile.js';
 import { parseRc, applyRc, buildRc, customCommand, tokenize, stepChoice, isRcName, CUSTOM_DEFAULTS, MAX_BOTS_BROWSER, RC_NAME, DOC_URL } from './rc.js';
 import { candidates } from './complete.js';
 import { places, placeText } from './ranks.js';
-import { SkinStore, skinLayer, skinName, readBundle, readZip, writeZip, filesFromDrop, UI_VARS } from './skin.js';
+import { SkinStore, mergeSkins, skinLayer, skinName, readBundle, readZip, writeZip, filesFromDrop, UI_VARS } from './skin.js';
 import { VERSION } from './version.js';
 import { halfWidth } from './lens.js';
 import { BOOT_TIME, deathScreen } from './death.js';
@@ -101,6 +101,8 @@ const game = {
   streak: 0,
   // How good the bots are (1 to 5).
   botSkill: 3,
+  // What the host sets for everyone, as words of :set (takeShared).
+  shared: [],
   // Watching (spectator, or out of a no-respawn round): whom we follow
   // (player id), or a free camera {x, y, z, yaw, pitch}.
   watching: false,
@@ -140,6 +142,7 @@ function resetGame() {
     turnLeft: 0,
     streak: 0,
     botSkill: 3,
+    shared: [],
     intermission: null,
     lobby: false,
     countdown: null,
@@ -472,6 +475,7 @@ const HELP = [
   '  復活なしの試合で倒されると、倒した相手の視点で観戦します (:set nokillcam で自由視点)',
   '',
   '設定の一覧と説明は :options',
+  'ホストが全員の設定をそろえているときは、そのホストにいる間だけホストの設定が優先です (:set で「(ホスト)」と付くもの)。',
 ];
 
 /// :spec — every number of the rules, from the server (or the practice wasm).
@@ -548,7 +552,7 @@ function optionsHelp() {
     const cur = o.type === 'bool' ? (v ? k : `no${k}`) : `${k}=${v === Infinity ? 'inf' : v}`;
     const alias = o.alias ? ` (${o.alias.join(', ')})` : '';
     // (An equalizer can be hundreds of letters long: :set eq? has them all.)
-    lines.push([cur.length > 28 ? `${cutText(cur, 27)}…` : cur, `${o.desc || ''}${alias}`]);
+    lines.push([cur.length > 28 ? `${cutText(cur, 27)}…` : cur, `${settings.isShared(k) ? '(ホスト) ' : ''}${o.desc || ''}${alias}`]);
   }
   lines.push([settings.get('smooth') ? 'smooth' : 'nosmooth', `${SMOOTH_GROUP.join(' ')} をまとめて切り替え`]);
   return lines;
@@ -710,12 +714,24 @@ function submitCommand() {
 /// what changed, that nothing did, or what is wrong and how far it got.
 function setCommand(words) {
   const r = settings.command(words);
-  const names = (list) => list.map((k) => (k === 'all' ? 'すべて初期値' : settings.format(k).trim())).join(' ');
+  const names = (list) => list.map((k) => (k === 'all' ? 'すべて初期値' : settings.format(k, settings.own(k)).trim())).join(' ');
   const done = names(r.changed);
-  if (r.error) return balloon(r.error, [done && `ここまでは設定しました: ${done}`, ...r.notes].filter(Boolean).join(' · '), 'err');
-  if (r.lines.length) return showMsg(':set', done ? [...r.lines, '', `設定しました: ${done}`] : r.lines);
-  if (done) return balloon('設定しました', [done, ...r.notes].join(' · '));
-  return balloon('変わりません', [`もう ${names(r.same)} です`, ...r.notes].join(' · '));
+  const notes = [...r.notes, ...(r.held.length ? [heldNote(r.held)] : [])];
+  if (r.error) return balloon(r.error, [done && `ここまでは設定しました: ${done}`, ...notes].filter(Boolean).join(' · '), 'err');
+  if (r.lines.length) return showMsg(':set', done ? [...r.lines, '', `設定しました: ${done}`, ...notes] : r.lines);
+  if (done) return balloon('設定しました', [done, ...notes].join(' · '));
+  return balloon('変わりません', [`もう ${names(r.same)} です`, ...notes].join(' · '));
+}
+
+/// Why options just set do not show: the host's are in force here.
+function heldNote(names) {
+  return `ここではホストの設定が優先です (${names.map((k) => settings.format(k).trim()).join(' ')})。自分の分は${whenOwn()}`;
+}
+
+/// When what is yours, underneath the host's, is used again: on the host's
+/// own page, not before the host lets go of it.
+function whenOwn() {
+  return `、${homeShared.length ? 'ホストがそろえるのをやめる' : 'このサーバーを出る'}と使われます`;
 }
 
 /// The whole number a command takes, or null once it has said that `arg`
@@ -936,6 +952,7 @@ async function fullscreen() {
 // (`vimfps host --skin`), yours (`:skin`), then single textures (`:texture`).
 // A theme (`:theme`) goes in under yours: it is a whole look of its own, so
 // it takes the place of the first two (all but the sounds it does not have).
+// A host may keep yours out (`--set nouserskin`, or a theme for everyone).
 
 const texStore = new TextureStore(window.indexedDB);
 const skinStore = new SkinStore(window.indexedDB);
@@ -1000,28 +1017,13 @@ function themeLayer() {
   return { name: theme.title, textures, sounds, ui: {}, warnings: [] };
 }
 
-/// The layers merged, item by item: { textures, sounds, ui } with `from`
-/// (site / host / theme / mine) on each.
+/// Whether your own skin and textures are in use: not with :set nouserskin,
+/// nor under a theme that the host has on everyone.
+const ownSkin = () => settings.get('userskin') && !settings.isShared('theme');
+
+/// The layers merged (skin.js: mergeSkins), as things are now.
 function mergedSkin() {
-  const out = { textures: {}, sounds: {}, ui: {}, from: { sounds: {}, ui: {} } };
-  const layers = { ...skins, theme: themeLayer() };
-  for (const key of ['site', 'host', 'theme', 'mine']) {
-    let layer = layers[key];
-    if (!layer) continue;
-    // Under a theme, only the sounds of these are left; with the usual
-    // world (:set noworldtheme), their textures too.
-    if (layers.theme && (key === 'site' || key === 'host')) layer = { ...layer, textures: themeWorld() ? {} : layer.textures, ui: {} };
-    for (const [slot, t] of Object.entries(layer.textures)) out.textures[slot] = { ...t, from: key };
-    for (const [ev, src] of Object.entries(layer.sounds)) {
-      out.sounds[ev] = src;
-      out.from.sounds[ev] = key;
-    }
-    for (const [k, v] of Object.entries(layer.ui)) {
-      out.ui[k] = v;
-      out.from.ui[k] = key;
-    }
-  }
-  return out;
+  return mergeSkins({ ...skins, theme: themeLayer() }, { world: !!themeWorld(), hostTheme: settings.isShared('theme'), own: ownSkin() });
 }
 
 function applyUi(ui) {
@@ -1039,7 +1041,7 @@ async function refreshLook() {
   sound.setSources(m.sounds);
   const next = new Map();
   for (const slot of Object.keys(TEXTURE_SLOTS)) {
-    const o = texOverrides.get(slot);
+    const o = ownSkin() ? texOverrides.get(slot) : null;
     const t = o ? { src: o.blob, size: o.size, name: o.name, from: 'browser' } : m.textures[slot];
     if (!t) continue;
     if (t.paint) {
@@ -1075,17 +1077,37 @@ async function loadSiteSkin() {
   return layer;
 }
 
-/// The host's skin (`vimfps host --skin DIR`, served at skin/).
-async function loadHostSkin() {
-  if (!serverInfo || !serverInfo.skin) return null;
-  const base = new URL('skin/', window.location.href);
+/// A host's skin (`vimfps host --skin DIR`), served beside its page. `info`:
+/// its server-info.json.
+async function loadHostSkin(page, info) {
+  if (!info || !info.skin) return null;
+  const base = new URL('skin/', page);
   try {
     const res = await fetch(new URL('skin.json', base), { cache: 'no-store' });
     if (!res.ok) return null;
-    return skinLayer(await res.json(), (p) => new URL(p, base).href, String(serverInfo.skin));
+    return skinLayer(await res.json(), (p) => new URL(p, base).href, String(info.skin));
   } catch {
     return null;
   }
+}
+
+/// The skin of the host whose page this is, or null.
+let homeSkin = null;
+
+/// On a server that is not this page's (:connect): its skin, while you are
+/// there (endMatch puts this page's back).
+async function awaySkin(conn) {
+  skins.host = null;
+  const page = conn.stats.url.replace(/^ws/, 'http').replace(/ws$/, '');
+  let skin = null;
+  try {
+    skin = await loadHostSkin(page, await (await fetch(new URL('server-info.json', page), { cache: 'no-store' })).json());
+  } catch {
+    // An older host, which tells only its own page.
+  }
+  if (game.conn !== conn) return;
+  skins.host = skin;
+  if (skin || homeSkin) refreshLook();
 }
 
 async function getSkinRecord(name) {
@@ -1127,9 +1149,10 @@ async function loadMySkin() {
 
 /// At start-up (after server-info.json): every layer, then :texture.
 async function loadLook() {
-  const [site, host] = await Promise.all([loadSiteSkin(), loadHostSkin()]);
+  const [site, host] = await Promise.all([loadSiteSkin(), loadHostSkin(window.location.href, serverInfo)]);
   skins.site = site;
-  skins.host = host;
+  homeSkin = host;
+  if (!game.conn || game.practice || atHome()) skins.host = host;
   const missing = await loadMySkin();
   if (missing) console.warn(missing);
   try {
@@ -1152,7 +1175,14 @@ async function useSkin(name) {
   profile.put('skin', rec.name);
   skins.mine = recordLayer(rec);
   await refreshLook();
-  return balloon(`スキン: ${rec.name}`, skinSummary(rec.manifest));
+  return balloon(`スキン: ${rec.name}`, `${skinSummary(rec.manifest)}${asideNote()}`);
+}
+
+/// Why a skin or texture of yours is not in use, where it is not.
+function asideNote() {
+  if (ownSkin()) return '';
+  const theirs = settings.isShared('theme') || settings.isShared('userskin');
+  return theirs ? ` · ここではホストの設定なので、自分のスキンは${whenOwn()}` : ' · :set nouserskin なので使っていません (:set userskin で使う)';
 }
 
 function skinSummary(manifest) {
@@ -1184,7 +1214,7 @@ async function importBundle(files, fallbackName) {
     }
     profile.put('skin', rec.name);
     skins.mine = recordLayer(rec);
-    balloon(`スキンを入れました: ${rec.name}${note}`, [skinSummary(rec.manifest), ...b.skin.warnings].join(' · '), b.skin.warnings.length ? 'err' : '');
+    balloon(`スキンを入れました: ${rec.name}${note}`, `${[skinSummary(rec.manifest), ...b.skin.warnings].join(' · ')}${asideNote()}`, b.skin.warnings.length ? 'err' : '');
   }
   if (b.rc != null) sourceText(b.rc, RC_NAME);
   await refreshLook();
@@ -1235,7 +1265,7 @@ async function addTextures(pairs) {
     }
   }
   await refreshLook();
-  if (done.length) balloon('テクスチャを貼りました', done.join(' · '));
+  if (done.length) balloon('テクスチャを貼りました', `${done.join(' · ')}${asideNote()}`);
   if (failed.length) balloon('テクスチャを読めません', failed.join(' · '), 'err');
 }
 
@@ -1521,6 +1551,7 @@ function sourceText(text, label) {
   const cmds = parseRc(text);
   const host = [];
   const notes = [];
+  const held = new Set();
   let skinChanged = false;
   let n = 0;
   const errors = applyRc(cmds, {
@@ -1528,6 +1559,7 @@ function sourceText(text, label) {
       n++;
       const r = settings.command(args);
       notes.push(...r.notes);
+      for (const k of r.held) held.add(k);
       return r.error;
     },
     skin: (args) => {
@@ -1557,6 +1589,7 @@ function sourceText(text, label) {
       refreshLook();
     });
   }
+  if (held.size) notes.push(heldNote([...held]));
   const what = `${n} 行を実行${host.length ? ` · host の行 ${host.length} 個 (vimfps host 用に保存)` : ''}`;
   if (errors.length) showMsg(`:source ${label} — エラー ${errors.length} 件`, [`${label}: ${what}`, ...notes, '', ...errors]);
   else balloon(`"${label}" を読み込みました`, [what, ...notes].join(' · '));
@@ -1623,9 +1656,11 @@ async function skinLines() {
   const row = (label, layer, extra = '') => L.push([`  ${label}`, `${layer ? `${layer.name}  (${skinSummary(layer)})` : '—'}${extra}`]);
   row('1. 同梱', skins.site);
   row('2. ホスト', skins.host, serverInfo && serverInfo.skin && !skins.host ? '  (読み込めませんでした)' : '');
-  L.push(['  3. テーマ', theme.name === DEFAULT_THEME ? '—' : `${theme.title}  (使っている間は 1 と 2 の代わり。:theme)`]);
+  const under = settings.isShared('theme') ? 'ホストが全員でそろえています。使っている間は 1 の代わりで、2 はこの上に重なります' : '使っている間は 1 と 2 の代わり。:theme';
+  L.push(['  3. テーマ', theme.name === DEFAULT_THEME ? '—' : `${theme.title}  (${under})`]);
   row('4. 自分のスキン', skins.mine, profile.get('skin') && !skins.mine ? `  ("${profile.get('skin')}" はこのブラウザーにありません)` : '');
   L.push(['  5. :texture', texOverrides.size ? [...texOverrides.keys()].join(', ') : '—']);
+  if (asideNote()) L.push(`  4 と 5 は使っていません${asideNote()}`);
   L.push('');
   L.push('このブラウザーに入っているスキン:');
   const recs = await listSkinRecords();
@@ -1678,6 +1713,7 @@ const CONFIG_HELP = [
   ['  skin my-skin', 'このブラウザーに入れたスキンを使う (skin off で使わない)'],
   ['  custom bots=8 skill=4 rule=last time=15', 'カスタムマッチのフォームの値'],
   ['  host bots=5 time-limit=15 tunnel', 'vimfps host のオプション (~/.vimfpsrc に置くと host が読みます)'],
+  ['  host set theme=95 fov=90', '参加者全員の設定をそろえる (vimfps host --set と同じ)'],
   '',
   ['  :mkvimrc', '今の設定を .vimfpsrc として書き出す'],
   ['  :mkvimrc!', '.vimfpsrc とスキンをまとめた zip を書き出す (別のブラウザーへの引っ越しに)'],
@@ -1705,6 +1741,8 @@ function hostLines() {
     '',
     '  書ける項目: port bind tunnel password bots bot-skill max-players time-limit frag-limit seed name',
     '              no-respawn no-ring no-tanks no-update-check no-network-check web skin',
+    '              admin admin-port admin-bind admin-tunnel autostart',
+    '  全員の設定をそろえる: host set theme=95 fov=90 nocompass (:set と同じ書き方)',
     `  くわしくは ${DOC_URL}`,
   ];
 }
@@ -1787,6 +1825,7 @@ function themeCommand(arg) {
   const t = findTheme(arg);
   if (!t) return balloon(`E185: Cannot find color scheme '${arg}'`, `${THEMES.map((x) => x.name).join(' / ')} (:theme で一覧)`, 'err');
   settings.command([`theme=${t.name}`]);
+  if (settings.isShared('theme')) return balloon(`ここではホストのテーマです: ${theme.title}`, `${t.title} は${whenOwn()}`);
   return sayTheme(t);
 }
 
@@ -1809,6 +1848,8 @@ function themeNote(t) {
 const picker = { sel: 0, back: 'menu', was: DEFAULT_THEME, open: false };
 
 function openThemes() {
+  // (Nothing to try on: the host has one on everybody.)
+  if (settings.isShared('theme')) return balloon(`テーマはホストが全員でそろえています: ${theme.title}`, `:theme 名前 で選んだ自分のテーマは${whenOwn()}`);
   picker.back = modeBehind();
   picker.was = theme.name;
   picker.open = true;
@@ -1853,7 +1894,7 @@ function closeThemes(keep) {
   if (keep) {
     settings.set('theme', theme.name);
     settings.save();
-  } else if (theme.name !== picker.was) settings.set('theme', picker.was, false);
+  } else if (settings.own('theme') !== picker.was) settings.set('theme', picker.was, false);
   show('themewin', false);
   if (vim.mode !== 'theme') return;
   showBase(picker.back);
@@ -2179,7 +2220,7 @@ function buildMenu() {
   menu.items.push({ label: 'URL を指定して接続', sub: ':connect URL', run: () => openCommand('connect ') });
   menu.items.push({ label: '操作説明', sub: ':help', run: () => showMsg(':help', HELP) });
   menu.items.push({ label: '設定', sub: ':options', run: () => showMsg(':options — :set で変更できます', optionsHelp()) });
-  menu.items.push({ label: 'テーマ', sub: ':theme · Windows 95 風・GTA 6 風など', run: () => openThemes() });
+  menu.items.push({ label: 'テーマ', sub: settings.isShared('theme') ? `ホストが全員でそろえています: ${theme.title}` : ':theme · Windows 95 風・GTA 6 風など', run: () => openThemes() });
   menu.sel = Math.min(menu.sel, menu.items.length - 1);
   renderMenu();
 }
@@ -2212,6 +2253,43 @@ function showTitle() {
 
 // ---------------------------------------------------------------- connection
 
+/// What the host of this page has set for everyone, as words of :set (none
+/// on any other page).
+let homeShared = [];
+
+/// Whether you are on the server whose page this is (not one of :connect).
+function atHome() {
+  return !!serverInfo && !!game.conn && !game.practice && game.conn.stats.url === parseServerUrl('', window.location).ws;
+}
+
+/// Puts into force what a host has set for everyone (`vimfps host --set
+/// theme=95`), over your own settings: that of the server you are on; off
+/// it, on the title and in practice, that of the host whose page this is.
+/// Returns whether that is something new.
+function takeShared() {
+  if (atHome()) homeShared = game.shared;
+  const was = settings.sharedWords().join(' ');
+  const theme0 = settings.isShared('theme');
+  settings.share(game.conn && !game.practice ? game.shared : homeShared);
+  if (settings.sharedWords().join(' ') === was) return false;
+  if (settings.isShared('theme') !== theme0) {
+    // There is none to choose from the list now; and your own skin goes
+    // (and comes back) with it.
+    closeThemes(false);
+    refreshLook();
+  }
+  if (!game.map) buildMenu();
+  return true;
+}
+
+/// Says what that is: `change`, when you were there before.
+function sayShared(change) {
+  const now = settings.sharedWords().join(' ');
+  if (now && change) balloon('ホストが全員の設定を変えました', now);
+  else if (now) balloon('ホストが全員の設定をそろえています', `${now} · ${homeShared.length ? 'このホストのページ' : 'このサーバー'}にいる間だけです (自分の設定は変わりません)`);
+  else if (change) balloon('ホストが設定をそろえるのをやめました', '自分の設定に戻りました');
+}
+
 /// Nothing of the match that was on stays, in play or on the screen.
 function endMatch() {
   hangUp();
@@ -2223,6 +2301,11 @@ function endMatch() {
   showLobby(false);
   for (const id of ['resultwin', 'progress']) show(id, false);
   $('chatlog').textContent = '';
+  takeShared();
+  if (skins.host !== homeSkin) {
+    skins.host = homeSkin;
+    refreshLook();
+  }
 }
 
 /// The match on `conn` (it begins with its welcome) in place of the one on.
@@ -2316,28 +2399,37 @@ function connectFailed(lines) {
   else balloon('接続できません', lines.filter(Boolean).join(' · '), 'err');
 }
 
-// ---------------------------------------------------------------- joining from practice
+// ---------------------------------------------------------------- watching this page's host
 //
-// On a host's page, practising offline while the match waits for its
-// admin: the host's /match.json is checked every 1.5 s, and when the admin
-// starts a match the practice ends and the page joins it (:set noautojoin:
-// only a notice).
+// On a host's page but not on its server (the title, or practising offline
+// while the match waits for its admin), the host's /match.json is checked
+// every 1.5 s: for what it sets for everyone, and, in practice, for the
+// match: when the admin starts one the practice ends and the page joins it
+// (:set noautojoin: only a notice).
 
-const serverWatch = { phase: null, players: 0, busy: false };
+const serverWatch = { phase: null, players: 0, busy: false, heard: 0 };
+/// A host not heard from for so long (ms) is gone, and what it set with it.
+const HOST_GONE = 8000;
 const SERVER_PHASES = { lobby: '待機中', countdown: 'まもなく開始', live: '試合中', results: '結果' };
 
 async function pollServer() {
-  if (!serverInfo || !serverInfo.managed || !game.practice || !game.map) {
-    serverWatch.phase = null;
+  const waiting = () => serverInfo.managed && game.practice && !!game.map;
+  if (!serverInfo || !waiting()) serverWatch.phase = null;
+  if (!serverInfo || serverWatch.busy) return;
+  if (game.conn && !game.practice) {
+    serverWatch.heard = performance.now();
     return;
   }
-  if (serverWatch.busy) return;
   serverWatch.busy = true;
   const conn = game.conn;
   try {
     const r = await fetch('match.json', { cache: 'no-store' });
     const st = await r.json();
-    if (game.conn !== conn || !game.practice || !st.phase) return;
+    if (game.conn !== conn || !st.phase) return;
+    serverWatch.heard = performance.now();
+    homeShared = st.shared || [];
+    if (takeShared()) sayShared(true);
+    if (!waiting()) return;
     const was = serverWatch.phase;
     serverWatch.phase = st.phase;
     serverWatch.players = st.players;
@@ -2356,6 +2448,11 @@ async function pollServer() {
     }
   } catch {
     // The host is gone or busy: try again next time.
+    if (game.conn === conn && homeShared.length && performance.now() - serverWatch.heard > HOST_GONE) {
+      homeShared = [];
+      takeShared();
+      balloon('ホストから返事がありません', '自分の設定に戻しました');
+    }
   } finally {
     serverWatch.busy = false;
   }
@@ -2419,6 +2516,7 @@ async function onWelcome(m) {
   game.range = !!m.range;
   game.respawnMode = m.respawn !== false;
   game.botSkill = m.bot_skill || 3;
+  game.shared = m.shared || [];
   const conn = game.conn;
   try {
     await ensureRenderer();
@@ -2434,6 +2532,8 @@ async function onWelcome(m) {
   shutWindows();
   document.body.dataset.scene = 'game';
   show('hud');
+  if (takeShared()) sayShared(false);
+  if (!game.practice && !atHome()) awaySkin(conn);
   applyWorld();
   renderer.buildMap(m.map);
   applyTextures();
@@ -2578,6 +2678,11 @@ function onMessage(m) {
     case 'explode':
       if (renderer) renderer.explosion(m.pos);
       sound.explosion(m.pos);
+      break;
+    case 'shared':
+      game.shared = m.set || [];
+      // (Before the match is on the screen, onWelcome sees to it.)
+      if (document.body.dataset.scene === 'game' && takeShared()) sayShared(true);
       break;
     case 'chat':
       chatLine(`<b>${esc(m.name)}</b>: ${esc(m.text)}`);
@@ -3481,6 +3586,7 @@ settings.onChange((k, v) => {
   if (k === 'showfps') show('fps', v);
   if (k === 'name' && vim.mode === 'menu') renderMenu();
   if (k === 'theme' && v !== theme.name) applyTheme();
+  if (k === 'userskin') refreshLook();
   if (k === 'worldtheme') {
     applyWorld();
     refreshLook();
@@ -4590,20 +4696,36 @@ for (const [id, fn] of Object.entries(CLOSERS)) {
 // ?debug: expose the state for automated browser tests (nothing else changes).
 if (new URLSearchParams(location.search).has('debug')) window.vimfps = { game, settings, profile, sourceText, importBundle, skins, onMessage: (m) => onMessage(m), startPractice, addTextures, touch: () => touch.scene, sound };
 
+/// Asks the host whose page this is what it is, and what it has set for
+/// everyone. On any other page (GitHub Pages, file://) there is none: only
+/// practice and :connect.
+async function askHost() {
+  if (location.protocol === 'file:' || location.hostname.endsWith('github.io')) return;
+  const get = async (name) => {
+    const res = await fetch(name, { cache: 'no-store' });
+    return res.ok ? res.json() : null;
+  };
+  try {
+    const [info, match] = await Promise.all([get('server-info.json'), get('match.json').catch(() => null)]);
+    if (!info || !info.protocol) return;
+    serverInfo = info;
+    homeShared = (match && match.shared) || [];
+  } catch {
+    // None here.
+  }
+}
+
 async function boot() {
+  // The first picture is the host's if it sets one (it is not waited for
+  // long: the menu comes first).
+  const host = askHost();
+  await Promise.race([host, new Promise((r) => setTimeout(r, 500))]);
+  takeShared();
   applyTheme();
   showTitle();
-  try {
-    // Static hosting (GitHub Pages, file://) has no host to join.
-    if (location.protocol === 'file:' || location.hostname.endsWith('github.io')) throw new Error('static');
-    const res = await fetch('server-info.json', { cache: 'no-store' });
-    if (res.ok) {
-      const info = await res.json();
-      if (info && info.protocol) serverInfo = info;
-    }
-  } catch {
-    // Not served by a host (GitHub Pages, file://): practice / :connect.
-  }
+  await host;
+  takeShared();
+  sayShared(false);
   // After server-info.json: it says whether the host serves a skin.
   loadLook();
   buildMenu();

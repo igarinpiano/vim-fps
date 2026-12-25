@@ -36,6 +36,7 @@ custom bots=8 skill=4 rule=last time=15
 host bots=5 bot-skill=4 time-limit=15
 host tunnel password=合言葉
 host name=週末\ サーバー        " 空白は前に \ を付ける
+host set theme=95 fov=90       " 参加者全員の設定をそろえる
 ```
 
 - 1 行に 1 つのコマンド。行の先頭の `:` は書いても書かなくてもかまいません (`:set sens=8` も可)
@@ -123,6 +124,7 @@ vimfps host --no-config # 設定ファイルを読まずに起動
 | `no-respawn` | `no-respawn` | 復活なし (最後の 1 人が勝つラウンド制) |
 | `no-ring` | `no-ring` | リングなし |
 | `no-tanks` | `no-tanks` | 戦車なし |
+| `set` | `set theme=95 fov=90 nocompass` | 参加者全員の設定をそろえる ([下](#全員の設定をそろえる-host-set))。行の終わりまでが設定です |
 | `skin` | `skin=./my-skin` | 参加者全員に配るスキン ([下](#全員に配る-ホストのスキン)) |
 | `web` | `web=embedded` | 配信する Web クライアント |
 | `no-update-check` | `no-update-check` | 起動時に新しい版を確認しない |
@@ -132,6 +134,42 @@ vimfps host --no-config # 設定ファイルを読まずに起動
 | `admin-bind` | `admin-bind=0.0.0.0` | 管理ページのポートの待ち受けアドレス (既定 `127.0.0.1`) |
 | `admin-tunnel` | `admin-tunnel` | 管理ページを別の Quick Tunnel で公開 |
 | `autostart` | `autostart` | 管理者を待たずに試合を始め、自動で次の試合へ (以前の動き) |
+
+### 全員の設定をそろえる (host set)
+
+`host set` の後に [`:set` の設定](https://github.com/igarinpiano/vim-fps#設定-set)を書くと、そのホストに来た全員がその設定になります。コマンドラインの `vimfps host --set theme=95 fov=90` と同じです。
+
+```vim
+host set theme=95              " 全員 Windows 95 風
+host set fov=90 nocompass      " 何行でも、1 行に何個でも
+host set nouserskin            " 各自のスキンと :texture を使わせない
+```
+
+- `set` の行 (`host` の付かないもの) は自分のブラウザーの設定で、参加者には配りません
+- **ホストのページを開いている間**ずっと、各自の設定より優先されます。参加する前のタイトル画面にも、練習や射撃訓練場にも効きます。ほかのページ (公開版など) から `:connect` で接続した人には、接続している間だけ効きます
+- 各自の設定は書き換えません。その間に `:set` や `:theme` で変えた分は保存され、ホストがそろえるのをやめるか、そのサーバーを出たあとに使われます
+- 起動した後は、ホストの端末か管理ページの `:` で変えられます。`set theme=gta6` ですぐ全員に反映 (タイトルや練習中の人には 2 秒以内に)、`set theme&` で theme だけそれぞれの設定に戻す、`set all&` で全部戻す、`set` だけで一覧
+- コマンドラインの `--set` はファイルの分に重ねます (同じ設定はコマンドラインが優先)。ファイルの分を使わないときは `--set 'all&'` を先に書きます
+- 値が正しくないとき・そろえられない設定のときは、使える値を表示して起動しません
+
+| そろえられるもの | 設定 |
+|---|---|
+| 見た目 | `theme` `worldtheme` `userskin` `minimap` `fov` `compass` `markers` `nameplates` `hpbars` `dmgnum` `cardboard` `showcmd` `showfps` `netstat` |
+| 視点の速さ | `sensitivity` `accelafter` `accel` `maxspeed` `adssens` `step` `aimdelay` `fastlook` `zoomsens` `turnangle` |
+| 動きの滑らかさ | `adsanim` `moveaccel` `turnanim` `interp` (まとめて `smooth` / `nosmooth`) |
+| 観戦 | `killcam` `autocam` `autopip` |
+
+人や端末によって違うものは、いつも各自のままです: `name` `forward` `invert` `timeoutlen` `touch` `autojoin`、音 (`volume` `speakers` `spatial` `reverb` `eq`)、揺れとアニメーション (`bob` `uianim`)。
+
+**スキンもそろえる**とき:
+
+| 書き方 | 全員の見た目と効果音 |
+|---|---|
+| `host set theme=95` | テーマのもの。各自のスキンと `:texture` は、見た目も効果音も使いません |
+| `host skin=./my-skin set theme=xp` | ホストのスキン。`theme=95` のようにほかのテーマと組み合わせると、テーマの上にスキンが重なります |
+| `host set nouserskin` | テーマは各自で選べて、スキンと `:texture` だけ使えません |
+
+`theme` だけでは、3D の世界をいつもの見た目にしている人 (`:set noworldtheme`) の世界はそのままです。そこまでそろえるなら `host set theme=95 worldtheme` と書きます。
 
 ---
 
@@ -238,7 +276,7 @@ neon/
 スキンは項目ごとに重なります。下ほど優先です。
 
 1. **同梱**: ゲームと一緒に配信されるもの (`web/assets/skin.json`。公開版では XP 風の効果音)
-2. **ホスト**: `vimfps host --skin フォルダー` で配られるもの (そのホストに接続したとき)
+2. **ホスト**: `vimfps host --skin フォルダー` で配られるもの (そのホストのページにいるとき・接続したとき)
 3. **テーマ**: `:theme 名前` で選んだもの (初期値の `xp` では、この段はありません)
 4. **自分のスキン**: このブラウザーに入れて `:skin 名前` で選んだもの
 5. **`:texture`**: 1 枚ずつ貼った画像 (テクスチャだけ)
@@ -247,6 +285,7 @@ neon/
 
 [テーマ](https://github.com/igarinpiano/vim-fps#テーマ-theme)は見た目がひとそろいになっているので、`xp` 以外を選んでいるあいだは、同梱とホストのテクスチャと UI の色は使いません (混ざって別の見た目になるのを避けるためです)。`:set noworldtheme` で 3D の世界をいつもの見た目にしているときは、同梱とホストのテクスチャが見えます。
 自分のスキンの色は、テーマの中でも窓の地や文字などに効きます。タイトルバーやタスクバーのように、テーマが独自に描いているところは変わりません。
+ホストが[全員のテーマをそろえている](#全員の設定をそろえる-host-set)ときは、4 と 5 は使わず、2 が 3 の上に重なります。全員が同じ見た目と効果音になります。`:set nouserskin` (ホストが `host set nouserskin` でそろえたときも) では、4 と 5 だけ使いません。
 
 ### スキンを入れる・使う
 
@@ -265,11 +304,13 @@ neon/
 
 ### 全員に配る (ホストのスキン)
 
-`vimfps host` にスキンのフォルダーを渡すと、接続した全員に配ります。
+`vimfps host` にスキンのフォルダーを渡すと、ホストのページを開いた人にも、ほかのページから `:connect` で接続した人にも配ります。
 
 ```bash
 vimfps host --skin ./neon
 ```
+
+各自のスキンがあれば、その上に重なります。全員にこのスキンだけを使わせるには `--set theme=xp` か `--set nouserskin` を付けます ([全員の設定をそろえる](#全員の設定をそろえる-host-set))。
 
 `~/.vimfpsrc` に `host skin=./neon` と書いても同じです。フォルダーは `skin/` という URL で配信され、ファイルは毎回ディスクから読むので、書き換えたら参加者がページを読み直すだけで反映されます。
 `skin.json` が無い・JSON として正しくないときは、起動せずにエラーを表示します。

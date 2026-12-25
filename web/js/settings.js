@@ -32,9 +32,11 @@ const CALM = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-mo
 
 /// (`canon`, for an enum: the value a spelling stands for, or null. `max`,
 /// for a string: longer ones are cut to so many characters; `maxlen`:
-/// longer ones are refused.)
+/// longer ones are refused. `own`: it goes by the person or their device
+/// (who they are, hands, ears, what they can stand to look at): a host does
+/// not set it for them, see share().)
 export const OPTIONS = {
-  name: { type: 'string', def: '', max: NAME_MAX, desc: 'プレイヤー名 (16 文字まで、次の接続から)' },
+  name: { own: true, type: 'string', def: '', max: NAME_MAX, desc: 'プレイヤー名 (16 文字まで、次の接続から)' },
   theme: {
     type: 'enum',
     values: THEME_NAMES,
@@ -43,8 +45,9 @@ export const OPTIONS = {
     desc: '見た目のテーマ。窓・HUD・3D の世界・効果音がまとめて変わる (:theme で試しながら選ぶ、:theme 95 で直接)',
   },
   worldtheme: { type: 'bool', def: true, desc: 'テーマを 3D の世界にも使う (off: 窓・HUD・音だけ。遠くの敵が見づらいテーマで)' },
+  userskin: { type: 'bool', def: true, desc: '自分のスキン (:skin) と :texture の画像を使う (off: 見た目も効果音も、ホストと同梱の分だけ)' },
   minimap: { type: 'enum', values: ['auto', 'on', 'off'], def: 'auto', desc: 'ミニマップ (m のマップと同じ内容。auto: テーマが使うときだけ)' },
-  forward: { type: 'enum', values: ['k', 'j'], def: 'k', desc: '前進キー (もう一方が後退)' },
+  forward: { own: true, type: 'enum', values: ['k', 'j'], def: 'k', desc: '前進キー (もう一方が後退)' },
   sensitivity: { type: 'number', def: 12, min: 0.5, max: 1440, alias: ['sens'], desc: 'スコープ (VIEW の 2 段階目) で長押ししたときの初速 (度/秒)。この速さで微調整' },
   accelafter: { type: 'number', def: 450, min: 0, max: 5000, alias: ['aa'], desc: '長押しがこの時間 (ミリ秒) を超えたら加速を始める' },
   accel: { type: 'number', def: 200, min: 0, max: Infinity, alias: ['acc'], desc: '視点移動の加速度 (度/秒²、inf で即最高速、0 で一定)' },
@@ -54,22 +57,22 @@ export const OPTIONS = {
   aimdelay: { type: 'number', def: 160, min: 0, max: 2000, desc: '押しっぱなしが連続移動になるまで (ミリ秒)' },
   fastlook: { type: 'number', def: 4, min: 1, max: 40, desc: 'Shift+hjkl (VIEW) の速度倍率' },
   zoomsens: { type: 'number', def: 1, min: 0.05, max: 4, desc: '構え・スコープ中の視点速度と 1 目盛りの倍率 (ズーム率に比例した値に掛ける)' },
-  invert: { type: 'bool', def: false, desc: '視点の上下を反転' },
+  invert: { own: true, type: 'bool', def: false, desc: '視点の上下を反転' },
   turnangle: { type: 'number', def: 45, min: 1, max: 180, alias: ['ta'], desc: ', と . で回る角度 (度)' },
   fov: { type: 'number', def: 80, min: 40, max: 360, desc: '視野角 (度、画面の縦方向)。120 を超えると魚眼になり、360 で全方向が見える' },
-  timeoutlen: { type: 'number', def: 1000, min: 50, max: 10000, alias: ['tm'], desc: 'dd や gt の 2 打目を待つ時間 (ミリ秒)' },
-  volume: { type: 'number', def: 70, min: 0, max: 100, alias: ['vol'], desc: '音量 (0-100)' },
-  speakers: { type: 'enum', values: SPEAKER_MODES, def: 'headphones', alias: ['spk'], desc: '音の出し方: headphones (ヘッドホンで立体音響) / stereo / quad / 5.1 / 7.1 (スピーカーの数だけチャンネルを出す) / auto (出力のチャンネル数で選ぶ)。:speakers で確認とテスト' },
-  spatial: { type: 'bool', def: true, desc: '空間オーディオ: 遠くの音ほどこもる・壁や丘の向こうの音はこもって小さくなる・建物の中と外で響きが変わる (off: 方向と距離だけ)' },
-  reverb: { type: 'number', def: 100, min: 0, max: 200, desc: '響き (残響) の大きさ (%)。0 で響きなし。spatial のときだけ' },
-  eq: { type: 'string', def: 'off', maxlen: 600, validate: eqError, desc: 'イコライザー: プリセット名 (bass / steps など) か ls100:+6,pk3k:+3:1.4 のようなフィルターの並び (:eq で一覧とグラフ)' },
+  timeoutlen: { own: true, type: 'number', def: 1000, min: 50, max: 10000, alias: ['tm'], desc: 'dd や gt の 2 打目を待つ時間 (ミリ秒)' },
+  volume: { own: true, type: 'number', def: 70, min: 0, max: 100, alias: ['vol'], desc: '音量 (0-100)' },
+  speakers: { own: true, type: 'enum', values: SPEAKER_MODES, def: 'headphones', alias: ['spk'], desc: '音の出し方: headphones (ヘッドホンで立体音響) / stereo / quad / 5.1 / 7.1 (スピーカーの数だけチャンネルを出す) / auto (出力のチャンネル数で選ぶ)。:speakers で確認とテスト' },
+  spatial: { own: true, type: 'bool', def: true, desc: '空間オーディオ: 遠くの音ほどこもる・壁や丘の向こうの音はこもって小さくなる・建物の中と外で響きが変わる (off: 方向と距離だけ)' },
+  reverb: { own: true, type: 'number', def: 100, min: 0, max: 200, desc: '響き (残響) の大きさ (%)。0 で響きなし。spatial のときだけ' },
+  eq: { own: true, type: 'string', def: 'off', maxlen: 600, validate: eqError, desc: 'イコライザー: プリセット名 (bass / steps など) か ls100:+6,pk3k:+3:1.4 のようなフィルターの並び (:eq で一覧とグラフ)' },
   showcmd: { type: 'bool', def: true, alias: ['sc'], desc: '入力途中のキーを表示' },
   showfps: { type: 'bool', def: false, desc: 'FPS を表示' },
   compass: { type: 'bool', def: true, desc: '索敵コンパス (銃声・足音・発見した敵の方向)' },
   markers: { type: 'bool', def: true, desc: '見えている敵の頭上に ▼ を表示' },
-  touch: { type: 'enum', values: ['auto', 'on', 'off'], def: 'auto', desc: 'タッチ操作パッド (auto: タッチ端末で表示)' },
+  touch: { own: true, type: 'enum', values: ['auto', 'on', 'off'], def: 'auto', desc: 'タッチ操作パッド (auto: タッチ端末で表示)' },
   killcam: { type: 'bool', def: true, desc: '復活なしで倒されたら、倒した相手の視点で観戦 (off: 自由視点)' },
-  autojoin: { type: 'bool', def: true, desc: 'ホストのページでオフライン練習中に、管理者がサーバーの試合を始めたら自動で参加する (off: 知らせるだけ。:join で参加)' },
+  autojoin: { own: true, type: 'bool', def: true, desc: 'ホストのページでオフライン練習中に、管理者がサーバーの試合を始めたら自動で参加する (off: 知らせるだけ。:join で参加)' },
   autocam: { type: 'bool', def: true, desc: '観戦を自動カメラ (3D の中継視点。選手を自動で切り替え) で始める (観戦中は a で切り替え)' },
   autopip: { type: 'bool', def: true, desc: '自動カメラ中、追っている選手の視点を小窓 (ワイプ) で表示 (画面が広いときだけ)' },
   dmgnum: { type: 'bool', def: true, desc: '当てたダメージを数字で表示' },
@@ -82,8 +85,8 @@ export const OPTIONS = {
   moveaccel: { type: 'bool', def: true, smooth: true, desc: '移動の加速・減速 (off: 加速度無限大)' },
   turnanim: { type: 'bool', def: true, smooth: true, desc: ', . ~ の旋回を滑らかに (off: 瞬時)' },
   interp: { type: 'bool', def: true, smooth: true, desc: '他プレイヤーの位置を補間 (off: 受信した位置そのまま)' },
-  bob: { type: 'bool', def: !CALM, smooth: true, desc: '歩行の揺れ・射撃の反動の表示 (OS で動きを減らす設定にしていると、はじめは off)' },
-  uianim: { type: 'bool', def: !CALM, smooth: true, desc: '画面のアニメーション (通知のフェード、爆発など。はじめの値は bob と同じ)' },
+  bob: { own: true, type: 'bool', def: !CALM, smooth: true, desc: '歩行の揺れ・射撃の反動の表示 (OS で動きを減らす設定にしていると、はじめは off)' },
+  uianim: { own: true, type: 'bool', def: !CALM, smooth: true, desc: '画面のアニメーション (通知のフェード、爆発など。はじめの値は bob と同じ)' },
 };
 
 /// Pseudo-option: all smoothing options at once.
@@ -125,15 +128,23 @@ export class Settings {
     this.store = toStore(storage);
     this.values = {};
     for (const [k, o] of Object.entries(OPTIONS)) this.values[k] = o.def;
+    // What the host sets for everyone (share).
+    this.shared = {};
     this.listeners = [];
     // What was set here since the last save.
     this.unsaved = new Set();
     this.load();
   }
 
+  /// The value in force.
   get(k) {
-    if (k === 'smooth') return SMOOTH_GROUP.every((g) => this.values[g]);
-    return this.values[k];
+    if (k === 'smooth') return SMOOTH_GROUP.every((g) => this.get(g));
+    return this.isShared(k) ? this.shared[k] : this.values[k];
+  }
+
+  /// The value set here, which may not be the one in force (share).
+  own(k) {
+    return k === 'smooth' ? SMOOTH_GROUP.every((g) => this.values[g]) : this.values[k];
   }
 
   onChange(fn) {
@@ -144,7 +155,36 @@ export class Settings {
   set(k, v, keep = true) {
     this.values[k] = v;
     if (keep) this.unsaved.add(k);
-    for (const fn of this.listeners) fn(k, v);
+    if (!this.isShared(k)) for (const fn of this.listeners) fn(k, v);
+  }
+
+  /// What a host has set for everyone, as words of `:set`
+  /// (['theme=95', 'nocompass']; none: nothing). It goes over what is set
+  /// here, which stays as it is underneath: in `values`, in the storage, in
+  /// .vimfpsrc; and it is in force again once this is called without it.
+  share(words) {
+    const was = Object.keys(OPTIONS).map((k) => [k, this.get(k)]);
+    const theirs = new Settings(null);
+    this.shared = {};
+    for (const w of words) {
+      const r = theirs.command([w]);
+      if (r.error) continue;
+      for (const k of [...r.changed, ...r.same]) {
+        if (Object.hasOwn(OPTIONS, k) && !OPTIONS[k].own) this.shared[k] = theirs.get(k);
+      }
+    }
+    for (const [k, v] of was) {
+      if (this.get(k) !== v) for (const fn of this.listeners) fn(k, this.get(k));
+    }
+  }
+
+  isShared(k) {
+    return k === 'smooth' ? SMOOTH_GROUP.some((g) => this.isShared(g)) : Object.hasOwn(this.shared, k);
+  }
+
+  /// All that is shared, as words of `:set`.
+  sharedWords() {
+    return Object.keys(this.shared).map((k) => this.format(k).trim());
   }
 
   load() {
@@ -190,13 +230,17 @@ export class Settings {
     }
   }
 
-  format(k) {
-    if (k === 'smooth') return this.get('smooth') ? '  smooth' : 'nosmooth';
-    const o = OPTIONS[k];
-    const v = this.values[k];
-    if (o.type === 'bool') return (v ? '  ' : 'no') + k;
-    if (v === Infinity) return `  ${k}=inf`;
-    return `  ${k}=${v}`;
+  /// An option as `:set` shows it. `v`: another value than the one in force.
+  format(k, v = this.get(k)) {
+    if (k === 'smooth') return v ? '  smooth' : 'nosmooth';
+    if (OPTIONS[k].type === 'bool') return (v ? '  ' : 'no') + k;
+    return `  ${k}=${v === Infinity ? 'inf' : v}`;
+  }
+
+  /// ... and, where that is the host's, with your own beside it.
+  line(k) {
+    const own = this.format(k, this.own(k)).trim();
+    return `${this.format(k)}${this.isShared(k) ? `  (ホスト。自分の設定: ${own})` : ''}`;
   }
 
   /// The options that differ from their defaults, as `:set` arguments
@@ -214,21 +258,29 @@ export class Settings {
 
   /// Runs the arguments of `:set` (a string, or tokens already split, as
   /// .vimfpsrc does: there `name=a\ b` keeps its space). Returns
-  /// { lines, error, changed, same, notes }: what to print, what went
-  /// wrong, the options changed, those named that already were so, and what
-  /// else there is to say. As in Vim, an error ends it there and what came
-  /// before stays set (and saved).
+  /// { lines, error, changed, same, held, notes }: what to print, what went
+  /// wrong, the options changed, those named that already were so, those of
+  /// both that wait underneath the host's (share), and what else there is to
+  /// say. As in Vim, an error ends it there and what came before stays set
+  /// (and saved).
   command(args) {
     const lines = [];
     const changed = [];
     const same = [];
     const notes = [];
-    const out = (error) => ({ lines, error, changed: [...new Set(changed)], same: same.filter((k) => !changed.includes(k)), notes });
+    const out = (error) => ({
+      lines,
+      error,
+      changed: [...new Set(changed)],
+      same: same.filter((k) => !changed.includes(k)),
+      held: [...new Set([...changed, ...same])].filter((k) => this.isShared(k)),
+      notes,
+    });
     const tokens = Array.isArray(args) ? args : args.trim().split(/\s+/).filter(Boolean);
     if (tokens.length === 0) {
       // Like Vim: the options that differ from their defaults.
       for (const [k, o] of Object.entries(OPTIONS)) {
-        if (this.values[k] !== o.def) lines.push(this.format(k));
+        if (this.values[k] !== o.def || this.isShared(k)) lines.push(this.line(k));
       }
       if (lines.length === 0) lines.push('(すべて初期値です)');
       return out(null);
@@ -254,8 +306,7 @@ export class Settings {
 
   one(tok, lines, changed, same, notes) {
     if (tok === 'all') {
-      for (const k of Object.keys(OPTIONS)) lines.push(this.format(k));
-      lines.push(this.format('smooth'));
+      for (const k of [...Object.keys(OPTIONS), 'smooth']) lines.push(this.line(k));
       return null;
     }
     if (tok === 'all&') {
@@ -288,10 +339,10 @@ export class Settings {
     if (name === 'smooth') {
       let v;
       if (op === '?') {
-        lines.push(this.format('smooth'));
+        lines.push(this.line('smooth'));
         return null;
       } else if (op === '&') v = true;
-      else if (op === '!' || inv) v = !this.get('smooth');
+      else if (op === '!' || inv) v = !this.own('smooth');
       else if (!op) v = !neg;
       else return `E474: Invalid argument: ${tok}`;
       const left = SMOOTH_GROUP.filter((g) => this.values[g] !== v);
@@ -302,7 +353,7 @@ export class Settings {
 
     const o = OPTIONS[name];
     if (op === '?') {
-      lines.push(this.format(name));
+      lines.push(this.line(name));
       return null;
     }
     if (op === '&') {
@@ -320,7 +371,7 @@ export class Settings {
     if (neg || inv || op === '!') return `E474: Invalid argument: ${tok}`;
     if (!op) {
       // `:set sens` shows the value, as in Vim.
-      lines.push(this.format(name));
+      lines.push(this.line(name));
       return null;
     }
     let v;

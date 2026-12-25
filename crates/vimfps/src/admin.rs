@@ -6,6 +6,7 @@
 //! from the terminal `vimfps host` runs in. Players have no way to start,
 //! end or change a match.
 
+use crate::shared::Catalog;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::net::IpAddr;
@@ -207,6 +208,11 @@ pub const HELP: &str = "\
                       respawn=on|off ring=on|off tanks=on|off
                       (待機中・秒読み中はこれから始まる試合、試合中は次の試合。
                       skill を変えても、いる bot の強さはそのまま: level all で全員)
+  set theme=95 ...    全員の設定をすぐそろえる (ゲームの :set と同じ書き方。
+                      例 set fov=90 nocompass。theme& でそれぞれの設定に戻す、
+                      all& で全部。set だけで今の内容と使える名前)
+  set nouserskin      各自のスキンと :texture を使わせない (見た目も効果音も。
+                      theme をそろえている間は、これが無くても使いません)
   bots 数             bot の数をすぐ変える (0〜500。増えた bot は全体の強さ)
   bots 5:5 4:2 ...    強さごとの数ですぐそろえる (強さ 5 を 5 体、4 を 2 体、ほかは 0)
   order strong|weak|random   bot の番号の振り方 (強い順・弱い順・ランダム)
@@ -218,7 +224,8 @@ pub const HELP: &str = "\
   admins              管理ページの URL (鍵つき)
   help                この説明";
 
-/// A line typed into the host's terminal. `Ok(None)`: nothing to say.
+/// A line typed into the host's terminal, but for those that take more than
+/// the room (`status`, and `set`: see `set`). `Ok(None)`: nothing to say.
 pub fn parse_line(room: &Room, line: &str) -> Result<Option<AdminMsg>, String> {
     let line = line.trim();
     let (cmd, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
@@ -245,10 +252,6 @@ pub fn parse_line(room: &Room, line: &str) -> Result<Option<AdminMsg>, String> {
         "lobby" => AdminMsg::Lobby,
         "auto" => AdminMsg::Auto {
             on: switch(rest).ok_or("auto on か auto off で指定してください")?,
-        },
-        "set" => AdminMsg::Settings {
-            settings: parse_settings(room.next_settings(), rest)?,
-            relevel: false,
         },
         "bots" if rest.contains(':') => AdminMsg::BotMix {
             counts: parse_mix(rest)?.to_vec(),
@@ -321,7 +324,52 @@ pub fn parse_mix(text: &str) -> Result<[u32; 5], String> {
     Ok(mix)
 }
 
-fn switch(v: &str) -> Option<bool> {
+/// `set time=5 theme=95`: the rules, and the settings everyone has (words of
+/// `:set`, see shared.rs), together or apart. When a word of it is wrong,
+/// nothing changes. Without any: what is set, and what can be.
+pub fn set(room: &mut Room, options: &Catalog, text: &str) -> Result<String, String> {
+    let (rules, shared): (Vec<&str>, Vec<&str>) =
+        text.split_whitespace().partition(|w| rule(w).is_some());
+    if rules.is_empty() && shared.is_empty() {
+        return Ok(format!(
+            "ルール: {}\n全員の設定: {}\n\n\
+             ルールの項目: time= frags= bots= skill= respawn= ring= tanks=\n\
+             全員にそろえられる設定: {}\n\
+             例: set time=5 ring=off · set theme=95 fov=90 nocompass · \
+             set theme& (theme をそれぞれの設定に戻す) · set all& (全部戻す)",
+            vimfps_core::sim::rules_text(&room.next_settings()),
+            crate::shared::text(room.shared()),
+            options.names(),
+        ));
+    }
+    let all = options.apply(room.shared(), &shared.join(" "))?;
+    let mut said = Vec::new();
+    if !rules.is_empty() {
+        let s = parse_settings(room.next_settings(), &rules.join(" "))?;
+        said.push(room.admin_settings(s, false)?);
+    }
+    if !shared.is_empty() {
+        said.push(format!("全員の設定: {}", crate::shared::text(&all)));
+        room.share(all);
+    }
+    Ok(said.join(" · "))
+}
+
+/// The rule a word of `set` is about, by any of its names (`time=5`).
+pub fn rule(word: &str) -> Option<&'static str> {
+    Some(match word.split('=').next()? {
+        "time" | "time-limit" => "time",
+        "frags" | "frag-limit" | "kills" => "frags",
+        "bots" => "bots",
+        "skill" | "bot-skill" => "skill",
+        "respawn" => "respawn",
+        "ring" => "ring",
+        "tanks" => "tanks",
+        _ => return None,
+    })
+}
+
+pub fn switch(v: &str) -> Option<bool> {
     match v.to_ascii_lowercase().as_str() {
         "on" | "yes" | "true" | "1" => Some(true),
         "off" | "no" | "false" | "0" => Some(false),
@@ -331,26 +379,20 @@ fn switch(v: &str) -> Option<bool> {
 
 /// `time=10 frags=25 ...` on top of `base`.
 pub fn parse_settings(mut s: MatchSettings, text: &str) -> Result<MatchSettings, String> {
-    if text.trim().is_empty() {
-        return Err(
-            "set time=分 frags=キル数 bots=数 skill=1〜5 respawn=on|off ring=on|off tanks=on|off"
-                .into(),
-        );
-    }
     for word in text.split_whitespace() {
         let (k, v) = word
             .split_once('=')
             .ok_or_else(|| format!("{word}: 項目=値 で書いてください"))?;
         let num = || format!("{k}={v}: 数で書いてください");
         let flag = || format!("{k}={v}: on か off で書いてください");
-        match k {
-            "time" | "time-limit" => s.time_limit = v.parse().map_err(|_| num())?,
-            "frags" | "frag-limit" | "kills" => s.frag_limit = v.parse().map_err(|_| num())?,
-            "bots" => s.bots = v.parse().map_err(|_| num())?,
-            "skill" | "bot-skill" => s.bot_skill = v.parse().map_err(|_| num())?,
-            "respawn" => s.respawn = switch(v).ok_or_else(flag)?,
-            "ring" => s.ring = switch(v).ok_or_else(flag)?,
-            "tanks" => s.tanks = switch(v).ok_or_else(flag)?,
+        match rule(k) {
+            Some("time") => s.time_limit = v.parse().map_err(|_| num())?,
+            Some("frags") => s.frag_limit = v.parse().map_err(|_| num())?,
+            Some("bots") => s.bots = v.parse().map_err(|_| num())?,
+            Some("skill") => s.bot_skill = v.parse().map_err(|_| num())?,
+            Some("respawn") => s.respawn = switch(v).ok_or_else(flag)?,
+            Some("ring") => s.ring = switch(v).ok_or_else(flag)?,
+            Some("tanks") => s.tanks = switch(v).ok_or_else(flag)?,
             _ => return Err(format!("{k}: そういう項目はありません")),
         }
     }
@@ -390,6 +432,9 @@ pub fn status(st: &AdminState) -> String {
     out.push_str(&format!("この試合: {}\n", rules(&st.settings)));
     if st.next != st.settings {
         out.push_str(&format!("次の試合: {}\n", rules(&st.next)));
+    }
+    if !st.shared.is_empty() {
+        out.push_str(&format!("全員の設定: {}\n", st.shared.join(" ")));
     }
     if st.bot_mix.iter().any(|n| *n > 0) {
         out.push_str(&format!(
@@ -531,15 +576,6 @@ mod tests {
         );
         assert!(parse_line(&room, "kick nobody").is_err());
         assert!(parse_line(&room, "dance").is_err());
-        let Some(AdminMsg::Settings { settings, .. }) =
-            parse_line(&room, "set time=3 bots=4 respawn=off").unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(settings.time_limit, 3.0);
-        assert_eq!(settings.bots, 4);
-        assert!(!settings.respawn);
-        assert!(parse_line(&room, "set time=abc").is_err());
         assert_eq!(
             parse_line(&room, "bots 3").unwrap(),
             Some(AdminMsg::Bots { n: 3 })
@@ -603,6 +639,66 @@ mod tests {
         let st = room.admin_state();
         assert_eq!(st.phase, Phase::Live);
         assert!(status(&st).contains("alice"));
+    }
+
+    #[test]
+    fn set_takes_the_rules_and_the_settings_of_everyone() {
+        let mut room = Room::new(Config {
+            seed: 3,
+            managed: true,
+            ..Default::default()
+        });
+        let options = Catalog::embedded();
+        let mut run = |text: &str| {
+            let r = set(&mut room, &options, text);
+            (r, room.next_settings(), room.shared().join(" "))
+        };
+        let (r, rules, shared) = run("time=3 bots=4 respawn=off");
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(
+            (rules.time_limit, rules.bots, rules.respawn),
+            (3.0, 4, false)
+        );
+        assert_eq!(shared, "");
+        // Settings alone: the rules are not touched (or announced).
+        let (r, rules, shared) = run("theme=95 nocompass");
+        assert_eq!(r.unwrap(), "全員の設定: theme=95 nocompass");
+        assert_eq!(rules.time_limit, 3.0);
+        assert_eq!(shared, "theme=95 nocompass");
+        // Both.
+        let (r, rules, shared) = run("theme=gta6 time=5 fov=90");
+        let said = r.unwrap();
+        assert!(
+            said.contains("5 分") && said.contains("theme=gta6"),
+            "{said}"
+        );
+        assert_eq!(rules.time_limit, 5.0);
+        assert_eq!(shared, "theme=gta6 fov=90 nocompass");
+        // One wrong word: nothing of the line.
+        for bad in [
+            "time=7 theme=98",
+            "theme=xp time=abc",
+            "time=0 theme=xp",
+            "time",
+        ] {
+            let (r, rules, shared) = run(bad);
+            assert!(r.is_err(), "{bad}: {r:?}");
+            assert_eq!(rules.time_limit, 5.0, "{bad}");
+            assert_eq!(shared, "theme=gta6 fov=90 nocompass", "{bad}");
+        }
+        // Nothing to set: what is and what can be.
+        let (r, ..) = run("");
+        let text = r.unwrap();
+        for part in ["5 分", "theme=gta6 fov=90", "worldtheme", "set theme&"] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        let (r, _, shared) = run("all&");
+        assert!(r.unwrap().contains("それぞれ"));
+        assert_eq!(shared, "");
+        // (`status` says it when there is something.)
+        assert!(!status(&room.admin_state()).contains("全員の設定"));
+        room.share(vec!["theme=95".into()]);
+        assert!(status(&room.admin_state()).contains("全員の設定: theme=95"));
     }
 
     #[test]

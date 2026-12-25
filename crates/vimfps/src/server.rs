@@ -4,6 +4,7 @@
 //! and runs one `Room` in a task at 60 Hz. Lines typed into the terminal are
 //! admin commands (`help`).
 
+use crate::shared::Catalog;
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
@@ -75,6 +76,11 @@ pub struct HostArgs {
     /// 参加者全員に配るスキン: skin.json のあるフォルダー (テクスチャ・効果音・UI の色)
     #[arg(long, value_name = "DIR")]
     pub skin: Option<std::path::PathBuf>,
+    /// 参加者全員の設定をそろえる: ゲームの :set と同じ書き方で、
+    /// --set theme=95 fov=90 nocompass のようにいくつでも。このホストのページか試合に
+    /// いる間だけで、各自の設定は変わりません。起動した後は管理コマンドの set で変えられます
+    #[arg(long, value_name = "設定", num_args = 1..)]
+    pub set: Vec<String>,
     /// 設定ファイル (既定: ~/.vimfpsrc)。host の行をオプションとして読む
     #[arg(long, value_name = "PATH")]
     pub config: Option<std::path::PathBuf>,
@@ -125,6 +131,7 @@ impl Default for HostArgs {
             no_network_check: false,
             web: crate::webclient::DEFAULT_WEB.into(),
             skin: None,
+            set: Vec::new(),
             config: None,
             no_config: false,
             admin: Vec::new(),
@@ -237,7 +244,7 @@ async fn host(args: HostArgs) -> i32 {
             .unwrap_or(1)
             % 100_000
     });
-    let cfg = Config {
+    let mut cfg = Config {
         seed,
         time_limit: (args.time_limit * 60.0).max(30.0),
         frag_limit: args.frag_limit.max(1),
@@ -251,6 +258,7 @@ async fn host(args: HostArgs) -> i32 {
         ring: !args.no_ring,
         tanks: !args.no_tanks,
         managed: !args.autostart,
+        shared: Vec::new(),
     };
     let admins = match crate::admin::parse_admins(&args.admin) {
         Ok(a) => a,
@@ -318,11 +326,18 @@ async fn host(args: HostArgs) -> i32 {
         .unwrap_or_else(|_| crate::webclient::Files::embedded());
     let web_label = files.label.clone();
     let web: crate::webclient::Shared = Arc::new(std::sync::RwLock::new(Arc::new(files)));
+    cfg.shared = match Catalog::of(&web).apply(&[], &args.set.join(" ")) {
+        Ok(set) => set,
+        Err(e) => {
+            eprintln!("error: --set {e}");
+            return 1;
+        }
+    };
     crate::webclient::spawn_refresh(args.web.clone(), web.clone());
     let gate = Arc::new(crate::admin::Gate::new(admins));
     let status: Status = Arc::new(std::sync::RwLock::new(Arc::from("{}")));
     let state = AppState {
-        web,
+        web: web.clone(),
         events: ev_tx.clone(),
         info: Arc::new(info),
         tunnel: args.tunnel,
@@ -333,7 +348,7 @@ async fn host(args: HostArgs) -> i32 {
         status: status.clone(),
     };
     let server_name = args.name.clone();
-    tokio::spawn(game_loop(cfg.clone(), ev_rx, server_name, status));
+    tokio::spawn(game_loop(cfg.clone(), ev_rx, server_name, status, web));
 
     let app = Router::new()
         .route("/ws", get(ws_handler))
@@ -412,6 +427,12 @@ async fn host(args: HostArgs) -> i32 {
     println!("  Web クライアント: {web_label}");
     if let Some((root, name)) = &skin {
         println!("  スキン:   {name} ({})", root.display());
+    }
+    if !cfg.shared.is_empty() {
+        println!(
+            "  全員の設定: {} (参加者がこのホストのページか試合にいる間だけ。set で変えられます)",
+            crate::shared::text(&cfg.shared)
+        );
     }
     if cfg.managed {
         println!(
@@ -548,17 +569,22 @@ pub fn url_encode(s: &str) -> String {
         .collect()
 }
 
+/// What the host is. This and the skin may be read by other pages too: from
+/// there (`:connect`) players find the host's skin.
 async fn server_info(State(st): State<AppState>) -> Response {
     (
-        [(header::CACHE_CONTROL, "no-store")],
-        [(header::CONTENT_TYPE, "application/json")],
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::CONTENT_TYPE, "application/json"),
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+        ],
         st.info.to_string(),
     )
         .into_response()
 }
 
-/// The match's phase, for pages practising offline (they join when the
-/// admin starts a match).
+/// The match's phase, and what is set for everyone, for the host's own page
+/// when it is not in the match: on the title or practising offline.
 async fn match_status(State(st): State<AppState>) -> Response {
     let body = st.status.read().map(|s| s.to_string()).unwrap_or_default();
     (
@@ -605,6 +631,7 @@ async fn skin_file(
         [
             (header::CONTENT_TYPE, mime),
             (header::CACHE_CONTROL, "no-cache".into()),
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".into()),
         ],
         data,
     )
@@ -890,11 +917,17 @@ fn run_line(
     room: &mut Room,
     clients: &mut HashMap<ClientId, mpsc::Sender<Arc<str>>>,
     pings: &mut HashMap<ClientId, f32>,
+    web: &crate::webclient::Shared,
     who: &str,
     line: &str,
 ) -> Result<String, String> {
-    if matches!(line.trim(), "status" | "s") {
-        return Ok(crate::admin::status(&admin_state(room, pings)));
+    match line.split_whitespace().next() {
+        Some("status" | "s") => return Ok(crate::admin::status(&admin_state(room, pings))),
+        Some(set @ ("set" | "se")) => {
+            let words = line.trim_start().trim_start_matches(set);
+            return crate::admin::set(room, &Catalog::of(web), words);
+        }
+        _ => {}
     }
     match crate::admin::parse_line(room, line)? {
         None => Ok(String::new()),
@@ -914,6 +947,7 @@ async fn game_loop(
     mut events: mpsc::Receiver<Event>,
     server_name: String,
     status: Status,
+    web: crate::webclient::Shared,
 ) {
     let mut room = Room::new(cfg);
     let mut clients: HashMap<ClientId, mpsc::Sender<Arc<str>>> = HashMap::new();
@@ -977,7 +1011,7 @@ async fn game_loop(
                         let Some(name) = admins.get(&aid).map(|a| a.name.clone()) else { continue };
                         let r = match msg {
                             // A `:` line from the page: the terminal's commands.
-                            AdminMsg::Command { line } => run_line(&mut room, &mut clients, &mut pings, &name, &line),
+                            AdminMsg::Command { line } => run_line(&mut room, &mut clients, &mut pings, &web, &name, &line),
                             msg => {
                                 let (r, effect) = crate::admin::apply(&mut room, &name, msg);
                                 if let crate::admin::Effect::Kick(id) = effect {
@@ -996,7 +1030,7 @@ async fn game_loop(
                         }
                     }
                     Event::Terminal { line, reply } => {
-                        let text = match run_line(&mut room, &mut clients, &mut pings, "ホスト", &line) {
+                        let text = match run_line(&mut room, &mut clients, &mut pings, &web, "ホスト", &line) {
                             Ok(t) => t,
                             Err(t) => format!("できません: {t}"),
                         };

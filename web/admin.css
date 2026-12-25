@@ -170,6 +170,8 @@ body[data-phase="countdown"] #phase-clock { color: #b36b00; }
 .listview.plain li::before { content: none; }
 .listview li .val { margin-left: auto; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .listview li .val a { cursor: pointer; padding: 0 4px; color: inherit; text-decoration: none; }
+.listview.plain li.long { white-space: nowrap; }
+.listview li.long .val { white-space: normal; text-align: right; }
 .listview li.disabled { cursor: default; }
 .listview li.danger:not(.disabled) { color: #a00; }
 .listview li.sel.danger:not(.disabled) { color: #fff; }

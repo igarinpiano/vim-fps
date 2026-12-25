@@ -121,7 +121,7 @@ test('an error ends :set there; what came before stays, and is kept', () => {
 
 test('what is already so is told apart from what changed', () => {
   const s = new Settings(null);
-  assert.deepEqual(s.command('fov=80'), { lines: [], error: null, changed: [], same: ['fov'], notes: [] });
+  assert.deepEqual(s.command('fov=80'), { lines: [], error: null, changed: [], same: ['fov'], held: [], notes: [] });
   const r = s.command('fov=90 volume=70 nocompass');
   assert.deepEqual([r.changed, r.same], [['fov', 'compass'], ['volume']]);
   assert.deepEqual(s.command('smooth').same, ['smooth']);

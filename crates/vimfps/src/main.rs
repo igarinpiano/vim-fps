@@ -10,6 +10,7 @@ mod firewall;
 mod flow;
 mod rc;
 mod server;
+mod shared;
 mod tunnel;
 mod uninstall;
 mod update;
@@ -34,7 +35,7 @@ enum Cmd {
     /// サーバーを立てる (LAN、--tunnel で Cloudflare Quick Tunnel も)。
     /// ~/.vimfpsrc の host の行も読みます (コマンドラインのほうが優先)
     #[command(args_override_self = true)]
-    Host(server::HostArgs),
+    Host(Box<server::HostArgs>),
     /// 設定ファイル (~/.vimfpsrc) の場所と、host が読む内容を表示する (--init でひな形を作る)
     Config(rc::ConfigArgs),
     /// 最新版に更新する (GitHub Releases から)
@@ -57,7 +58,7 @@ fn main() {
         Some(Cmd::Config(a)) => rc::run(&a),
         Some(Cmd::Update(a)) => update::run(&a),
         Some(Cmd::Uninstall(a)) => uninstall::run(&a),
-        Some(Cmd::Host(a)) => server::run(a),
+        Some(Cmd::Host(a)) => server::run(*a),
         // No subcommand (e.g. double-clicked): host with the defaults.
         None => server::run(server::HostArgs::default()),
     };
