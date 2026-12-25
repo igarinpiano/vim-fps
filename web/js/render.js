@@ -4,8 +4,26 @@
 import * as THREE from '../vendor/three.module.min.js';
 import { PERSPECTIVE_MAX, isFisheye, lensStrength, lensScale, maxAngle } from './lens.js';
 import { cardboardGun } from './cardboard.js';
+import { Post } from './post.js';
 
-const COLORS = {
+/// How the world looks. A theme (themes.js: `world`) goes over these, item
+/// by item.
+export const PLAIN = {
+  // The haze far away; the sky too, unless it has a colour of its own.
+  fog: 0x8ec5f5,
+  sky: null,
+  // Light from the sky and off the ground: [sky, ground, strength], and
+  // the sun: [colour, strength, x, y, z].
+  hemi: [0xdff0ff, 0x6b8a4a, 1.6],
+  sun: [0xffffff, 1.6, 60, 100, 30],
+  // The ground by height, and beyond the fence. `checker`: how bright
+  // every other square of it is.
+  low: 0x5e9b3e,
+  mid: 0x7fb24f,
+  high: 0xb6b27a,
+  outer: 0x5f9a40,
+  checker: 0.95,
+  // The solids, tree crowns (`crown`: their shape), tanks.
   wall: 0xd9d0b8,
   roof: 0x9a5a3a,
   rock: 0x8b8d90,
@@ -13,7 +31,48 @@ const COLORS = {
   crate: 0x9c7240,
   trunk: 0x6b4a2b,
   fence: 0x6f7a80,
+  leaves: 0x2f7a35,
+  crown: 'cone',
+  tank: 0x5b6b3a,
+  // Each building in one of these instead of `wall` / `roof`.
+  tints: null,
+  roofTints: null,
+  // Everybody in one colour (looks without colours); null: each their own.
+  player: null,
+  head: 'ball',
+  // The ring's wall, bullets, shells, explosions.
+  ring: 0xff5a2a,
+  ringOpacity: 0.3,
+  tracer: 0xfff2a8,
+  shell: 0xffb040,
+  explosion: 0xffa040,
+  // What is written over things (see LABELS), the marks over enemies.
+  labels: null,
+  marks: { seen: 0xff3030, spotted: 0xffd400 },
+  // What is done to the finished picture (post.js), or null.
+  post: null,
 };
+
+/// The solids by kind (one with another name is drawn as a wall).
+const KINDS = ['wall', 'roof', 'rock', 'cover', 'crate', 'trunk', 'fence'];
+
+/// Name plates, health bars, the words on pickups and signs.
+export const LABELS = {
+  font: 'system-ui, sans-serif',
+  text: '#fff',
+  paper: 'rgba(0,0,0,0.5)',
+  // A line around the plate, or null.
+  edge: null,
+  bar: { back: 'rgba(0,0,0,0.65)', empty: '#3a3a3a', high: '#45d14a', mid: '#f2c230', low: '#f04030' },
+  damage: '#ffffff',
+  head: '#ff4040',
+  // An outline around damage numbers, or null.
+  damageEdge: null,
+};
+
+/// Labels are on a layer of their own: over a processed picture (post.js)
+/// they are drawn last, as they are, so that they can be read.
+const LABEL_LAYER = 1;
 
 /// Surfaces a user texture can go on (textures.js): the solids by kind,
 /// the ground, tree crowns, tanks. (`sky` is the scene's background.)
@@ -46,8 +105,6 @@ function worldUv(mat, flat) {
   mat.customProgramCacheKey = () => (flat ? 'world-uv-flat' : 'world-uv-box');
   return mat;
 }
-
-const TANK_COLOR = 0x5b6b3a;
 
 const PICKUP_STYLE = {
   ar: [0x2f6fd6, 'AR'],
@@ -121,24 +178,58 @@ function playerColor(id) {
   return new THREE.Color().setHSL(hues[id % hues.length], 0.65, 0.5);
 }
 
-function labelSprite(text, color = '#ffffff', bg = 'rgba(0,0,0,0.45)', scale = 1) {
+/// A label's material. Over a processed picture the canvas has no depth of
+/// the world to go by: the label looks it up in the small picture's. `over`:
+/// in front of everything.
+const behind = { depth: { value: null }, box: { value: new THREE.Vector4() }, on: { value: 0 } };
+function labelMaterial(tex, over = false) {
+  const mat = new THREE.SpriteMaterial({ map: tex, depthTest: !over, transparent: true, fog: false });
+  if (over) return mat;
+  mat.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, { behindDepth: behind.depth, behindBox: behind.box, behindOn: behind.on });
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', '#include <common>\nuniform sampler2D behindDepth;\nuniform vec4 behindBox;\nuniform float behindOn;')
+      .replace(
+        '#include <clipping_planes_fragment>',
+        `#include <clipping_planes_fragment>
+if ( behindOn > 0.5 && gl_FragCoord.z > texture2D( behindDepth, gl_FragCoord.xy * behindBox.xy + behindBox.zw ).x ) discard;`,
+      );
+  };
+  mat.customProgramCacheKey = () => 'label';
+  return mat;
+}
+
+function labelSprite(text, style, { color = style.text, paper = style.paper, edge = null, scale = 1, over = false } = {}) {
   const c = document.createElement('canvas');
   const ctx = c.getContext('2d');
-  const font = '28px system-ui, sans-serif';
+  const font = `28px ${style.font}`;
   ctx.font = font;
   const w = Math.ceil(ctx.measureText(text).width) + 16;
   c.width = w;
   c.height = 40;
   ctx.font = font;
-  ctx.fillStyle = bg;
-  ctx.fillRect(0, 0, w, 40);
-  ctx.fillStyle = color;
+  if (paper) {
+    ctx.fillStyle = paper;
+    ctx.fillRect(0, 0, w, 40);
+    if (style.edge) {
+      ctx.strokeStyle = style.edge;
+      ctx.lineWidth = 3;
+      ctx.strokeRect(1.5, 1.5, w - 3, 37);
+    }
+  }
   ctx.textBaseline = 'middle';
+  if (edge) {
+    ctx.strokeStyle = edge;
+    ctx.lineWidth = 6;
+    ctx.lineJoin = 'round';
+    ctx.strokeText(text, 8, 21);
+  }
+  ctx.fillStyle = color;
   ctx.fillText(text, 8, 21);
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
-  const mat = new THREE.SpriteMaterial({ map: tex, depthTest: true, transparent: true, fog: false });
-  const s = new THREE.Sprite(mat);
+  const s = new THREE.Sprite(labelMaterial(tex, over));
+  s.layers.set(LABEL_LAYER);
   s.scale.set((w / 40) * 0.45 * scale, 0.45 * scale, 1);
   return s;
 }
@@ -151,27 +242,33 @@ function makePlate() {
   c.height = 76;
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
-  const mat = new THREE.SpriteMaterial({ map: tex, depthTest: true, transparent: true, fog: false });
-  const s = new THREE.Sprite(mat);
+  const s = new THREE.Sprite(labelMaterial(tex));
+  s.layers.set(LABEL_LAYER);
   s.userData = { canvas: c, tex, key: null };
   s.scale.set(2.5, (2.5 * 76) / 256, 1);
   return s;
 }
 
-function drawPlate(s, name, hp, showName, showHp) {
+function drawPlate(s, name, hp, showName, showHp, style) {
   const bar = showHp && hp != null;
   const key = `${showName ? name : ''}|${bar ? Math.round(hp) : ''}`;
-  if (s.userData.key === key) return;
+  if (s.userData.key === key && s.userData.style === style) return;
   s.userData.key = key;
+  s.userData.style = style;
   const c = s.userData.canvas;
   const g = c.getContext('2d');
   g.clearRect(0, 0, c.width, c.height);
   if (showName) {
-    g.font = '600 26px system-ui, sans-serif';
+    g.font = `600 26px ${style.font}`;
     const w = Math.min(c.width - 4, Math.ceil(g.measureText(name).width) + 16);
-    g.fillStyle = 'rgba(0,0,0,0.5)';
+    g.fillStyle = style.paper;
     g.fillRect((c.width - w) / 2, 2, w, 34);
-    g.fillStyle = '#fff';
+    if (style.edge) {
+      g.strokeStyle = style.edge;
+      g.lineWidth = 3;
+      g.strokeRect((c.width - w) / 2 + 1.5, 3.5, w - 3, 31);
+    }
+    g.fillStyle = style.text;
     g.textAlign = 'center';
     g.textBaseline = 'middle';
     g.fillText(name, c.width / 2, 20, c.width - 12);
@@ -181,23 +278,28 @@ function drawPlate(s, name, hp, showName, showHp) {
     const x = 28;
     const y = 46;
     const w = c.width - 56;
-    g.fillStyle = 'rgba(0,0,0,0.65)';
+    g.fillStyle = style.bar.back;
     g.fillRect(x - 3, y - 3, w + 6, 22);
-    g.fillStyle = '#3a3a3a';
+    g.fillStyle = style.bar.empty;
     g.fillRect(x, y, w, 16);
-    g.fillStyle = v > 0.6 ? '#45d14a' : v > 0.3 ? '#f2c230' : '#f04030';
+    g.fillStyle = v > 0.6 ? style.bar.high : v > 0.3 ? style.bar.mid : style.bar.low;
     g.fillRect(x, y, w * v, 16);
   }
   s.visible = showName || bar;
   s.userData.tex.needsUpdate = true;
 }
 
-function makeMarker() {
+/// The triangle over an enemy: white, to be tinted, in a black line, or in
+/// two colours of a look.
+const triangles = new Map();
+function triangle(fill, line) {
+  const key = `${fill} ${line}`;
+  if (triangles.has(key)) return triangles.get(key);
   const c = document.createElement('canvas');
   c.width = c.height = 32;
   const g = c.getContext('2d');
-  g.fillStyle = '#ffffff';
-  g.strokeStyle = '#000000';
+  g.fillStyle = fill;
+  g.strokeStyle = line;
   g.lineWidth = 3;
   g.beginPath();
   g.moveTo(4, 6);
@@ -207,12 +309,116 @@ function makeMarker() {
   g.stroke();
   g.fill();
   const tex = new THREE.CanvasTexture(c);
-  const mat = new THREE.SpriteMaterial({ map: tex, depthTest: false, transparent: true, sizeAttenuation: false, fog: false });
+  triangles.set(key, tex);
+  return tex;
+}
+
+function makeMarker() {
+  const mat = new THREE.SpriteMaterial({ map: triangle('#ffffff', '#000000'), depthTest: false, transparent: true, sizeAttenuation: false, fog: false });
   const s = new THREE.Sprite(mat);
   s.scale.set(0.035, 0.035, 1);
   s.renderOrder = 10;
+  s.layers.set(LABEL_LAYER);
   return s;
 }
+
+/// mark: a colour, or [fill, line].
+function paintMarker(s, mark) {
+  const two = Array.isArray(mark);
+  s.material.map = two ? triangle(...mark) : triangle('#ffffff', '#000000');
+  s.material.color.setHex(two ? 0xffffff : mark);
+}
+
+/// Boxes, triangles and the like as one geometry: [{ geo, at: [x, y, z],
+/// uv: [across, up] (how often a texture repeats on it) }].
+function joined(parts) {
+  const pos = [];
+  const nor = [];
+  const uv = [];
+  for (const { geo, at = [0, 0, 0], uv: k = [1, 1] } of parts) {
+    const g = geo.index ? geo.toNonIndexed() : geo;
+    const p = g.attributes.position;
+    for (let i = 0; i < p.count; i++) {
+      pos.push(p.getX(i) + at[0], p.getY(i) + at[1], p.getZ(i) + at[2]);
+      nor.push(g.attributes.normal.getX(i), g.attributes.normal.getY(i), g.attributes.normal.getZ(i));
+      uv.push(g.attributes.uv.getX(i) * k[0], g.attributes.uv.getY(i) * k[1]);
+    }
+  }
+  const out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  out.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
+  out.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  return out;
+}
+
+/// Tree crowns, all one metre high and one in radius (each tree stretches
+/// its own: 5 m high, 1.8 to 3 m in radius, from 2 or 3 m over the ground).
+export const CROWNS = {
+  cone: () => new THREE.ConeGeometry(1, 1, 7),
+  // A round, leafy tree.
+  ball: () => {
+    const geo = new THREE.IcosahedronGeometry(1, 1);
+    geo.scale(1, 0.5, 1);
+    geo.computeVertexNormals();
+    return geo;
+  },
+  // Blocks: a wide layer and a narrower one on top of it.
+  box: () =>
+    joined([
+      { geo: new THREE.BoxGeometry(1.8, 0.6, 1.8), at: [0, -0.2, 0], uv: [1, 0.66] },
+      { geo: new THREE.BoxGeometry(1.1, 0.4, 1.1), at: [0, 0.3, 0], uv: [0.6, 0.45] },
+    ]),
+  // A palm: fronds arching out from the top of the trunk (which stands
+  // about 7 m high), a stub of green below them.
+  palm: () => {
+    const TOP = 0.4;
+    const FRONDS = 9;
+    const JOINTS = 6;
+    const pos = [];
+    const uv = [];
+    const tri = (...p) => {
+      for (const q of p) {
+        pos.push(...q);
+        uv.push(0, 0);
+      }
+    };
+    for (let f = 0; f < FRONDS; f++) {
+      const a = (f / FRONDS) * Math.PI * 2 + (f % 3) * 0.13;
+      const long = 1.12 - (f % 3) * 0.14;
+      const lift = 0.11 - (f % 2) * 0.05;
+      // Along the frond: how far out, how high; its two sides hang down
+      // from the rib.
+      const at = (t, side) => {
+        const out = long * t;
+        const wide = 0.2 * Math.sin(Math.PI * Math.min(1, 0.12 + t * 0.88)) * side;
+        const y = TOP + lift * Math.sin(Math.min(1, t * 2) * Math.PI * 0.5) - 0.42 * t * t * t - 0.1 * t - Math.abs(side) * 0.035;
+        return [Math.cos(a) * out - Math.sin(a) * wide, y, Math.sin(a) * out + Math.cos(a) * wide];
+      };
+      for (let j = 0; j < JOINTS; j++) {
+        const t0 = j / JOINTS;
+        const t1 = (j + 1) / JOINTS;
+        for (const side of [-1, 1]) {
+          tri(at(t0, 0), at(t1, 0), at(t0, side));
+          tri(at(t1, 0), at(t1, side), at(t0, side));
+        }
+      }
+    }
+    const leaf = new THREE.BufferGeometry();
+    leaf.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    leaf.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+    leaf.computeVertexNormals();
+    // (As wide as the trunk for a crown 2.4 m in radius.)
+    return joined([{ geo: leaf }, { geo: new THREE.CylinderGeometry(0.09, 0.17, 0.24, 6), at: [0, TOP - 0.1, 0] }]);
+  },
+};
+
+/// Whether a camera draws the labels along with the world.
+function showLabels(camera, on) {
+  camera.layers.set(0);
+  if (on) camera.layers.enable(LABEL_LAYER);
+}
+
+const UP = new THREE.Vector3(0, 1, 0);
 
 /// The directions of the cube's faces, in the order of CubeCamera's
 /// cameras (and of the faces of its render target): +x −x +y −y +z −z.
@@ -231,8 +437,7 @@ export class Renderer {
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
     this.renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x8ec5f5);
-    this.scene.fog = new THREE.Fog(0x8ec5f5, 70, 230);
+    this.scene.fog = new THREE.Fog(PLAIN.fog, 70, 230);
     this.camera = new THREE.PerspectiveCamera(80, 1, 0.05, 600);
     this.camera.rotation.order = 'YXZ';
     this.scene.add(this.camera);
@@ -241,54 +446,112 @@ export class Renderer {
     this.insetCamera.rotation.order = 'YXZ';
     // In the scene, so the gun it carries for an inset view is drawn.
     this.scene.add(this.insetCamera);
-    this.scene.add(new THREE.HemisphereLight(0xdff0ff, 0x6b8a4a, 1.6));
-    const sun = new THREE.DirectionalLight(0xffffff, 1.6);
-    sun.position.set(60, 100, 30);
-    this.scene.add(sun);
+    this.hemi = new THREE.HemisphereLight();
+    this.sun = new THREE.DirectionalLight();
+    this.scene.add(this.hemi, this.sun);
     this.mapGroup = new THREE.Group();
     this.scene.add(this.mapGroup);
     this.players = new Map();
     this.pickups = new Map();
+    // ... and the list they were made from (setPickups).
+    this.lying = [];
     this.grenades = new Map();
     this.tanks = new Map();
     this.effects = [];
-    this.sky = this.scene.background;
-    // Materials a texture can go on, and the textures set (slot -> {tex, size}).
+    // The map on the field, and the meshes whose instances have colours of
+    // their own (houses), with those colours.
+    this.map = null;
+    this.tinted = [];
+    // Materials a texture can go on, and the textures set (slot -> {tex,
+    // size, tint}). Their colours come with the look (setLook).
     this.mats = {};
     this.textures = new Map();
     for (const kind of TILED) {
       const flat = kind === 'ground';
-      this.mats[kind] = worldUv(new THREE.MeshLambertMaterial(flat ? { vertexColors: true } : { color: COLORS[kind] }), flat);
+      this.mats[kind] = worldUv(new THREE.MeshLambertMaterial({ vertexColors: flat }), flat);
     }
-    this.mats.leaves = new THREE.MeshLambertMaterial({ color: 0x2f7a35 });
-    this.mats.tank = new THREE.MeshLambertMaterial({ color: TANK_COLOR });
+    this.mats.leaves = new THREE.MeshLambertMaterial();
+    this.mats.tank = new THREE.MeshLambertMaterial();
     // The ring: a wall of light around the circle.
     this.ring = new THREE.Mesh(
       new THREE.CylinderGeometry(1, 1, 1, 128, 1, true),
-      new THREE.MeshBasicMaterial({ color: 0xff5a2a, transparent: true, opacity: 0.3, side: THREE.DoubleSide, depthWrite: false, fog: false }),
+      new THREE.MeshBasicMaterial({ transparent: true, side: THREE.DoubleSide, depthWrite: false, fog: false }),
     );
     this.ring.visible = false;
     this.ring.renderOrder = 5;
     this.scene.add(this.ring);
     this.buildViewmodel();
-    this.resize();
+    this.setLook(null);
     window.addEventListener('resize', () => this.resize());
   }
 
   resize() {
-    const w = window.innerWidth;
-    const h = window.innerHeight;
+    // (Setting the size empties the canvas.)
+    this.stale = true;
+    const el = this.renderer.domElement;
+    const w = this.exact ? Math.max(1, el.clientWidth) : window.innerWidth;
+    const h = this.exact ? Math.max(1, el.clientHeight) : window.innerHeight;
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
   }
 
-  clear() {
+  /// How the world looks: a theme's `world` (themes.js) over PLAIN, or null
+  /// for PLAIN alone. `exact`: the canvas is drawn at the size it is shown
+  /// at (otherwise at the window's, as it always was).
+  setLook(world, exact = false) {
+    if (this.look && this.world === world && this.exact === exact) return;
+    this.world = world;
+    this.exact = exact;
+    const look = { ...PLAIN, ...(world || {}) };
+    look.labels = { ...LABELS, ...(look.labels || {}) };
+    look.labels.bar = { ...LABELS.bar, ...(look.labels.bar || {}) };
+    this.look = look;
+    this.scene.fog.color.setHex(look.fog);
+    this.sky = new THREE.Color(look.sky ?? look.fog);
+    this.hemi.color.setHex(look.hemi[0]);
+    this.hemi.groundColor.setHex(look.hemi[1]);
+    this.hemi.intensity = look.hemi[2];
+    this.sun.color.setHex(look.sun[0]);
+    this.sun.intensity = look.sun[1];
+    this.sun.position.set(look.sun[2], look.sun[3], look.sun[4]);
+    this.ring.material.color.setHex(look.ring);
+    this.ring.material.opacity = look.ringOpacity;
+    this.mats.leaves.side = look.crown === 'palm' ? THREE.DoubleSide : THREE.FrontSide;
+    for (const slot of [...Object.keys(this.mats), 'sky']) this.applyTexture(slot);
+    if (this.post) this.post.dispose();
+    this.post = look.post ? new Post(this.renderer, look.post) : null;
+    for (const [id, p] of this.players) this.dress(id, p);
+    // What has words on it is made again (name plates see to it themselves).
+    for (const p of this.pickups.values()) this.scene.remove(p);
+    this.pickups.clear();
+    this.setPickups(this.lying);
+    if (this.map) this.buildField(this.map);
+    this.resize();
+  }
+
+  /// Takes the field away.
+  dropField() {
+    for (const o of this.mapGroup.children) {
+      // (Sprites share one geometry between them.)
+      if (o.isSprite) {
+        o.material.map.dispose();
+        o.material.dispose();
+      } else o.geometry.dispose();
+      if (o.isInstancedMesh) o.dispose();
+    }
     this.mapGroup.clear();
+    this.tinted = [];
+  }
+
+  clear() {
+    this.dropField();
+    this.map = null;
     for (const p of this.players.values()) this.scene.remove(p.group);
     this.players.clear();
     for (const p of this.pickups.values()) this.scene.remove(p);
     this.pickups.clear();
+    this.lying = [];
     for (const g of this.grenades.values()) this.scene.remove(g);
     this.grenades.clear();
     for (const t of this.tanks.values()) this.scene.remove(t.group);
@@ -300,10 +563,17 @@ export class Renderer {
 
   buildMap(map) {
     this.clear();
+    this.map = map;
+    this.buildField(map);
+  }
+
+  buildField(map) {
+    this.dropField();
+    const look = this.look;
     // Outside the fence: flat ground, as a frame around the field only. (One
     // plane under everything showed through wherever the field dips below
     // it, down to -2.5 m: over the feet, and in deep dips over the eyes.)
-    const outerMat = new THREE.MeshLambertMaterial({ color: 0x5f9a40 });
+    const outerMat = new THREE.MeshLambertMaterial({ color: look.outer });
     const inner = map.half;
     const outerHalf = map.half + 200;
     const band = outerHalf - inner;
@@ -326,9 +596,9 @@ export class Renderer {
     geo.rotateX(-Math.PI / 2);
     const pos = geo.attributes.position;
     const colors = new Float32Array(pos.count * 3);
-    const low = new THREE.Color(0x5e9b3e);
-    const mid = new THREE.Color(0x7fb24f);
-    const high = new THREE.Color(0xb6b27a);
+    const low = new THREE.Color(look.low);
+    const mid = new THREE.Color(look.mid);
+    const high = new THREE.Color(look.high);
     const c = new THREE.Color();
     for (let k = 0; k < pos.count; k++) {
       // PlaneGeometry rows run from -z to +z after the rotation, matching
@@ -340,7 +610,7 @@ export class Renderer {
       const t = Math.max(0, Math.min(1, y / 9));
       if (t < 0.5) c.copy(low).lerp(mid, t * 2);
       else c.copy(mid).lerp(high, (t - 0.5) * 2);
-      const checker = (i + j) % 2 ? 1 : 0.95;
+      const checker = (i + j) % 2 ? 1 : look.checker;
       colors[k * 3] = c.r * checker;
       colors[k * 3 + 1] = c.g * checker;
       colors[k * 3 + 2] = c.b * checker;
@@ -357,8 +627,9 @@ export class Renderer {
     const tile = (x, z) => `${Math.floor((x + map.half) / TILE)},${Math.floor((z + map.half) / TILE)}`;
     const box = new THREE.BoxGeometry(1, 1, 1);
     const byKind = new Map();
+    const tintOf = this.houseTints(map);
     for (const s of map.solids) {
-      const kind = COLORS[s.kind] !== undefined ? s.kind : 'wall';
+      const kind = KINDS.includes(s.kind) ? s.kind : 'wall';
       const key = `${kind}|${tile((s.min.x + s.max.x) / 2, (s.min.z + s.max.z) / 2)}`;
       if (!byKind.has(key)) byKind.set(key, []);
       byKind.get(key).push(s);
@@ -378,15 +649,20 @@ export class Renderer {
       inst.instanceMatrix.needsUpdate = true;
       inst.computeBoundingSphere();
       this.mapGroup.add(inst);
+      if (kind === 'wall' ? look.tints : kind === 'roof' && look.roofTints) {
+        list.forEach((s, i) => inst.setColorAt(i, tintOf(s, kind)));
+        this.tinted.push({ inst, kind, colors: inst.instanceColor });
+      }
     }
+    for (const kind of ['wall', 'roof']) this.applyTexture(kind);
     // Signs (firing range distances).
     for (const l of map.labels || []) {
-      const s = labelSprite(l.text, '#ffffff', 'rgba(20,40,120,0.8)', 2.2);
+      const s = labelSprite(l.text, look.labels, { paper: look.labels.edge ? look.labels.paper : 'rgba(20,40,120,0.8)', scale: 2.2 });
       s.position.set(l.pos.x, this.groundAt(map, l.pos.x, l.pos.z) + l.pos.y, l.pos.z);
       this.mapGroup.add(s);
     }
     const leaves = this.mats.leaves;
-    const cone = new THREE.ConeGeometry(1, 1, 7);
+    const crown = (CROWNS[look.crown] || CROWNS.cone)();
     const treeTiles = new Map();
     for (const t of map.trees) {
       const key = tile(t[0], t[1]);
@@ -394,8 +670,10 @@ export class Renderer {
       treeTiles.get(key).push(t);
     }
     for (const list of treeTiles.values()) {
-      const crowns = new THREE.InstancedMesh(cone, leaves, list.length);
+      const crowns = new THREE.InstancedMesh(crown, leaves, list.length);
       list.forEach(([x, z, r, base], i) => {
+        // (Palms each turned another way: they are not round.)
+        if (look.crown === 'palm') q.setFromAxisAngle(UP, x * 7.3 + z * 3.1);
         crowns.setMatrixAt(i, m4.compose(v.set(x, base + 2.5, z), q, sc.set(r, 5, r)));
       });
       crowns.instanceMatrix.needsUpdate = true;
@@ -404,9 +682,26 @@ export class Renderer {
     }
   }
 
+  /// The colour of each house, when houses have their own (look.tints):
+  /// (solid, kind) → THREE.Color. A house is what stands under one roof.
+  houseTints(map) {
+    const { tints, roofTints, wall } = this.look;
+    const roofs = map.solids.filter((s) => s.kind === 'roof');
+    const colour = (list, i) => new THREE.Color(list[(i * 5 + Math.floor(i / list.length)) % list.length]);
+    return (s, kind) => {
+      if (kind === 'roof') return colour(roofTints, roofs.indexOf(s) * 3 + 1);
+      const x = (s.min.x + s.max.x) / 2;
+      const z = (s.min.z + s.max.z) / 2;
+      const i = roofs.findIndex((r) => x > r.min.x - 0.1 && x < r.max.x + 0.1 && z > r.min.z - 0.1 && z < r.max.z + 0.1);
+      return i < 0 ? new THREE.Color(wall) : colour(tints, i);
+    };
+  }
+
   /// Puts an image on a surface (a slot of textures.js), or with image =
-  /// null takes it off again. `size`: metres one copy covers.
-  setTexture(slot, image, size) {
+  /// null takes it off again. `size`: metres one copy covers. `pixel`: in
+  /// big, sharp pixels. `tint`: the surface's own colour shines through (an
+  /// image otherwise takes its place).
+  setTexture(slot, image, size, { pixel = false, tint = false } = {}) {
     const old = this.textures.get(slot);
     if (old) {
       old.tex.dispose();
@@ -420,8 +715,9 @@ export class Renderer {
       else {
         tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
         tex.anisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
+        if (pixel) tex.magFilter = THREE.NearestFilter;
       }
-      this.textures.set(slot, { tex, size });
+      this.textures.set(slot, { tex, size, tint });
     }
     this.applyTexture(slot);
   }
@@ -435,12 +731,14 @@ export class Renderer {
     const mat = this.mats[slot];
     if (!mat) return;
     mat.map = t ? t.tex : null;
-    if (slot === 'ground') {
-      // The image replaces the height colours (they would tint it green).
-      mat.vertexColors = !t;
-    } else {
-      const plain = { leaves: 0x2f7a35, tank: TANK_COLOR }[slot] ?? COLORS[slot];
-      mat.color.setHex(t ? 0xffffff : plain);
+    // The image takes the place of the surface's own colours (they would
+    // tint it), unless it is made to go with them.
+    const own = !t || t.tint;
+    if (slot === 'ground') mat.vertexColors = own;
+    else {
+      const houses = this.tinted.filter((h) => h.kind === slot);
+      for (const h of houses) h.inst.instanceColor = own ? h.colors : null;
+      mat.color.setHex(own && !houses.length ? this.look[slot] : 0xffffff);
     }
     if (mat.userData.texSize) mat.userData.texSize.value = (t && t.size) || 4;
     else if (t) {
@@ -472,7 +770,7 @@ export class Renderer {
       // From inside, only the gun is in view (the hull would fill it).
       m.hull.visible = !own;
       m.body.visible = !own;
-      drawPlate(m.plate, label(t), (t.hp / (maxHp || 400)) * 100, this.s.get('nameplates') && !own, this.s.get('hpbars') && !own);
+      drawPlate(m.plate, label(t), (t.hp / (maxHp || 400)) * 100, this.s.get('nameplates') && !own, this.s.get('hpbars') && !own, this.look.labels);
       const ls = this.labelScale || 1;
       m.plate.scale.set(3.2 * ls, ((3.2 * 76) / 256) * ls, 1);
     }
@@ -531,7 +829,7 @@ export class Renderer {
     const speed = Math.hypot(vel.x, vel.y, vel.z);
     if (speed < 1) return;
     const flight = speedXZ > 1 ? Math.hypot(to.x - from.x, to.z - from.z) / speedXZ : Math.hypot(to.x - from.x, to.y - from.y, to.z - from.z) / speed;
-    const m = new THREE.Mesh(new THREE.SphereGeometry(0.22, 8, 6), new THREE.MeshBasicMaterial({ color: 0xffb040, fog: false }));
+    const m = new THREE.Mesh(new THREE.SphereGeometry(0.22, 8, 6), new THREE.MeshBasicMaterial({ color: this.look.shell, fog: false }));
     m.position.set(from.x, from.y, from.z);
     this.scene.add(m);
     this.effects.push({ obj: m, t: 0, life: Math.max(0.03, flight), kind: 'shell', from, vel, g: gravity });
@@ -548,8 +846,8 @@ export class Renderer {
   /// A number rising from where a hit landed.
   damageNumber(pos, dmg, head) {
     const text = String(Math.round(dmg));
-    const s = labelSprite(text, head ? '#ff4040' : '#ffffff', 'rgba(0,0,0,0)', head ? 1.6 : 1.2);
-    s.material.depthTest = false;
+    const style = this.look.labels;
+    const s = labelSprite(text, style, { color: head ? style.head : style.damage, paper: null, edge: style.damageEdge, scale: head ? 1.6 : 1.2, over: true });
     s.renderOrder = 11;
     s.position.set(pos.x + (Math.random() - 0.5) * 0.4, pos.y, pos.z);
     this.scene.add(s);
@@ -717,10 +1015,9 @@ export class Renderer {
       return p;
     }
     const group = new THREE.Group();
-    const col = playerColor(id);
-    const body = new THREE.Mesh(new THREE.BoxGeometry(0.62, 1.45, 0.4), new THREE.MeshLambertMaterial({ color: col }));
+    const body = new THREE.Mesh(new THREE.BoxGeometry(0.62, 1.45, 0.4), new THREE.MeshLambertMaterial());
     body.position.y = 0.725;
-    const head = new THREE.Mesh(new THREE.SphereGeometry(0.25, 12, 8), new THREE.MeshLambertMaterial({ color: 0xf0c9a0 }));
+    const head = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshLambertMaterial());
     head.position.y = 1.67;
     // What is in it (the cardboard gun or a plain box) is set by setPlayer.
     const gun = new THREE.Group();
@@ -735,8 +1032,19 @@ export class Renderer {
     group.add(marker);
     this.scene.add(group);
     p = { group, body, head, gun, gunKey: null, label, name: name || `#${id}`, marker };
+    this.dress(id, p);
     this.players.set(id, p);
     return p;
+  }
+
+  /// A player's colours and the shape of their head (the look's).
+  dress(id, p) {
+    const { player, head } = this.look;
+    if (player != null) p.body.material.color.setHex(player);
+    else p.body.material.color.copy(playerColor(id));
+    p.head.material.color.setHex(player ?? 0xf0c9a0);
+    p.head.geometry.dispose();
+    p.head.geometry = head === 'box' ? new THREE.BoxGeometry(0.46, 0.46, 0.46) : new THREE.SphereGeometry(0.25, 12, 8);
   }
 
   removePlayer(id) {
@@ -751,11 +1059,11 @@ export class Renderer {
   setPlayer(id, st, name, mark = null) {
     const p = this.ensurePlayer(id, name);
     p.marker.visible = !!mark && st.alive;
-    drawPlate(p.label, p.name, st.hp, this.s.get('nameplates'), this.s.get('hpbars'));
+    drawPlate(p.label, p.name, st.hp, this.s.get('nameplates'), this.s.get('hpbars'), this.look.labels);
     const ls = this.labelScale || 1;
     if (!p.label.userData.base) p.label.userData.base = p.label.scale.clone();
     p.label.scale.copy(p.label.userData.base).multiplyScalar(ls);
-    if (mark) p.marker.material.color.setHex(mark === 'spotted' ? 0xffd400 : 0xff3030);
+    if (mark) paintMarker(p.marker, this.look.marks[mark]);
     // The cardboard gun of their kind (:set cardboard), or a box as long
     // as the gun.
     const key = this.s.get('cardboard') && this.muzzles[st.gun] != null ? st.gun : 'plain';
@@ -791,6 +1099,7 @@ export class Renderer {
   }
 
   setPickups(list) {
+    this.lying = list;
     const seen = new Set();
     const cardboard = !!this.s.get('cardboard');
     for (const pk of list) {
@@ -817,7 +1126,7 @@ export class Renderer {
         m.position.y = 0.25;
         g.add(m);
       }
-      const label = labelSprite(text, '#ffffff', 'rgba(0,0,0,0.5)', 0.9);
+      const label = labelSprite(text, this.look.labels, { scale: 0.9 });
       label.position.y = 0.85;
       g.add(label);
       g.position.set(pk.x, 0, pk.z);
@@ -862,7 +1171,7 @@ export class Renderer {
         new THREE.Vector3(from.x, from.y - (mine ? 0.15 : 0), from.z),
         new THREE.Vector3(to.x, to.y, to.z),
       ]);
-      const line = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: 0xfff2a8, transparent: true, opacity: 0.85 }));
+      const line = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: this.look.tracer, transparent: true, opacity: 0.85 }));
       this.scene.add(line);
       this.effects.push({ obj: line, t: 0, life: 0.06, kind: 'tracer' });
       return;
@@ -872,7 +1181,7 @@ export class Renderer {
         ? Math.hypot(to.x - from.x, to.z - from.z) / speedXZ
         : Math.hypot(to.x - from.x, to.y - from.y, to.z - from.z) / Math.hypot(vel.x, vel.y, vel.z);
     const geo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]);
-    const line = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: 0xfff2a8, transparent: true, opacity: 0.9 }));
+    const line = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: this.look.tracer, transparent: true, opacity: 0.9 }));
     line.frustumCulled = false;
     this.scene.add(line);
     // Start at the muzzle for your own shots (a little below the eye).
@@ -883,7 +1192,7 @@ export class Renderer {
   explosion(pos) {
     const m = new THREE.Mesh(
       new THREE.SphereGeometry(1, 16, 10),
-      new THREE.MeshBasicMaterial({ color: 0xffa040, transparent: true, opacity: 0.8 }),
+      new THREE.MeshBasicMaterial({ color: this.look.explosion, transparent: true, opacity: 0.8 }),
     );
     m.position.set(pos.x, pos.y + 0.5, pos.z);
     const anim = this.s.get('uianim');
@@ -950,6 +1259,7 @@ export class Renderer {
   /// {cam, rect: {x, y, w, h} in CSS pixels from the top left, hide: the id
   /// of the player whose eyes it looks through}.
   render(cam, vm, inset = null) {
+    this.stale = false;
     // The fog starts farther away the higher the camera (the sky view).
     const lift = Math.max(0, cam.lift || 0);
     this.scene.fog.near = 70 + lift;
@@ -965,9 +1275,46 @@ export class Renderer {
     }
     this.viewmodel.visible = !vm.hide;
     this.poseViewmodel(vm);
-    if (isFisheye(cam.fov)) this.renderFisheye(cam);
-    else this.renderer.render(this.scene, this.camera);
+    const wide = isFisheye(cam.fov);
+    const { camera, scene, renderer: r } = this;
+    if (this.post) {
+      // Labels over the finished picture need a flat view to be drawn in.
+      const crisp = this.post.crisp && !wide;
+      showLabels(camera, !crisp);
+      const view = this.post.frame('main', null, false, (v) => {
+        if (wide) return this.renderFisheye(cam, v);
+        camera.setViewOffset(v.w, v.h, v.x, v.y, v.width, v.height);
+        r.render(scene, camera);
+        camera.clearViewOffset();
+        return undefined;
+      });
+      if (crisp) this.renderLabels(view);
+    } else {
+      showLabels(camera, true);
+      if (wide) this.renderFisheye(cam);
+      else r.render(scene, camera);
+    }
     if (inset) this.renderInset(inset);
+  }
+
+  /// Only the labels, over a processed picture (`view`: what Post.frame
+  /// returned), hidden where the world is in front of them.
+  renderLabels(view) {
+    const { camera, scene, renderer: r } = this;
+    const w = view.nx * view.w;
+    const h = view.ny * view.h;
+    behind.depth.value = view.small.depthTexture;
+    behind.box.value.set(1 / w, 1 / h, view.ox / w, view.oy / h);
+    behind.on.value = 1;
+    const background = scene.background;
+    scene.background = null;
+    r.autoClear = false;
+    r.clearDepth();
+    camera.layers.set(LABEL_LAYER);
+    r.render(scene, camera);
+    r.autoClear = true;
+    scene.background = background;
+    behind.on.value = 0;
   }
 
   /// Where the gun in the hands sits: at the hip, or (ads 1) with its
@@ -988,7 +1335,9 @@ export class Renderer {
   /// around the eye go into a cube, and a pass over the screen looks each
   /// pixel's direction up in it. (The faces the screen cannot reach are
   /// skipped: looking ahead at a little over 120°, the one behind you.)
-  renderFisheye(cam) {
+  /// `view`: the part of the screen asked for, when it is not drawn on the
+  /// canvas itself (see Post.frame).
+  renderFisheye(cam, view = null) {
     const r = this.renderer;
     const buf = r.getDrawingBufferSize(this.fishBuf || (this.fishBuf = new THREE.Vector2()));
     const s = lensStrength(cam.fov);
@@ -1024,6 +1373,7 @@ export class Renderer {
     r.setRenderTarget(prevTarget);
     const u = f.quad.material.uniforms;
     u.aspect.value = buf.x / Math.max(1, buf.y);
+    u.reach.value.set(view ? view.width / view.w : 1, view ? view.height / view.h : 1);
     u.scale.value = scale;
     u.invS.value = 1 / s;
     u.rot.value.setFromMatrix4(this.camera.matrixWorld);
@@ -1049,10 +1399,13 @@ export class Renderer {
       return;
     }
     const cubeCamera = new THREE.CubeCamera(this.camera.near, this.camera.far, target);
+    // (Its six cameras share its layers.)
+    showLabels(cubeCamera, true);
     const material = new THREE.ShaderMaterial({
       uniforms: {
         cube: { value: target.texture },
         aspect: { value: 1 },
+        reach: { value: new THREE.Vector2(1, 1) },
         scale: { value: 1 },
         invS: { value: 1 },
         rot: { value: new THREE.Matrix3() },
@@ -1067,13 +1420,14 @@ export class Renderer {
       fragmentShader: `
         uniform samplerCube cube;
         uniform float aspect;
+        uniform vec2 reach;
         uniform float scale;
         uniform float invS;
         uniform mat3 rot;
         uniform vec3 outside;
         varying vec2 vUv;
         void main() {
-          vec2 p = (vUv * 2.0 - 1.0) * vec2(aspect, 1.0);
+          vec2 p = (vUv * 2.0 - 1.0) * reach * vec2(aspect, 1.0);
           float rho = length(p);
           float th = atan(rho * scale) * invS;
           if (th > 3.14159265) {
@@ -1129,12 +1483,21 @@ export class Renderer {
     const ky = size.y / (el.clientHeight || size.y);
     const x = rect.x * kx;
     const y = size.y - (rect.y + rect.h) * ky;
-    r.setScissorTest(true);
-    r.setViewport(x, y, rect.w * kx, rect.h * ky);
-    r.setScissor(x, y, rect.w * kx, rect.h * ky);
-    r.render(this.scene, c);
-    r.setScissorTest(false);
-    r.setViewport(0, 0, size.x, size.y);
+    showLabels(c, !(this.post && this.post.crisp));
+    if (this.post) {
+      this.post.frame('inset', { x, y, w: rect.w * kx, h: rect.h * ky }, true, (v) => {
+        c.setViewOffset(v.w, v.h, v.x, v.y, v.width, v.height);
+        r.render(this.scene, c);
+        c.clearViewOffset();
+      });
+    } else {
+      r.setScissorTest(true);
+      r.setViewport(x, y, rect.w * kx, rect.h * ky);
+      r.setScissor(x, y, rect.w * kx, rect.h * ky);
+      r.render(this.scene, c);
+      r.setScissorTest(false);
+      r.setViewport(0, 0, size.x, size.y);
+    }
     if (body) body.group.visible = shown;
     if (pose) {
       this.camera.add(this.viewmodel);

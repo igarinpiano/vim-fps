@@ -1293,7 +1293,7 @@ impl Room {
                 let chest = p.pos + Vec3::new(0.0, 1.0, 0.0);
                 let d = chest.distance(c);
                 (d < radius && self.map.line_of_sight(c, chest))
-                    .then(|| (p.id, max * (1.0 - d / radius)))
+                    .then_some((p.id, max * (1.0 - d / radius)))
             })
             .collect();
         for (v, d) in victims {
@@ -1307,7 +1307,7 @@ impl Room {
             .filter_map(|(i, t)| {
                 // From the hull's surface, not its centre.
                 let d = ((t.pos + Vec3::new(0.0, 1.2, 0.0)).distance(c) - TANK_RADIUS).max(0.0);
-                (d < radius).then(|| (i, max * (1.0 - d / radius)))
+                (d < radius).then_some((i, max * (1.0 - d / radius)))
             })
             .collect();
         for (i, d) in tanks {

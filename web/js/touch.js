@@ -102,6 +102,12 @@ export const SCENES = {
     ],
     hint: { gg: '先頭', G: '末尾', Enter: '決定' },
   },
+  // The theme picker (:theme).
+  theme: {
+    left: UP_DOWN,
+    right: [['Escape', 'Enter']],
+    hint: { Escape: '戻す', Enter: '決定' },
+  },
   map: {
     left: [],
     right: [['Escape']],

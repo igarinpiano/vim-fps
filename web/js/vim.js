@@ -18,6 +18,8 @@
 //              sky (hjkl pan, K/J height), m map of everyone, i chat
 //   CUSTOM     custom match form: j/k row, h/l value (H/L by 5), Enter
 //              start, Esc back
+//   THEME      (:theme) j/k, gg/G, {n} try a theme on, Enter keep it,
+//              Esc/q back to the one before
 //   MESSAGE    (:help, :options, :spec ...) j/k scroll, Ctrl-d/u half page,
 //              Ctrl-f/b page, gg/G top/bottom, h/l sideways, Enter/Esc/q close
 //
@@ -34,7 +36,11 @@ export const MODES = {
   msg: 'MESSAGE',
   spectate: 'SPECTATE',
   form: 'CUSTOM',
+  theme: 'THEME',
 };
+
+/// Modes with a list or a page, where a held key keeps going (OS repeat).
+const REPEAT_MODES = ['inventory', 'menu', 'msg', 'theme'];
 
 const MOVE_KEYS = ['h', 'j', 'k', 'l'];
 
@@ -116,7 +122,7 @@ export class Vim {
     if (ev.repeat) {
       // Held keys are tracked by down/up; OS key repeat is ignored except
       // for lists and pages (held j / k keep going).
-      return this.mode === 'inventory' || this.mode === 'menu' || this.mode === 'msg' ? this.keyDown(ev, key) : true;
+      return REPEAT_MODES.includes(this.mode) ? this.keyDown(ev, key) : true;
     }
     // Ctrl is free for the browser except Esc (Ctrl-[) and paging a message.
     if (ev.ctrl && key !== 'Escape' && !(this.mode === 'msg' && /^[dufbey]$/i.test(key))) return false;
@@ -161,6 +167,8 @@ export class Vim {
         return this.spectate(ev, key);
       case 'form':
         return this.form(ev, key);
+      case 'theme':
+        return this.theme(ev, key);
       default:
         return false; // insert / command: the text box handles keys
     }
@@ -499,6 +507,58 @@ export class Vim {
       case ':':
         this.call('command');
         break;
+      default:
+        this.count = '';
+    }
+    this.showcmd();
+    return true;
+  }
+
+  /// The theme picker: moving tries a theme on at once.
+  theme(ev, key) {
+    if (this.pending === 'g') {
+      this.pending = '';
+      if (key === 'g') this.call('themeMove', 0, true);
+      this.clear();
+      return true;
+    }
+    if (this.digit(key)) return true;
+    switch (key) {
+      case 'j':
+      case 'J':
+      case 'ArrowDown':
+        this.call('themeMove', this.takeCount(1), false);
+        break;
+      case 'k':
+      case 'K':
+      case 'ArrowUp':
+        this.call('themeMove', -this.takeCount(1), false);
+        break;
+      case 'g':
+        this.pend('g');
+        return true;
+      case 'G': {
+        const n = this.takeCount();
+        this.call('themeMove', n ? n - 1 : -1, true);
+        break;
+      }
+      case 'Enter':
+      case 'l':
+        // {n}Enter: that row.
+        if (this.count) this.call('themeMove', this.takeCount() - 1, true);
+        this.call('themeKeep');
+        return true;
+      case 'Escape':
+      case 'q':
+      case 'h':
+        this.count = '';
+        this.call('themeCancel');
+        return true;
+      case ':':
+        this.count = '';
+        this.call('themeCancel');
+        this.call('command');
+        return true;
       default:
         this.count = '';
     }
