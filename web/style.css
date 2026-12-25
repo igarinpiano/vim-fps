@@ -19,13 +19,21 @@
   --crosshair: #fff;
   --font: system-ui, -apple-system, "Segoe UI", "Hiragino Sans", "Noto Sans JP", sans-serif;
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, "Noto Sans Mono", monospace;
+  /* What the frame around the 3D view takes: the task bar at the bottom,
+     and (some themes, themes.css) a bar at the top or on the left. The
+     middle of the view is where the crosshair goes. */
+  --bar: 34px;
+  --bar-top: 0px;
+  --bar-left: 0px;
+  --mid: calc(50% + var(--bar-top) / 2 - var(--bar) / 2);
+  --cx: calc(50% + var(--bar-left) / 2);
   color-scheme: light;
 }
 
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); font-family: var(--font); font-size: 14px; color: var(--text); }
 #app { position: fixed; inset: 0; cursor: none; user-select: none; }
-#view { position: absolute; inset: 0; width: 100%; height: calc(100% - 34px); display: block; }
+#view { position: absolute; left: var(--bar-left); top: var(--bar-top); width: calc(100% - var(--bar-left)); height: calc(100% - var(--bar) - var(--bar-top)); display: block; }
 .hidden { display: none !important; }
 
 /* ---------- windows ---------- */
@@ -72,9 +80,40 @@ kbd { font-family: var(--mono); background: #fff; border: 1px solid #aaa; border
 #menu li { white-space: normal; }
 /* Taller than a phone's screen: the window keeps its title bar and the
    inside scrolls (the menu follows the selected row). */
-#title { display: flex; flex-direction: column; max-height: calc(100vh - 50px); max-height: calc(100dvh - 50px); }
+#title { display: flex; flex-direction: column; max-height: calc(100vh - var(--bar) - var(--bar-top) - 16px); max-height: calc(100dvh - var(--bar) - var(--bar-top) - 16px); }
 #title .body { overflow-y: auto; min-height: 0; }
 #menu li .sub { display: block; margin-left: 0; line-height: 1.35; }
+
+/* ---------- themes (:theme; the looks themselves are in themes.css) ---------- */
+#deco { display: none; position: absolute; inset: 0; z-index: 1; overflow: hidden; pointer-events: none; }
+#themewin { left: 50%; top: 45%; transform: translate(-50%, -50%); width: min(560px, calc(100vw - 24px)); z-index: 27; display: flex; flex-direction: column;
+  max-height: calc(100vh - var(--bar) - var(--bar-top) - 16px); max-height: calc(100dvh - var(--bar) - var(--bar-top) - 16px); }
+#themewin .body { overflow-y: auto; min-height: 0; }
+#theme-list li { white-space: normal; }
+#theme-list li .sub { display: block; margin-left: 0; line-height: 1.35; }
+#theme-list .chips { float: right; display: flex; margin: 2px 0 0 10px; border: 1px solid #000; }
+#theme-list .chips i { width: 14px; height: 14px; }
+#theme-list li.on b::after { content: " (使用中)"; font-weight: 400; font-size: 12px; opacity: 0.8; }
+#theme-list b { font-weight: 700; }
+/* While playing: to the side, so the world behind it can be seen. */
+body[data-scene="game"] #themewin { left: calc(var(--bar-left) + 12px); top: var(--mid); transform: translateY(-50%); width: min(360px, calc(100vw - var(--bar-left) - 24px)); }
+@media (max-height: 760px) { #themewin { top: var(--mid); } }
+body.touch #themewin { top: calc(var(--bar-top) + 8px); transform: translateX(-50%); max-height: calc(100vh - var(--bar) - var(--bar-top) - 160px); }
+body.touch[data-scene="game"] #themewin { transform: none; }
+#result-banner div { font-weight: 700; margin: 0 0 6px; }
+/* What is what on the map, in a theme's colours (mapview.js: mapLegend). */
+#map-hint i { display: inline-block; width: 9px; height: 9px; border: 1px solid; border-radius: 50%; vertical-align: -1px; }
+#map-hint i.sq { border-radius: 0; }
+#map-hint i.ring { width: 11px; height: 11px; border-width: 2px; }
+
+/* The minimap (:set minimap). */
+#radar { position: absolute; left: calc(var(--bar-left) + 12px); bottom: calc(var(--bar) + 12px); z-index: 3; width: 168px; height: 168px; overflow: hidden; border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.75); box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.6); pointer-events: none; }
+#radar canvas { display: block; width: 100%; height: 100%; }
+/* The chat goes up to make room; on a phone the keys are where the
+   minimap would be, so it goes under the boxes at the top. */
+body.radar #chatlog { bottom: calc(var(--bar) + 190px); }
+body.touch #radar { left: calc(var(--bar-left) + 8px); bottom: auto; top: calc(var(--bar-top) + 96px); width: 104px; height: 104px; }
 
 /* ---------- title ---------- */
 #customwin { left: 50%; top: 45%; transform: translate(-50%, -50%); width: min(520px, calc(100vw - 32px)); z-index: 25; }
@@ -84,7 +123,7 @@ kbd { font-family: var(--mono); background: #fff; border: 1px solid #aaa; border
 .tag { margin: 0 0 10px; color: #333; }
 
 /* ---------- HUD ---------- */
-#crosshair { position: absolute; left: 50%; top: calc(50% - 17px); width: 0; height: 0; z-index: 5; pointer-events: none; }
+#crosshair { position: absolute; left: var(--cx); top: var(--mid); width: 0; height: 0; z-index: 5; pointer-events: none; }
 #crosshair::before, #crosshair::after { content: ""; position: absolute; background: var(--crosshair); box-shadow: 0 0 2px #000; }
 #crosshair[data-mode="normal"]::before { width: 14px; height: 18px; left: -7px; top: -9px; background: rgba(255,255,255,0.35); background: color-mix(in srgb, var(--crosshair) 35%, transparent); border: 2px solid var(--crosshair); }
 #crosshair[data-mode="normal"]::after { display: none; }
@@ -92,9 +131,9 @@ kbd { font-family: var(--mono); background: #fff; border: 1px solid #aaa; border
 #crosshair[data-mode="view"]::after { width: 2px; height: 22px; left: -1px; top: -11px; }
 #crosshair[data-mode="other"]::before { width: 12px; height: 20px; left: -6px; top: -10px; background: transparent; border: 2px solid var(--crosshair); }
 #crosshair[data-mode="other"]::after { display: none; }
-#hitmarker { position: absolute; left: 50%; top: calc(50% - 17px); transform: translate(-50%, -50%); color: #fff; font-size: 26px; font-weight: 700; text-shadow: 0 0 3px #000; z-index: 6; }
+#hitmarker { position: absolute; left: var(--cx); top: var(--mid); transform: translate(-50%, -50%); color: #fff; font-size: 26px; font-weight: 700; text-shadow: 0 0 3px #000; z-index: 6; }
 #hitmarker.head { color: #ff4040; }
-#scope { position: absolute; inset: 0 0 34px 0; z-index: 4; pointer-events: none;
+#scope { position: absolute; inset: var(--bar-top) 0 var(--bar) var(--bar-left); z-index: 4; pointer-events: none;
   background: radial-gradient(circle at 50% 50%, transparent 0, transparent 34vh, #000 34.3vh); }
 #scope::before { content: ""; position: absolute; left: 0; right: 0; top: calc(50% - 0.5px); height: 1px; background: #000; }
 #scope::after { content: ""; position: absolute; top: 0; bottom: 0; left: calc(50% - 0.5px); width: 1px; background: #000; }
@@ -102,7 +141,7 @@ kbd { font-family: var(--mono); background: #fff; border: 1px solid #aaa; border
 #holdover { position: absolute; left: 50%; top: 50%; width: 0; height: 0; }
 #holdover i { position: absolute; left: -9px; width: 18px; height: 2px; background: #000; }
 #holdover i b { position: absolute; left: 22px; top: -7px; font: 700 10px var(--mono); color: #000; text-shadow: 0 0 2px #fff; }
-#dmgdir { position: absolute; left: 50%; top: calc(50% - 17px); width: 0; height: 0; z-index: 6; pointer-events: none; }
+#dmgdir { position: absolute; left: var(--cx); top: var(--mid); width: 0; height: 0; z-index: 6; pointer-events: none; }
 #dmgdir .arc { position: absolute; left: -60px; top: -140px; width: 120px; height: 24px; transform-origin: 60px 140px;
   background: radial-gradient(ellipse at 50% 100%, rgba(255,40,40,0.85), rgba(255,40,40,0) 70%); }
 body.uianim #dmgdir .arc { animation: fade 0.7s ease-out forwards; }
@@ -111,18 +150,18 @@ body.uianim #dmgdir .arc { animation: fade 0.7s ease-out forwards; }
 .xpbar { width: 200px; height: 16px; border: 1px solid #686868; background: #fff; padding: 2px; border-radius: 2px; }
 .xpbar > div { height: 100%; width: 0; background: repeating-linear-gradient(90deg, #2bb52b 0 8px, transparent 8px 10px); }
 
-#chatlog { position: absolute; left: 12px; bottom: 46px; width: min(460px, calc(100vw - 32px)); z-index: 3; font-size: 13px; pointer-events: none; display: flex; flex-direction: column; justify-content: flex-end; overflow: hidden; }
+#chatlog { position: absolute; left: calc(var(--bar-left) + 12px); bottom: calc(var(--bar) + 12px); width: min(460px, calc(100vw - var(--bar-left) - 32px)); z-index: 3; font-size: 13px; pointer-events: none; display: flex; flex-direction: column; justify-content: flex-end; overflow: hidden; }
 #chatlog div { color: #fff; text-shadow: 0 0 3px #000, 1px 1px 0 #000; margin-top: 2px; word-break: break-all; }
 #chatlog div b { color: #ffe27a; }
 #chatlog div.sys { color: #bfe3ff; }
 body.uianim #chatlog div.old { opacity: 0.0; transition: opacity 1s; }
 body:not(.uianim) #chatlog div.old { display: none; }
 
-#rank { white-space: pre-line; position: absolute; right: 12px; top: 10px; z-index: 3; background: rgba(0,0,0,0.35); color: #fff; padding: 6px 10px; border-radius: 4px; font-size: 13px; line-height: 1.5; text-align: right; }
-#fps { position: absolute; left: 12px; top: 10px; color: #fff; text-shadow: 0 0 2px #000; font-family: var(--mono); z-index: 3; }
+#rank { white-space: pre-line; position: absolute; right: 12px; top: calc(var(--bar-top) + 10px); z-index: 3; background: rgba(0,0,0,0.35); color: #fff; padding: 6px 10px; border-radius: 4px; font-size: 13px; line-height: 1.5; text-align: right; }
+#fps { position: absolute; left: calc(var(--bar-left) + 12px); top: calc(var(--bar-top) + 10px); color: #fff; text-shadow: 0 0 2px #000; font-family: var(--mono); z-index: 3; }
 
 /* notification balloons, above the tray */
-#balloons { position: absolute; right: 10px; bottom: calc(44px + var(--pip, 0px)); z-index: 30; display: flex; flex-direction: column; gap: 6px; align-items: flex-end; justify-content: flex-end; overflow: hidden; padding: 2px 4px 6px; pointer-events: none; }
+#balloons { position: absolute; right: 10px; bottom: calc(var(--bar) + 10px + var(--pip, 0px)); z-index: 30; display: flex; flex-direction: column; gap: 6px; align-items: flex-end; justify-content: flex-end; overflow: hidden; padding: 2px 4px 6px; pointer-events: none; }
 .balloon { background: #ffffe1; border: 1px solid #000; border-radius: 8px; padding: 6px 12px; font-size: 13px; box-shadow: 1px 2px 4px rgba(0,0,0,0.35); max-width: min(420px, calc(100vw - 32px)); }
 .balloon .h { font-weight: 700; }
 .balloon.kill .h { color: #a01010; }
@@ -131,9 +170,9 @@ body.uianim .balloon.out { opacity: 0; transition: opacity 0.4s; }
 
 /* ---------- windows placement ---------- */
 #inventory { left: 50%; top: 45%; transform: translate(-50%, -50%); }
-#mapwin { left: 50%; top: calc(50% - 17px); transform: translate(-50%, -50%); }
+#mapwin { left: 50%; top: var(--mid); transform: translate(-50%, -50%); }
 #mapcanvas { display: block; width: min(480px, calc(100vw - 60px), calc(100vh - 160px)); height: auto; aspect-ratio: 1; background: #6fae4a; border: 1px solid #7f9db9; }
-#chatwin, #cmdwin { left: 12px; bottom: 46px; width: min(520px, calc(100vw - 24px)); }
+#chatwin, #cmdwin { left: calc(var(--bar-left) + 12px); bottom: calc(var(--bar) + 12px); width: min(520px, calc(100vw - var(--bar-left) - 24px)); }
 #chatinput, #cmdinput { width: 100%; font: 14px var(--mono); padding: 4px 6px; border: 1px solid #7f9db9; outline: none; }
 #cmdwin .body { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 #cmdwin label { font: 700 16px var(--mono); }
@@ -150,7 +189,7 @@ body.touch .titlebar .x { width: 30px; height: 24px; font-size: 15px; }
 body:not(.touch) .btnrow { display: none; }
 /* Touch screens: the typing windows go to the top, above the key pad (and
    clear of the on-screen keyboard), with large buttons. */
-body.touch #chatwin, body.touch #cmdwin { top: 56px; bottom: auto; z-index: 45; }
+body.touch #chatwin, body.touch #cmdwin { top: calc(var(--bar-top) + 56px); bottom: auto; z-index: 45; }
 body.touch .xpbtn { min-height: 40px; font-size: 15px; flex: 1; }
 #msgwin { left: 50%; top: 45%; transform: translate(-50%, -50%); max-width: calc(100vw - 32px); z-index: 26; }
 /* Lines of a whole number of pixels, and the space around them a border
@@ -173,7 +212,7 @@ body.uianim #boot .boot-bar i { animation: bootbar 1.2s linear infinite; }
 @keyframes bootbar { from { transform: translateX(-40px); } to { transform: translateX(170px); } }
 #boot p { margin: 0; font-size: 13px; color: #999; }
 .icon-err { flex: none; width: 34px; height: 34px; border-radius: 50%; display: grid; place-items: center; color: #fff; font-weight: 700; font-size: 20px; background: radial-gradient(circle at 35% 30%, #ff8a7a, #d11a0a 60%, #9a0f04); border: 1px solid #7a0a00; }
-#lobbywin { left: 50%; top: 96px; transform: translateX(-50%); width: min(440px, calc(100vw - 32px)); z-index: 18; }
+#lobbywin { left: 50%; top: calc(var(--bar-top) + 96px); transform: translateX(-50%); width: min(440px, calc(100vw - 32px)); z-index: 18; }
 #lobby-status { margin: 0 0 8px; font-weight: 700; }
 #lobby-count { font-size: 64px; line-height: 1; font-weight: 800; text-align: center; margin: 2px 0 10px; color: #1d4fc4; font-variant-numeric: tabular-nums; }
 #lobby-list { list-style: none; margin: 0; padding: 4px 6px; background: #fff; border: 1px solid #7f9db9; max-height: 132px; overflow: auto; display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 13px; }
@@ -193,12 +232,12 @@ body.uianim #boot .boot-bar i { animation: bootbar 1.2s linear infinite; }
 #result-table tr.me td { background: #dce8ff; font-weight: 700; }
 #result-hint { margin: 6px 0 0; font-size: 12px; color: #555; }
 /* Touch: up top, clear of the keys on screen (about 130 px over the task bar). */
-body.touch #resultwin { top: 56px; transform: translateX(-50%); }
+body.touch #resultwin { top: calc(var(--bar-top) + 56px); transform: translateX(-50%); }
 body.touch #result-scroll { max-height: calc(100vh - 380px); max-height: calc(round(down, 100vh - 406px, 26px) + 26px); }
 
 /* ---------- taskbar ---------- */
 #taskbar {
-  position: absolute; left: 0; right: 0; bottom: 0; height: 34px; z-index: 40;
+  position: absolute; left: 0; right: 0; bottom: 0; height: var(--bar); z-index: 40;
   display: flex; align-items: stretch; gap: 4px; padding-right: 0;
   background: linear-gradient(180deg, #3f7ff0 0%, var(--taskbar-a) 10%, var(--taskbar-b) 90%, #163f9e 100%);
   color: #fff; font-size: 13px;
@@ -222,7 +261,7 @@ body.touch #result-scroll { max-height: calc(100vh - 380px); max-height: calc(ro
 #tray { display: flex; align-items: center; gap: 12px; padding: 0 12px; margin-left: auto;
   background: linear-gradient(180deg, #19a0f2, var(--tray) 15%, #0b72cc 100%); border-left: 1px solid #0a4ea8; box-shadow: inset 1px 0 0 #4fc0ff; }
 #clock { font-variant-numeric: tabular-nums; }
-#imewarn { position: absolute; top: 12px; left: 50%; transform: translateX(-50%); z-index: 60; background: #ffffe1; border: 1px solid #000; padding: 6px 12px; border-radius: 6px; }
+#imewarn { position: absolute; top: calc(var(--bar-top) + 12px); left: 50%; transform: translateX(-50%); z-index: 60; background: #ffffe1; border: 1px solid #000; padding: 6px 12px; border-radius: 6px; }
 
 /* ---------- sight pictures while aiming (crosshair replaced) ---------- */
 #crosshair[data-mode^="ads-"]::before, #crosshair[data-mode^="ads-"]::after { box-shadow: none; }
@@ -236,13 +275,13 @@ body.touch #result-scroll { max-height: calc(100vh - 380px); max-height: calc(ro
 #crosshair[data-mode="ads-scope"]::after { width: 30px; height: 2px; left: -15px; top: -1px; background: #111; }
 
 /* ---------- watching ---------- */
-#watchbar { position: absolute; left: 50%; top: 50px; transform: translateX(-50%); z-index: 3; max-width: calc(100vw - 24px);
+#watchbar { position: absolute; left: var(--cx); top: calc(var(--bar-top) + 50px); transform: translateX(-50%); z-index: 3; max-width: calc(100vw - 24px);
   background: #ffffe1; color: #000; border: 1px solid #000; border-radius: 6px; padding: 4px 12px; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #start[data-mode="SPECTATE"] { background: linear-gradient(180deg, #6fc6d8 0%, #2b8aa8 15%, #1d6f8a 85%, #134e63 100%); }
 /* A phone: the key line across the whole width, under the compass and the rank. */
-@media (max-width: 640px) { #watchbar { left: 12px; right: 12px; transform: none; max-width: none; font-size: 11px; white-space: normal; } }
+@media (max-width: 640px) { #watchbar { left: calc(var(--bar-left) + 12px); right: 12px; transform: none; max-width: none; font-size: 11px; white-space: normal; } }
 
-#followcard { left: 12px; top: 10px; width: 260px; z-index: 3; }
+#followcard { left: calc(var(--bar-left) + 12px); top: calc(var(--bar-top) + 10px); width: 260px; z-index: 3; }
 #followcard .body { padding: 6px 8px; }
 #followcard .row { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; margin-top: 4px; }
 .hpbar.big { width: 100%; height: 14px; background: #20305a; border: 1px solid #0a1838; }
@@ -254,9 +293,9 @@ body.touch #result-scroll { max-height: calc(100vh - 380px); max-height: calc(ro
   box-shadow: 0 0 0 1px #0a246a, 0 2px 10px rgba(0,0,0,0.5); }
 #pip-name { position: absolute; left: 0; top: 0; max-width: 100%; box-sizing: border-box; padding: 2px 8px; font-size: 12px; color: #fff;
   background: linear-gradient(180deg, #2b71e0, #0a3fb8); border-radius: 0 0 4px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#netstat { position: absolute; right: 12px; top: 44px; z-index: 4; margin: 0; padding: 4px 8px; font: 11px/1.4 var(--mono);
+#netstat { position: absolute; right: 12px; top: calc(var(--bar-top) + 44px); z-index: 4; margin: 0; padding: 4px 8px; font: 11px/1.4 var(--mono);
   color: #fff; background: rgba(0,0,0,0.55); border-radius: 4px; pointer-events: none; white-space: pre; }
-@media (max-width: 640px) { #netstat { top: 128px; font-size: 10px; } }
+@media (max-width: 640px) { #netstat { top: calc(var(--bar-top) + 128px); font-size: 10px; } }
 @media (max-width: 640px) { #followcard { width: min(260px, calc(100vw - 24px)); } }
 #followcard .row { flex-wrap: wrap; }
 #followcard .row span { white-space: nowrap; }
@@ -268,7 +307,7 @@ body.touch #result-scroll { max-height: calc(100vh - 380px); max-height: calc(ro
 #followcard .foe .hpbar.big > div { background: linear-gradient(180deg, #ff9a7a, #d1301a); }
 
 /* ---------- compass (spotting) ---------- */
-#compass { position: absolute; left: 50%; top: 8px; transform: translateX(-50%); width: min(520px, calc(100vw - 230px)); height: 34px; z-index: 3;
+#compass { position: absolute; left: var(--cx); top: calc(var(--bar-top) + 8px); transform: translateX(-50%); width: min(520px, calc(100vw - 230px)); height: 34px; z-index: 3;
   background: linear-gradient(180deg, rgba(16,40,110,0.7), rgba(10,30,90,0.55)); border: 1px solid rgba(255,255,255,0.5); border-radius: 4px; overflow: hidden; color: #fff; font-size: 11px; }
 #compass .strip { position: absolute; inset: 0; }
 #compass .tick { position: absolute; top: 2px; transform: translateX(-50%); font-style: normal; color: #cfe0ff; }
@@ -288,12 +327,12 @@ body.touch #result-scroll { max-height: calc(100vh - 380px); max-height: calc(ro
   background: rgba(150, 20, 0, 0.82); color: #fff; font-weight: 700; font-size: 15px; text-align: center; }
 body.uianim #ringwarn { animation: ringpulse 1s ease-in-out infinite alternate; }
 @keyframes ringpulse { from { opacity: 0.7; } to { opacity: 1; } }
-#prompt { position: absolute; left: 50%; bottom: 58px; transform: translateX(-50%); z-index: 3; padding: 4px 12px; border-radius: 4px;
+#prompt { position: absolute; left: 50%; bottom: calc(var(--bar) + 24px); transform: translateX(-50%); z-index: 3; padding: 4px 12px; border-radius: 4px;
   background: rgba(0, 0, 0, 0.5); color: #fff; font-size: 13px; white-space: nowrap; pointer-events: none; }
 #compass b.ring { background: transparent; color: #ff7a3a; font-size: 13px; text-shadow: 0 0 2px #000; }
 
 /* ---------- touch pad (phones, tablets) ---------- */
-#touchpad { position: absolute; left: 0; right: 0; bottom: 40px; z-index: 35; pointer-events: none; display: flex; justify-content: space-between; align-items: flex-end; padding: 0 10px; }
+#touchpad { position: absolute; left: 0; right: 0; bottom: calc(var(--bar) + 6px); z-index: 35; pointer-events: none; display: flex; justify-content: space-between; align-items: flex-end; padding: 0 10px; }
 #touchpad .pad { display: grid; gap: 6px; pointer-events: auto; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
 /* No double-tap zoom anywhere while the pad is up (fast taps on keys, or on
    the gaps between them, zoomed the page on phones). Swipe scrolling stays. */
@@ -314,7 +353,7 @@ body.touch #chatlog { bottom: 220px; }
 body.touch #balloons { bottom: 380px; }
 @media (max-width: 640px) {
   #compass { width: calc(100vw - 24px); }
-  #rank { font-size: 11px; top: 6px; }
+  #rank { font-size: 11px; top: calc(var(--bar-top) + 6px); }
   #touchpad .pad.left { grid-template-columns: repeat(var(--cols, 3), 48px); }
   #touchpad .pad.right { grid-template-columns: repeat(var(--cols, 3), 42px); }
   #touchpad button small { font-size: 8px; }
@@ -332,5 +371,11 @@ body.touch #balloons { bottom: 380px; }
   .hpbar { width: 44px; }
 }
 /* A short screen: the title window centred between the top and the task bar. */
-@media (max-height: 760px) { #title { top: calc(50% - 17px); } }
+@media (max-height: 760px) { #title { top: var(--mid); } }
+/* All of the menu, down to the version, on a low screen (no more specific
+   than .listview li, so that the themes' own rows go over it). */
+@media (max-height: 640px) {
+  :where(body:not(.touch) #menu).listview li { padding-top: 3px; padding-bottom: 3px; }
+  :where(body:not(.touch) #menu).listview li::before { top: 4px; }
+}
 #tray span { white-space: nowrap; }

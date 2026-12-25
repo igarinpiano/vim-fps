@@ -4,9 +4,20 @@
 
 import { eqError } from './eq.js';
 import { SPEAKER_MODES } from './surround.js';
+import { DEFAULT_THEME, THEME_NAMES, findTheme } from './themes.js';
 
+/// (`canon`, for an enum: the value a spelling stands for, or null.)
 export const OPTIONS = {
   name: { type: 'string', def: '', desc: 'プレイヤー名 (次の接続から)' },
+  theme: {
+    type: 'enum',
+    values: THEME_NAMES,
+    def: DEFAULT_THEME,
+    canon: (v) => (findTheme(v) || { name: null }).name,
+    desc: '見た目のテーマ。窓・HUD・3D の世界・効果音がまとめて変わる (:theme で試しながら選ぶ、:theme 95 で直接)',
+  },
+  worldtheme: { type: 'bool', def: true, desc: 'テーマを 3D の世界にも使う (off: 窓・HUD・音だけ。遠くの敵が見づらいテーマで)' },
+  minimap: { type: 'enum', values: ['auto', 'on', 'off'], def: 'auto', desc: 'ミニマップ (m のマップと同じ内容。auto: テーマが使うときだけ)' },
   forward: { type: 'enum', values: ['k', 'j'], def: 'k', desc: '前進キー (もう一方が後退)' },
   sensitivity: { type: 'number', def: 12, min: 0.5, max: 1440, alias: ['sens'], desc: 'スコープ (VIEW の 2 段階目) で長押ししたときの初速 (度/秒)。この速さで微調整' },
   accelafter: { type: 'number', def: 450, min: 0, max: 5000, alias: ['aa'], desc: '長押しがこの時間 (ミリ秒) を超えたら加速を始める' },
@@ -76,6 +87,12 @@ export function resolveName(name) {
   return null;
 }
 
+/// What `v` means for an enum option (some take other spellings), or null.
+function enumValue(o, v) {
+  const c = o.canon ? o.canon(v) : v;
+  return o.values.includes(c) ? c : null;
+}
+
 export class Settings {
   constructor(storage) {
     this.store = toStore(storage);
@@ -109,7 +126,7 @@ export class Settings {
         const o = OPTIONS[k];
         if (o.type === 'number' && (typeof v === 'number' || v === 'inf')) this.values[k] = v === 'inf' ? Infinity : v;
         else if (o.type === 'bool' && typeof v === 'boolean') this.values[k] = v;
-        else if (o.type === 'enum' && o.values.includes(v)) this.values[k] = v;
+        else if (o.type === 'enum' && enumValue(o, v) != null) this.values[k] = enumValue(o, v);
         else if (o.type === 'string' && typeof v === 'string' && !(o.validate && o.validate(v))) this.values[k] = v;
       }
     } catch {
@@ -264,8 +281,8 @@ export class Settings {
       else v = n;
       if (v < o.min || v > o.max) return `E474: Invalid argument: ${tok} (${o.min}〜${o.max === Infinity ? 'inf' : o.max})`;
     } else if (o.type === 'enum') {
-      if (!['=', ':'].includes(op) || !o.values.includes(val)) return `E474: Invalid argument: ${tok} (${o.values.join(' / ')})`;
-      v = val;
+      v = ['=', ':'].includes(op) ? enumValue(o, val) : null;
+      if (v == null) return `E474: Invalid argument: ${tok} (${o.values.join(' / ')})`;
     } else {
       if (!['=', ':'].includes(op)) return `E474: Invalid argument: ${tok}`;
       if (o.maxlen && val.length > o.maxlen) return `E474: Invalid argument: ${name} (${o.maxlen} 文字まで)`;
@@ -284,5 +301,12 @@ export class Settings {
   complete(prefix) {
     const names = [...Object.keys(OPTIONS), 'smooth', 'all'];
     return names.filter((n) => n.startsWith(prefix));
+  }
+
+  /// ... and for a partial value, after `name=` (options with a fixed list
+  /// of values only).
+  completeValue(rawName, prefix) {
+    const o = OPTIONS[resolveName(rawName)];
+    return o && o.type === 'enum' ? o.values.filter((v) => v.startsWith(prefix)) : [];
   }
 }

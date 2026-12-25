@@ -15,6 +15,11 @@ import { VERSION } from './version.js';
 import { halfWidth } from './lens.js';
 import { BOOT_TIME, deathScreen } from './death.js';
 import { EQ_PRESETS, EQ_TYPE_NAMES, parseEq, formatEq, eqGraph, apoToEq, looksLikeApo } from './eq.js';
+import { THEMES, DEFAULT_THEME, findTheme, completeTheme } from './themes.js';
+import { ThemeHud } from './themehud.js';
+import { decorate, lettering } from './themedeco.js';
+import { paint } from './worldart.js';
+import { Radar, inShades, mapColors, mapLegend, paintField, paintPickup, paintRing } from './mapview.js';
 
 const $ = (id) => document.getElementById(id);
 const DEG = Math.PI / 180;
@@ -36,6 +41,8 @@ const sound = new Sound(settings);
 const aim = new Aim(settings);
 let renderer = null;
 let serverInfo = null;
+// The theme on (:theme, themes.js). What it words or colours asks here.
+let theme = findTheme(settings.get('theme')) || THEMES[0];
 
 // ---------------------------------------------------------------- state
 
@@ -86,6 +93,8 @@ const game = {
   myStep: 0,
   bob: 0,
   kick: 0,
+  // Kills since you last (re)spawned (some themes show them).
+  streak: 0,
   leaving: false,
   // Watching (spectator, or out of a no-respawn round): whom we follow
   // (player id), or a free camera {x, y, z, yaw, pitch}.
@@ -124,6 +133,7 @@ function resetGame() {
     ads: false,
     zoom: 0,
     turnLeft: 0,
+    streak: 0,
     intermission: null,
     lobby: false,
     countdown: null,
@@ -210,6 +220,48 @@ function gunName(g) {
   return (GUNS[g] || { name: g || '—' }).name;
 }
 
+/// The theme's own wording for `key` (themes.js: words), or null when it
+/// leaves it to the game.
+function word(key, ...args) {
+  const w = theme.words && theme.words[key];
+  if (w === undefined) return null;
+  return typeof w === 'function' ? w(...args) : w;
+}
+
+/// Lines of a theme's wording into an element: [class, text, more text …],
+/// a <div> each with a <span> per text (never HTML; a line of class `px` is
+/// drawn in big dots). What has not changed is left alone, so a countdown
+/// on one line does not start the animations of the others over.
+function paintLines(el, lines) {
+  if (el.dataset.by !== theme.name) {
+    el.dataset.by = theme.name;
+    el.textContent = '';
+  }
+  lines.forEach(([cls, ...parts], i) => {
+    let div = el.children[i];
+    if (!div) {
+      div = document.createElement('div');
+      el.appendChild(div);
+    }
+    if (div.className !== cls) div.className = cls;
+    parts.forEach((text, j) => {
+      let span = div.children[j];
+      if (!span) {
+        span = document.createElement('span');
+        div.appendChild(span);
+      }
+      if (!/\bpx\b/.test(cls)) return setText(span, text);
+      if (span.dataset.px === text) return;
+      span.dataset.px = text;
+      span.innerHTML = lettering(text);
+      span.setAttribute('role', 'img');
+      span.setAttribute('aria-label', text);
+    });
+    while (div.children.length > parts.length) div.lastChild.remove();
+  });
+  while (el.children.length > lines.length) el.lastChild.remove();
+}
+
 function fmtTime(s) {
   s = Math.max(0, Math.round(s));
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
@@ -255,6 +307,7 @@ function closeMsg() {
 function showBase(mode) {
   show('title', mode === 'menu');
   show('customwin', mode === 'form');
+  show('themewin', mode === 'theme');
 }
 
 const HELP = [
@@ -313,6 +366,9 @@ const HELP = [
   '  :speakers            サラウンド (5.1 / 7.1 など) の設定とスピーカーのテスト (:speakers test)',
   '  :set nospatial       空間オーディオ (遠くの音・壁の向こうの音がこもる、建物の響き) を切る  :set reverb=50 響きを半分に',
   '  :eq                  イコライザー (低音を強くするなど。:eq bass  :eq steps  :eq off  :eq load でファイル)',
+  '  :theme               テーマ (窓・HUD・3D の世界・効果音をまとめて着せ替え)。j / k で試して Enter',
+  '  :theme 95            Windows 95 風に    :theme gta6    GTA 6 風に    :theme xp    元に戻す',
+  '  :set noworldtheme    テーマを窓・HUD・音だけにして、3D の世界はいつもの見た目に  :set minimap=on ミニマップを出す',
   '  :skin                スキン (テクスチャ・効果音・UI の色をまとめたもの)',
   '  :mkvimrc             設定を .vimfpsrc に書き出す  :source  .vimfpsrc を読み込む (:help config)',
   '',
@@ -463,15 +519,45 @@ $('cmdinput').addEventListener('keydown', (e) => {
     input.value = history[histPos] || '';
   } else if (e.key === 'Tab') {
     e.preventDefault();
-    const m = input.value.match(/^(se|set)\s+(.*?)([a-z]*)$/);
-    if (m) {
-      const cands = settings.complete(m[3].replace(/^no/, ''));
-      if (cands.length) input.value = `${m[1]} ${m[2]}${m[3].startsWith('no') ? 'no' : ''}${cands[0]}`;
-      if (cands.length > 1) balloon('候補', cands.join(' '));
-    }
+    completeCommand(input, e.shiftKey ? -1 : 1);
   }
   e.stopPropagation();
 });
+
+/// What Tab last put into the command line: { value, head, cands, i }.
+let completed = null;
+
+/// Tab: completes option names and values (:set) and themes (:theme).
+/// Again: the next candidate (Shift: the one before).
+function completeCommand(input, step) {
+  if (completed && completed.value === input.value && completed.cands.length > 1) {
+    const n = completed.cands.length;
+    completed.i = (completed.i + step + n) % n;
+  } else {
+    completed = candidatesFor(input.value);
+    if (!completed) return;
+    if (completed.cands.length > 1) balloon('候補', completed.cands.join(' '));
+  }
+  completed.value = completed.head + completed.cands[completed.i];
+  input.value = completed.value;
+}
+
+function candidatesFor(line) {
+  let m = line.match(/^(th|theme|colo|colorscheme)\s+(\S*)$/);
+  let head;
+  let cands;
+  if (m) {
+    head = `${m[1]} `;
+    cands = completeTheme(m[2]);
+  } else if ((m = line.match(/^((?:se|set)\s+(?:.*\s)?([a-z]+)[=:])(\S*)$/))) {
+    head = m[1];
+    cands = m[2] === 'theme' ? completeTheme(m[3]) : settings.completeValue(m[2], m[3]);
+  } else if ((m = line.match(/^(se|set)\s+(.*?)([a-z]*)$/))) {
+    head = `${m[1]} ${m[2]}${m[3].startsWith('no') ? 'no' : ''}`;
+    cands = settings.complete(m[3].replace(/^no/, ''));
+  }
+  return cands && cands.length ? { head, cands, i: 0 } : null;
+}
 
 function submitCommand() {
   const line = $('cmdinput').value.trim();
@@ -596,6 +682,13 @@ function runCommand(line) {
     case 'mkvimrc!':
       mkvimrc(true);
       break;
+    case 'th':
+    case 'theme':
+    case 'themes':
+    case 'colo':
+    case 'colorscheme':
+      themeCommand(args.trim());
+      break;
     case 'skin':
     case 'skins':
       skinCommand(args.trim());
@@ -652,6 +745,8 @@ async function fullscreen() {
 // The look and sound come from a stack of skins (skin.js), each over the one
 // before: the one served with the game (web/assets/skin.json), the host's
 // (`vimfps host --skin`), yours (`:skin`), then single textures (`:texture`).
+// A theme (`:theme`) goes in under yours: it is a whole look of its own, so
+// it takes the place of the first two (all but the sounds it does not have).
 
 const texStore = new TextureStore(window.indexedDB);
 const skinStore = new SkinStore(window.indexedDB);
@@ -667,7 +762,7 @@ const sessionSkins = new Map();
 const imageCache = new Map();
 let lookGen = 0;
 let uiApplied = [];
-const FROM = { site: '同梱', host: 'ホスト', mine: 'スキン', browser: ':texture' };
+const FROM = { site: '同梱', host: 'ホスト', theme: 'テーマ', mine: 'スキン', browser: ':texture' };
 
 function cachedImage(src) {
   if (!imageCache.has(src)) {
@@ -689,18 +784,44 @@ function applyTextures() {
     const t = texState.get(slot);
     const have = renderer.textures.get(slot);
     const size = t ? t.size : null;
-    if ((t ? t.image : null) === (have ? have.tex.image : null) && (!t || have.size === size)) continue;
-    renderer.setTexture(slot, t ? t.image : null, size);
+    if ((t ? t.image : null) === (have ? have.tex.image : null) && (!t || (have.size === size && !!have.tint === !!t.tint))) continue;
+    renderer.setTexture(slot, t ? t.image : null, size, t);
   }
 }
 
+/// The world of the theme on, or null: the usual one (the xp theme, or
+/// :set noworldtheme).
+function themeWorld() {
+  return (settings.get('worldtheme') && theme.world) || null;
+}
+
+/// The theme as a layer of the stack: painted surfaces (worldart.js) and
+/// tunes (audio.js) instead of files. null: the theme has nothing to add.
+function themeLayer() {
+  if (theme.name === DEFAULT_THEME) return null;
+  const world = themeWorld();
+  const textures = {};
+  for (const [slot, t] of Object.entries((world && world.textures) || {})) {
+    // Skies end in the colour of the haze at the horizon.
+    const opts = slot === 'sky' ? { horizon: world.fog, ...t.opts } : t.opts;
+    textures[slot] = { ...t, opts, name: t.paint };
+  }
+  const sounds = {};
+  for (const [ev, notes] of Object.entries(theme.tunes || {})) sounds[ev] = { notes };
+  return { name: theme.title, textures, sounds, ui: {}, warnings: [] };
+}
+
 /// The layers merged, item by item: { textures, sounds, ui } with `from`
-/// (site / host / mine) on each.
+/// (site / host / theme / mine) on each.
 function mergedSkin() {
   const out = { textures: {}, sounds: {}, ui: {}, from: { sounds: {}, ui: {} } };
-  for (const key of ['site', 'host', 'mine']) {
-    const layer = skins[key];
+  const layers = { ...skins, theme: themeLayer() };
+  for (const key of ['site', 'host', 'theme', 'mine']) {
+    let layer = layers[key];
     if (!layer) continue;
+    // Under a theme, only the sounds of these are left; with the usual
+    // world (:set noworldtheme), their textures too.
+    if (layers.theme && (key === 'site' || key === 'host')) layer = { ...layer, textures: themeWorld() ? {} : layer.textures, ui: {} };
     for (const [slot, t] of Object.entries(layer.textures)) out.textures[slot] = { ...t, from: key };
     for (const [ev, src] of Object.entries(layer.sounds)) {
       out.sounds[ev] = src;
@@ -732,6 +853,10 @@ async function refreshLook() {
     const o = texOverrides.get(slot);
     const t = o ? { src: o.blob, size: o.size, name: o.name, from: 'browser' } : m.textures[slot];
     if (!t) continue;
+    if (t.paint) {
+      next.set(slot, { image: paint(t.paint, t.opts), size: t.size || TEXTURE_SLOTS[slot].size, from: t.from, name: t.name, pixel: !!t.pixel, tint: !!t.tint });
+      continue;
+    }
     try {
       next.set(slot, { image: await cachedImage(t.src), size: t.size || TEXTURE_SLOTS[slot].size, from: t.from, name: t.name || '' });
     } catch {
@@ -970,7 +1095,7 @@ function textureLines() {
   const L = ['自分の画像を、地形はそのままに面へ貼ります (このブラウザーに保存され、どのスキンよりも優先されます)。', ''];
   for (const [slot, o] of Object.entries(TEXTURE_SLOTS)) {
     const t = texState.get(slot);
-    const state = !t ? '—' : `${FROM[t.from] || t.from}: ${t.name || '画像'} (${t.image.naturalWidth}×${t.image.naturalHeight}${o.size ? `、1 枚 ${t.size} m` : ''})`;
+    const state = !t ? '—' : `${FROM[t.from] || t.from}: ${t.name || '画像'} (${t.image.naturalWidth || t.image.width}×${t.image.naturalHeight || t.image.height}${o.size ? `、1 枚 ${t.size} m` : ''})`;
     L.push(`  ${slot.padEnd(7)} ${o.label.padEnd(12)} ${state}`);
   }
   L.push('');
@@ -1184,12 +1309,13 @@ function showSounds() {
   sound.wake();
   const st = sound.sampleStatus();
   const m = mergedSkin();
-  const word = { file: '再生できます', none: 'ファイルなし (無音)', '?': '確認中 (キーを押してからもう一度)' };
+  const state = { file: '再生できます', tune: '合成音', none: 'ファイルなし (無音)', '?': '確認中 (キーを押してからもう一度)' };
   const L = ['次の場面で、スキンの "sounds" に書いた音声ファイルを鳴らします。', ''];
   for (const [name, when] of Object.entries(EVENT_SOUNDS)) {
     const src = m.sounds[name];
-    const from = src ? `${FROM[m.from.sounds[name]]}: ${typeof src === 'string' ? src.split('/').pop() : Array.isArray(src) ? `${name}.wav` : 'ファイル'}` : '—';
-    L.push(`  ${name.padEnd(9)} ${when.padEnd(22)} ${word[st[name]].padEnd(14)} ${from}`);
+    const what = !src ? '' : typeof src === 'string' ? src.split('/').pop() : Array.isArray(src) ? `${name}.wav` : src.notes ? theme.title : 'ファイル';
+    const from = src ? `${FROM[m.from.sounds[name]]}: ${what}` : '—';
+    L.push(`  ${name.padEnd(9)} ${when.padEnd(22)} ${state[st[name]].padEnd(14)} ${from}`);
   }
   L.push('');
   L.push('  .wav / .mp3 / .ogg を読みます。音量は :set volume=70。ファイルが無い場面では何も鳴りません (被弾だけは合成音)。');
@@ -1304,8 +1430,9 @@ async function skinLines() {
   const row = (label, layer, extra = '') => L.push(`  ${label.padEnd(14)} ${layer ? `${layer.name}  (${skinSummary(layer)})` : '—'}${extra}`);
   row('1. 同梱', skins.site);
   row('2. ホスト', skins.host, serverInfo && serverInfo.skin && !skins.host ? '  (読み込めませんでした)' : '');
-  row('3. 自分のスキン', skins.mine, profile.get('skin') && !skins.mine ? `  ("${profile.get('skin')}" はこのブラウザーにありません)` : '');
-  L.push(`  ${'4. :texture'.padEnd(14)} ${texOverrides.size ? [...texOverrides.keys()].join(', ') : '—'}`);
+  L.push(`  ${'3. テーマ'.padEnd(14)} ${theme.name === DEFAULT_THEME ? '—' : `${theme.title}  (使っている間は 1 と 2 の代わり。:theme)`}`);
+  row('4. 自分のスキン', skins.mine, profile.get('skin') && !skins.mine ? `  ("${profile.get('skin')}" はこのブラウザーにありません)` : '');
+  L.push(`  ${'5. :texture'.padEnd(14)} ${texOverrides.size ? [...texOverrides.keys()].join(', ') : '—'}`);
   L.push('');
   L.push('このブラウザーに入っているスキン:');
   const recs = await listSkinRecords();
@@ -1352,6 +1479,7 @@ const CONFIG_HELP = [
   '',
   '.vimfpsrc: 設定を 1 つのテキストファイルに。Vim の vimrc と同じ書き方 (" から行末までコメント)',
   '  set adssens=30 forward=j nocompass      :set と同じ',
+  '  set theme=95                            テーマ (:theme で一覧)',
   '  skin my-skin                            このブラウザーに入れたスキンを使う (skin off で使わない)',
   '  custom bots=8 skill=4 rule=last time=15 カスタムマッチのフォームの値',
   '  host bots=5 time-limit=15 tunnel        vimfps host のオプション (~/.vimfpsrc に置くと host が読みます)',
@@ -1369,7 +1497,7 @@ const CONFIG_HELP = [
   `  sounds:   ${Object.keys(EVENT_SOUNDS).join(' ')}`,
   `  ui:       ${Object.keys(UI_VARS).join(' ')}`,
   '',
-  '  重なる順 (下ほど優先): 同梱 (web/assets/skin.json) < ホスト (vimfps host --skin DIR) < 自分のスキン (:skin) < :texture',
+  '  重なる順 (右ほど優先): 同梱 (web/assets/skin.json) < ホスト (vimfps host --skin DIR) < テーマ (:theme) < 自分のスキン (:skin) < :texture',
   '  :skin で一覧と使い方。フォルダーや zip をこのページにドロップすると入ります',
 ];
 
@@ -1384,6 +1512,212 @@ function hostLines() {
     '              no-respawn no-ring no-tanks no-update-check no-network-check web skin',
     `  くわしくは ${DOC_URL}`,
   ];
+}
+
+// ---------------------------------------------------------------- themes
+//
+// A theme (themes.js) is on as <html data-theme="…">, which its part of
+// themes.css goes by. The rest of it is put on here: what the windows are
+// called, the world (render.js), the sounds and textures (its layer of the
+// skins above) and the read-outs it brings along (themehud.js).
+
+const themeHud = new ThemeHud($('themehud'));
+const radar = new Radar($('radar').firstElementChild);
+// How it is shown (themes.css), read once each time it appears.
+let radarRound = null;
+
+/// The names in the title bars, as index.html has them.
+const WINDOW_TITLES = {};
+for (const id of ['title', 'inventory', 'mapwin', 'chatwin', 'cmdwin', 'customwin', 'themewin', 'resultwin']) WINDOW_TITLES[id] = windowTitle(id).textContent;
+const TITLE_LOGO = $('title-logo').innerHTML;
+const MAP_LEGEND = $('map-hint').innerHTML;
+const TITLE_TAG = $('title-tag').textContent;
+
+function windowTitle(id) {
+  return document.querySelector(`#${id} .titlebar span`);
+}
+
+/// Puts the theme named in the settings on the page and the world.
+function applyTheme() {
+  theme = findTheme(settings.get('theme')) || THEMES[0];
+  if (theme.name === DEFAULT_THEME) delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme = theme.name;
+  frameBox = null;
+  radarRound = null;
+  const names = word('windows') || {};
+  for (const [id, text] of Object.entries(WINDOW_TITLES)) setText(windowTitle(id), names[id] ?? text);
+  // (A theme's logo is markup of ours, from themes.js.)
+  const logo = word('logo') || TITLE_LOGO;
+  $('title-logo').innerHTML = logo.px ? lettering(logo.px, logo.rough) : logo;
+  const tag = word('tag') ?? TITLE_TAG;
+  setText($('title-tag'), Array.isArray(tag) ? tag[Math.floor(Math.random() * tag.length)] : tag);
+  $('map-hint').innerHTML = theme.map ? mapLegend(mapColors(theme)) : MAP_LEGEND;
+  decorate($('deco'), theme.name);
+  themeHud.set(theme.hud || null);
+  applyMode(vim.mode);
+  applyWorld();
+  refreshLook();
+  if (vim.mode === 'menu') renderMenu();
+  if (vim.mode === 'map') drawMap();
+  layoutHud(true);
+}
+
+/// The world's part of the theme, onto the renderer (once there is one).
+function applyWorld() {
+  if (!renderer) return;
+  // The usual look keeps the size the canvas always had; the others may
+  // have another frame around the view, and are drawn pixel for pixel.
+  renderer.setLook(themeWorld(), theme.name !== DEFAULT_THEME);
+}
+
+/// How much of the page the frame around the view takes (px): the bars at
+/// the bottom, the top and the left (style.css: --bar …).
+let frameBox = null;
+function frameInsets() {
+  if (!frameBox) {
+    const cs = getComputedStyle(document.documentElement);
+    const px = (k) => parseFloat(cs.getPropertyValue(k)) || 0;
+    frameBox = { bottom: px('--bar'), top: px('--bar-top'), left: px('--bar-left') };
+  }
+  return frameBox;
+}
+window.addEventListener('resize', () => {
+  frameBox = null;
+  radarRound = null;
+});
+
+/// :theme — alone, the list to try them on; with a name, that one.
+function themeCommand(arg) {
+  if (!arg) return openThemes();
+  const t = findTheme(arg);
+  if (!t) return balloon(`E185: Cannot find color scheme '${arg}'`, `${THEMES.map((x) => x.name).join(' / ')} (:theme で一覧)`, 'err');
+  settings.command([`theme=${t.name}`]);
+  return sayTheme(t);
+}
+
+/// Says which theme is on, in place of what was said of the one before.
+let themeSaid = null;
+function sayTheme(t) {
+  if (themeSaid) themeSaid.remove();
+  balloon(`テーマ: ${t.title}`, themeNote(t));
+  themeSaid = $('balloons').lastChild;
+}
+
+function themeNote(t) {
+  if (t.name === DEFAULT_THEME) return t.desc;
+  const usual = settings.get('worldtheme') ? '' : ' · 3D の世界はいつもの見た目のまま (:set worldtheme で一緒に)';
+  return `${t.desc}${usual} · :theme xp で元に戻ります`;
+}
+
+// The list of themes: the row, where it was opened from, and the theme to
+// go back to when it is closed without choosing.
+const picker = { sel: 0, back: 'menu', was: DEFAULT_THEME, open: false };
+
+function openThemes() {
+  const m = vim.mode;
+  picker.back = ['msg', 'command', 'insert', 'inventory', 'map', 'view', 'theme'].includes(m) ? (game.map ? 'normal' : 'menu') : m;
+  picker.was = theme.name;
+  picker.open = true;
+  picker.sel = THEMES.indexOf(theme);
+  showBase('theme');
+  vim.setMode('theme');
+  renderThemes();
+}
+
+function renderThemes() {
+  const ol = $('theme-list');
+  ol.innerHTML = '';
+  THEMES.forEach((t, i) => {
+    const li = document.createElement('li');
+    li.className = `${i === picker.sel ? 'sel' : ''}${t.name === picker.was ? ' on' : ''}`;
+    const chips = (t.chips || []).map((c) => `<i style="background:${c}"></i>`).join('');
+    li.innerHTML = `<span class="chips">${chips}</span><b>${esc(t.name)}</b> — ${esc(t.title)}<span class="sub">${esc(t.desc)}</span>`;
+    ol.appendChild(li);
+  });
+  const sel = ol.children[picker.sel];
+  if (sel && sel.scrollIntoView) sel.scrollIntoView({ block: 'nearest' });
+}
+
+/// Moves in the list and tries that theme on (it is kept with Enter).
+function themeMove(n, absolute) {
+  const last = THEMES.length - 1;
+  const to = absolute ? (n < 0 ? last : n) : picker.sel + n;
+  const sel = Math.max(0, Math.min(last, to));
+  if (sel === picker.sel) return;
+  picker.sel = sel;
+  settings.set('theme', THEMES[sel].name);
+  renderThemes();
+  sound.event('startup');
+}
+
+/// Closes the list: the theme tried on stays (`keep`), or the one from
+/// before comes back. Also when something else takes the screen (a match
+/// that ends, a lost connection): see the mode callback.
+function closeThemes(keep) {
+  if (!picker.open) return;
+  picker.open = false;
+  if (keep) settings.save();
+  else if (theme.name !== picker.was) settings.set('theme', picker.was);
+  show('themewin', false);
+  if (vim.mode !== 'theme') return;
+  showBase(picker.back);
+  vim.setMode(picker.back);
+  syncMode();
+  if (keep && theme.name !== picker.was) sayTheme(theme);
+}
+
+/// What the theme's own read-outs show (themehud.js), once a frame.
+function updateThemeHud(now) {
+  const el = $('radar');
+  const want = settings.get('minimap');
+  const on = (want === 'on' || (want === 'auto' && !!theme.minimap)) && game.alive && !game.watching && game.intermission == null;
+  el.classList.toggle('hidden', !on);
+  document.body.classList.toggle('radar', on);
+  if (!on) radarRound = null;
+  else {
+    if (radarRound === null) {
+      radarRound = getComputedStyle(el).borderTopLeftRadius === '50%';
+      radar.resize(el.clientWidth, el.clientHeight);
+    }
+    const mine = game.myTank;
+    radar.draw({
+      map: game.map,
+      x: game.pos.x,
+      z: game.pos.z,
+      yaw: game.yaw,
+      col: mapColors(theme),
+      round: radarRound,
+      pickups: lastPickups,
+      shots: game.shots.filter((s) => now - s.t < 3500),
+      tanks: game.tanks.map((t) => ({ x: t.x, z: t.z, yaw: t.yaw, mine: t.id === mine, driven: t.driver != null })),
+      ring: game.ring,
+    });
+  }
+  if (!theme.hud) return;
+  const r = game.roster.get(game.myId);
+  const tank = myTank();
+  const gun = heldGun();
+  const sp = game.specs || {};
+  themeHud.update({
+    me: game.watching ? null : game.me,
+    name: r ? r.name : settings.get('name'),
+    kills: r ? r.kills : 0,
+    deaths: r ? r.deaths : 0,
+    streak: game.streak,
+    tank: tank ? { hp: Math.max(0, tank.hp), max: sp.tank_hp || 400, reload: tank.reload } : null,
+    gun,
+    gunName: gun ? gunName(gun.gun) : '',
+    // What is in the hands, as the inventory calls it.
+    held: () => (tank ? '戦車' : (invEntries().find((e) => e.slot === game.me.inv.sel) || {}).label || ''),
+    // Shots in a full magazine; how much one can carry.
+    mag: gun ? ((sp.guns || []).find((g) => g.id === gun.gun) || {}).mag : 0,
+    most: { medkits: sp.max_medkits || 3 },
+    mode: MODES[vim.mode] || '',
+    sneak: game.sneak,
+    x: game.pos.x,
+    z: game.pos.z,
+    half: game.map.half,
+  });
 }
 
 // ---------------------------------------------------------------- chat
@@ -1450,7 +1784,7 @@ function renderInventory() {
     const li = document.createElement('li');
     if (i === invCursor) li.className = 'sel';
     if (!r.ok) li.classList.add('disabled');
-    li.innerHTML = `${r.slot === sel ? '▶ ' : ''}${esc(r.label)}<span class="sub">${esc(r.sub)}</span>`;
+    li.innerHTML = `${r.slot === sel ? `${word('hand') || '▶'} ` : ''}${esc(r.label)}<span class="sub">${esc(r.sub)}</span>`;
     list.appendChild(li);
   });
 }
@@ -1473,33 +1807,35 @@ function invSelect(n, absolute) {
 
 const PLAYER_HUES = [0.0, 0.58, 0.12, 0.33, 0.8, 0.5, 0.05, 0.68, 0.22, 0.9];
 
+let mapDrawn = 0;
+
 function drawMap() {
+  if (!game.map) return;
+  const col = mapColors(theme);
+  // Few colours take a pass over every pixel: ten times a second will do.
+  if (col.shades) {
+    const now = performance.now();
+    if (now - mapDrawn < 100) return;
+    mapDrawn = now;
+  }
   const c = $('mapcanvas');
   const ctx = c.getContext('2d');
+  paintMap(ctx, c.width, col);
+  if (col.shades) inShades(ctx, c.width, c.height, col.shades);
+}
+
+function paintMap(ctx, W, col) {
   const map = game.map;
-  if (!map) return;
-  const W = c.width;
   const k = W / (map.half * 2);
   const tx = (x) => (x + map.half) * k;
-  ctx.fillStyle = '#6fae4a';
-  ctx.fillRect(0, 0, W, W);
-  const col = { wall: '#d9d0b8', roof: 'rgba(154,90,58,0.55)', rock: '#8b8d90', cover: '#b9a774', crate: '#9c7240', trunk: '#2f7a35', fence: '#555' };
-  for (const s of map.solids) {
-    ctx.fillStyle = col[s.kind] || '#999';
-    ctx.fillRect(tx(s.min.x), tx(s.min.z), Math.max(1.5, (s.max.x - s.min.x) * k), Math.max(1.5, (s.max.z - s.min.z) * k));
-  }
-  const pc = { ar: '#2f6fd6', smg: '#2f6fd6', sg: '#2f6fd6', sr: '#2f6fd6', medkit: '#d83a3a', grenade: '#1d5a12', ammo: '#e0b52a' };
-  for (const p of renderer ? [...lastPickups] : []) {
-    ctx.fillStyle = pc[p.kind] || '#fff';
-    ctx.beginPath();
-    ctx.arc(tx(p.x), tx(p.z), 3.5, 0, Math.PI * 2);
-    ctx.fill();
-  }
+  const font = `12px ${theme.world?.labels?.font || 'system-ui, sans-serif'}`;
+  paintField(ctx, map, W, col);
+  for (const p of renderer ? [...lastPickups] : []) paintPickup(ctx, tx(p.x), tx(p.z), 3.5, col, p.kind);
   // Gunfire heard in the last seconds.
   const now = performance.now();
   for (const sh of game.shots) {
     if (now - sh.t > 3500) continue;
-    ctx.strokeStyle = '#ff2020';
+    ctx.strokeStyle = col.shot;
     ctx.lineWidth = 2;
     ctx.beginPath();
     ctx.arc(tx(sh.x), tx(sh.z), 7, 0, Math.PI * 2);
@@ -1511,7 +1847,7 @@ function drawMap() {
     ctx.save();
     ctx.translate(tx(mine ? game.pos.x : t.x), tx(mine ? game.pos.z : t.z));
     ctx.rotate(-t.yaw);
-    ctx.fillStyle = t.driver != null ? '#1f3d12' : '#55632f';
+    ctx.fillStyle = t.driver != null ? col.driven : col.tank;
     ctx.strokeStyle = mine ? '#fff' : '#000';
     ctx.lineWidth = 1.5;
     ctx.fillRect(-5, -6.5, 10, 13);
@@ -1526,38 +1862,15 @@ function drawMap() {
     ctx.stroke();
   }
   // The ring: now (red), and where it is going (white, dashed).
-  const ring = game.ring;
-  if (ring) {
-    ctx.save();
-    // Outside the circle, the field is dimmed.
-    ctx.fillStyle = 'rgba(255, 70, 20, 0.22)';
-    ctx.beginPath();
-    ctx.rect(0, 0, W, W);
-    ctx.arc(tx(ring.x), tx(ring.z), ring.r * k, 0, Math.PI * 2, true);
-    ctx.fill('evenodd');
-    ctx.strokeStyle = '#ff4a1a';
-    ctx.lineWidth = 2.5;
-    ctx.beginPath();
-    ctx.arc(tx(ring.x), tx(ring.z), ring.r * k, 0, Math.PI * 2);
-    ctx.stroke();
-    if (ring.t >= 0) {
-      ctx.strokeStyle = '#fff';
-      ctx.lineWidth = 1.5;
-      ctx.setLineDash([6, 5]);
-      ctx.beginPath();
-      ctx.arc(tx(ring.nx), tx(ring.nz), ring.nr * k, 0, Math.PI * 2);
-      ctx.stroke();
-    }
-    ctx.restore();
-  }
+  if (game.ring) paintRing(ctx, game.ring, k, tx, [0, 0, W, W], col);
   // Watching: everyone, with names (the one followed in yellow).
   if (game.watching) {
     const snap = game.snaps[game.snaps.length - 1];
-    ctx.font = '12px system-ui, sans-serif';
+    ctx.font = font;
     for (const p of snap ? snap.players.values() : []) {
       if (!p.alive) continue;
       const followed = p.id === game.follow;
-      ctx.fillStyle = followed ? '#ffd400' : `hsl(${(PLAYER_HUES[p.id % PLAYER_HUES.length] * 360).toFixed(0)}, 65%, 50%)`;
+      ctx.fillStyle = followed ? col.view : col.player || `hsl(${(PLAYER_HUES[p.id % PLAYER_HUES.length] * 360).toFixed(0)}, 65%, 50%)`;
       ctx.strokeStyle = '#000';
       ctx.lineWidth = followed ? 2.5 : 1.5;
       ctx.beginPath();
@@ -1585,8 +1898,8 @@ function drawMap() {
     // Looking down, the view reaches less far across the ground.
     const reach = 46 * Math.max(0.35, Math.cos(game.camPitch || 0));
     const dir = -game.yaw - Math.PI / 2;
-    ctx.fillStyle = 'rgba(255, 212, 0, 0.28)';
-    ctx.strokeStyle = '#ffd400';
+    ctx.fillStyle = col.wedge;
+    ctx.strokeStyle = col.view;
     ctx.lineWidth = 2;
     ctx.beginPath();
     ctx.moveTo(cx, cz);
@@ -1594,7 +1907,7 @@ function drawMap() {
     ctx.closePath();
     ctx.fill();
     ctx.stroke();
-    ctx.fillStyle = '#ffd400';
+    ctx.fillStyle = col.view;
     ctx.strokeStyle = '#000';
     ctx.lineWidth = 1.5;
     ctx.beginPath();
@@ -1603,14 +1916,14 @@ function drawMap() {
     ctx.stroke();
     if (game.sky) {
       // From the sky: the spot in the middle of the screen.
-      ctx.strokeStyle = '#ffd400';
+      ctx.strokeStyle = col.view;
       ctx.lineWidth = 2;
       ctx.strokeRect(tx(game.sky.x) - 6, tx(game.sky.z) - 6, 12, 12);
     }
-    ctx.font = '12px system-ui, sans-serif';
+    ctx.font = font;
     ctx.lineWidth = 3;
     ctx.strokeStyle = '#000';
-    ctx.fillStyle = '#ffd400';
+    ctx.fillStyle = col.view;
     ctx.strokeText('視点', cx + 7, cz + 14);
     ctx.fillText('視点', cx + 7, cz + 14);
     return;
@@ -1619,7 +1932,7 @@ function drawMap() {
   ctx.save();
   ctx.translate(tx(game.pos.x), tx(game.pos.z));
   ctx.rotate(-game.yaw);
-  ctx.fillStyle = '#fff';
+  ctx.fillStyle = col.you;
   ctx.strokeStyle = '#000';
   ctx.beginPath();
   ctx.moveTo(0, -9);
@@ -1659,6 +1972,7 @@ function buildMenu() {
   menu.items.push({ label: 'URL を指定して接続', sub: ':connect URL', run: () => openCommand('connect ') });
   menu.items.push({ label: '操作説明', sub: ':help', run: () => showMsg(':help', HELP) });
   menu.items.push({ label: '設定', sub: ':options', run: () => showMsg(':options — :set で変更できます', optionsHelp()) });
+  menu.items.push({ label: 'テーマ', sub: ':theme · Windows 95 風・GTA 6 風など', run: () => openThemes() });
   menu.sel = Math.min(menu.sel, menu.items.length - 1);
   renderMenu();
 }
@@ -1681,9 +1995,12 @@ function renderMenu() {
 }
 
 function showTitle() {
+  closeThemes(false);
+  document.body.dataset.scene = 'title';
   show('title');
   show('hud', false);
-  for (const id of ['inventory', 'mapwin', 'chatwin', 'bsod', 'boot', 'resultwin', 'progress', 'customwin', 'lobbywin']) show(id, false);
+  hideDeath();
+  for (const id of ['inventory', 'mapwin', 'chatwin', 'resultwin', 'progress', 'customwin', 'lobbywin']) show(id, false);
   buildMenu();
   vim.setMode('menu');
 }
@@ -1853,9 +2170,12 @@ async function onWelcome(m) {
   const ok = await ensureRenderer();
   if (!ok) return leave();
   if (game.conn !== conn) return;
+  applyWorld();
   renderer.buildMap(m.map);
   applyTextures();
   renderer.setPickups(lastPickups);
+  closeThemes(false);
+  document.body.dataset.scene = 'game';
   show('title', false);
   show('hud');
   show('msgwin', false);
@@ -1958,15 +2278,17 @@ function onMessage(m) {
       const self = m.killer === m.victim;
       const dist = !self && m.dist ? ` · ${m.dist >= 10 ? Math.round(m.dist) : m.dist.toFixed(1)} m` : '';
       const mine = m.killer === game.myId && !self;
-      balloon(
+      const detail = `${how}${m.head ? ' · ヘッドショット' : ''}${dist}`;
+      const [head, body] = word('kill', { killer: nameOf(m.killer), victim: nameOf(m.victim), mine, self: self && !ring, ring, how: detail }) || [
         ring ? `${nameOf(m.victim)} はリングの外で倒れました` : self ? `${nameOf(m.victim)} は自爆しました` : mine ? `キル: ${nameOf(m.victim)}` : `${nameOf(m.killer)} ▶ ${nameOf(m.victim)}`,
-        `${how}${m.head ? ' · ヘッドショット' : ''}${dist}`,
-        'kill',
-      );
+        detail,
+      ];
+      balloon(head, body, `kill${mine ? ' mine' : ''}`);
+      if (mine) game.streak += 1;
       if (m.victim === game.myId && !game.watching) {
         game.alive = false;
         sound.event('error');
-        showBsod(self ? null : nameOf(m.killer), `${how}${m.head ? ' · ヘッドショット' : ''}${dist}`, m.cause);
+        showBsod(self ? null : nameOf(m.killer), detail, m.cause);
         if (vim.mode === 'view' || vim.mode === 'inventory' || vim.mode === 'map') vim.setMode('normal');
         // Nothing held goes on while dead or into the next life.
         releaseInputs();
@@ -2019,6 +2341,7 @@ function onMessage(m) {
       game.turnLeft = 0;
       game.myTank = null;
       game.tankView = null;
+      game.streak = 0;
       hideDeath();
       if (game.watching) stopWatching();
       resetControls();
@@ -2096,9 +2419,11 @@ function opponentOf(id, view) {
 // (narrowing if they must), and anything that would still overlap a box
 // already placed goes down below it. (Semi-transparent read-outs such as
 // :set netstat may overlap.)
-const TOP_HUD = ['rank', 'compass', 'watchbar', 'lobbywin', 'followcard', 'fps'];
+// (A theme's own read-outs, `th-…`, are placed by themes.css: the others
+// go around them.)
+const TOP_HUD = ['th-tl', 'th-tr', 'rank', 'compass', 'watchbar', 'lobbywin', 'followcard', 'fps'];
 /// In the corner: the bars in the middle step aside for these.
-const HUD_CORNER = new Set(['rank']);
+const HUD_CORNER = new Set(['rank', 'th-tr']);
 /// Centred bars that step aside rather than go down (the key line goes
 /// down: it is wide, and a narrower one wraps into more lines).
 const HUD_SIDESTEP = new Set(['compass']);
@@ -2109,6 +2434,7 @@ function layoutHud(force = false) {
   if (!force && now - hudLaidAt < 150) return;
   hudLaidAt = now;
   const placed = [];
+  const left = frameInsets().left + 12;
   const hits = (r, top, p) => r.left < p.right + 4 && r.right > p.left - 4 && top < p.bottom + 4 && top + r.height > p.top - 4;
   for (const id of TOP_HUD) {
     const el = $(id);
@@ -2126,7 +2452,7 @@ function layoutHud(force = false) {
       const corner = placed.find((p) => p.corner && hits(r, r.top, p));
       if (corner) {
         // Room from the left edge to the corner box.
-        const room = corner.left - 8 - (box.left + 12);
+        const room = corner.left - 8 - (box.left + left);
         if (room >= Math.min(r.width, 150)) {
           const w = Math.min(r.width, room);
           if (w < r.width) el.style.width = `${Math.floor(w)}px`;
@@ -2135,8 +2461,8 @@ function layoutHud(force = false) {
           r = el.getBoundingClientRect();
           // Never past the left edge (if it cannot narrow that far, it
           // goes down below the corner instead).
-          if (r.left < box.left + 12) {
-            el.style.left = `${Math.round(12 + r.width / 2)}px`;
+          if (r.left < box.left + left) {
+            el.style.left = `${Math.round(left + r.width / 2)}px`;
             r = el.getBoundingClientRect();
           }
         }
@@ -2240,10 +2566,25 @@ function showBsod(killer, how, cause = null) {
   renderBsod(null);
   show('boot', false);
   show('bsod');
+  document.body.classList.add('dead');
+}
+
+/// What a theme's wording gets to know about it.
+function deathFacts(left) {
+  const { killer, how, cause } = bsodState;
+  const r = game.roster.get(game.myId);
+  return { name: r ? r.name : settings.get('name') || 'you', killer, ring: cause === 'ring', how, count: left == null ? null : Math.max(0, Math.ceil(left - BOOT_TIME)), kills: r ? r.kills : 0 };
 }
 
 function renderBsod(left) {
   const { killer, how, cause } = bsodState;
+  const lines = word('death', deathFacts(left));
+  if (lines) paintLines($('bsod-text'), lines);
+  else renderStopScreen(killer, how, cause, left);
+}
+
+/// The usual one: a blue stop screen.
+function renderStopScreen(killer, how, cause, left) {
   const ring = cause === 'ring';
   const id = (killer ? `KILLED_BY_${killer}` : ring ? 'OUT_OF_RING' : 'SELF_DESTRUCT').toUpperCase().replace(/[^A-Z0-9_]/g, '_');
   const count = left == null ? '' : ` ${Math.max(0, Math.ceil(left - BOOT_TIME))}`;
@@ -2266,7 +2607,15 @@ function renderBsod(left) {
     `*** STOP: 0x000000DE (${bsodCode(killer)})`,
     '***  E492: Not an editor command: alive',
   ];
-  $('bsod-text').innerHTML = lines.join('\n');
+  const el = $('bsod-text');
+  delete el.dataset.by;
+  el.innerHTML = lines.join('\n');
+}
+
+/// The boot screen before the respawn: the theme's lines, or the usual one.
+function renderBoot() {
+  const lines = word('boot', deathFacts(0)) || [['', '再起動しています…']];
+  paintLines($('boot-text'), lines);
 }
 
 function updateDeath(serverLeft) {
@@ -2289,14 +2638,23 @@ function updateDeath(serverLeft) {
   } else if (screen === 'bsod') {
     renderBsod(left);
   } else if (!booting) {
+    renderBoot();
     show('bsod', false);
     show('boot');
   }
 }
 
+/// The usual stop screen covers the view. Where a theme leaves it in sight
+/// (greyed, behind a dialog) the view stands still, as it was when you
+/// fell: nobody gets to see more than others do.
+function viewStands() {
+  return theme.name !== DEFAULT_THEME && document.body.classList.contains('dead') && !renderer.stale;
+}
+
 function hideDeath() {
   show('bsod', false);
   show('boot', false);
+  document.body.classList.remove('dead');
 }
 
 function damageArc(from) {
@@ -2322,6 +2680,11 @@ function showResult(m) {
     body.appendChild(tr);
   });
   t.appendChild(body);
+  const rank = m.ranking.findIndex((r) => r.id === game.myId);
+  const mine = m.ranking[rank];
+  const banner = mine ? word('result', { name: mine.name, rank: rank + 1, total: m.ranking.length, kills: mine.kills, deaths: mine.deaths, won: rank === 0 }) : null;
+  if (banner) paintLines($('result-banner'), banner);
+  show('result-banner', !!banner);
   show('resultwin');
   hideDeath();
   // A long ranking scrolls: start where you are in it.
@@ -2543,8 +2906,8 @@ function applyLook(d) {
 
 const vim = new Vim(settings, {
   mode(mode, prev) {
-    setText($('mode'), MODES[mode] || mode.toUpperCase());
-    $('start').dataset.mode = MODES[mode] || '';
+    if (prev === 'theme') closeThemes(false);
+    applyMode(mode);
     $('crosshair').dataset.mode = mode === 'view' ? 'view' : mode === 'normal' ? 'normal' : 'other';
     show('inventory', mode === 'inventory');
     show('mapwin', mode === 'map');
@@ -2628,6 +2991,9 @@ const vim = new Vim(settings, {
       followNext(1);
     } else startSky();
   },
+  themeMove: (n, absolute) => themeMove(n, absolute),
+  themeKeep: () => closeThemes(true),
+  themeCancel: () => closeThemes(false),
   formMove: (n) => customMove(n),
   formChange: (n) => customChange(n),
   formSubmit: () => customSubmit(),
@@ -2716,6 +3082,14 @@ const vim = new Vim(settings, {
   },
 });
 
+/// The mode's name on the task bar (a theme may write it its own way).
+function applyMode(mode) {
+  const name = MODES[mode] || mode.toUpperCase();
+  setText($('mode'), word('mode', name) || name);
+  $('start').dataset.mode = MODES[mode] || '';
+  document.body.dataset.mode = MODES[mode] || '';
+}
+
 let imeTimer = null;
 window.addEventListener('keydown', (e) => {
   sound.wake();
@@ -2777,6 +3151,11 @@ settings.onChange((k, v) => {
   if (k === 'uianim') document.body.classList.toggle('uianim', v);
   if (k === 'showfps') show('fps', v);
   if (k === 'name' && vim.mode === 'menu') renderMenu();
+  if (k === 'theme' && v !== theme.name) applyTheme();
+  if (k === 'worldtheme') {
+    applyWorld();
+    refreshLook();
+  }
   // Guns on the ground change at once (players' guns on the next frame).
   if (k === 'cardboard' && renderer) renderer.setPickups(lastPickups);
 });
@@ -3051,7 +3430,7 @@ function frame(now) {
       pitch: game.pitch,
       fov: game.fov,
     };
-    renderer.render(cam, { ads: game.adsK, hide: scoped || !game.alive || !!tank, bob: bobY, kick: game.kick });
+    if (!viewStands()) renderer.render(cam, { ads: game.adsK, hide: scoped || !game.alive || !!tank, bob: bobY, kick: game.kick });
     sound.listener(cam.x, cam.y, cam.z, game.yaw, cam.pitch || 0);
     if (vim.mode === 'map') drawMap();
   }
@@ -3301,7 +3680,7 @@ function pipRect() {
   if (W < 900 || H < 540) return null;
   const w = Math.round(Math.max(280, Math.min(440, W * 0.26)));
   const h = Math.round((w * 9) / 16);
-  return { x: W - w - 14, y: H - h - 54, w, h };
+  return { x: W - w - 14, y: H - h - frameInsets().bottom - 20, w, h };
 }
 
 let pipKey = '';
@@ -3444,7 +3823,9 @@ function watchFrame(now, dt) {
       const flash = performance.now() - (muzzleAt.get(target.id) || -1e9) < 50;
       const inTank = target.tank != null;
       const scope = target.ads && target.gun === 'sr';
-      inset = { cam: eyesOf(target), rect, hide: target.id, vm: { held: inTank ? null : target.gun, ads: target.ads ? 1 : 0, kick: flash ? 0.04 : 0, flash, hide: inTank || scope } };
+      // (The frame is placed on the page, the view in the canvas.)
+      const at = frameInsets();
+      inset = { cam: eyesOf(target), rect: { ...rect, x: rect.x - at.left, y: rect.y - at.top }, hide: target.id, vm: { held: inTank ? null : target.gun, ads: target.ads ? 1 : 0, kick: flash ? 0.04 : 0, flash, hide: inTank || scope } };
     }
     showPip(rect, target ? nameOf(target.id) : '');
   } else if (game.sky) {
@@ -3593,7 +3974,7 @@ function ringLine() {
 function touchScene() {
   const m = vim.mode;
   if (m === 'insert' || m === 'command') return 'typing';
-  if (['menu', 'msg', 'form', 'inventory', 'map'].includes(m)) return m;
+  if (['menu', 'msg', 'form', 'inventory', 'map', 'theme'].includes(m)) return m;
   if (!game.conn || !game.map) return 'menu';
   if (m === 'spectate' && !resultScrolls()) return game.free || game.sky ? 'fly' : 'watch';
   if (resultScrolls()) return 'results';
@@ -3693,6 +4074,7 @@ function updateCompass(now) {
 
 function updateHud() {
   const me = game.me;
+  updateThemeHud(performance.now());
   show('watchbar', game.watching);
   if (game.watching || !me) {
     updateWatchHud();
@@ -3719,10 +4101,10 @@ function updateHud() {
   if (game.intermission != null) setText($('result-next'), resultNext());
 
   // Reload / heal progress.
-  const prog = tank ? (tank.reload >= 0 ? ['砲弾を装填中', tank.reload] : null) : me.reload >= 0 ? ['リロード', me.reload] : me.heal >= 0 ? ['回復中', me.heal] : null;
+  const prog = tank ? (tank.reload >= 0 ? ['砲弾を装填中', tank.reload, 'shell'] : null) : me.reload >= 0 ? ['リロード', me.reload, 'reload'] : me.heal >= 0 ? ['回復中', me.heal, 'heal'] : null;
   show('progress', !!prog && game.alive);
   if (prog) {
-    setText($('progress-title'), prog[0]);
+    setText($('progress-title'), (word('progress') || {})[prog[2]] || prog[0]);
     $('progress-fill').style.width = `${Math.round(prog[1] * 100)}%`;
   }
   if (!game.alive && game.respawnMode) updateDeath(me.respawn);
@@ -3730,7 +4112,7 @@ function updateHud() {
   // Outside the ring: a warning that cannot be missed.
   const out = game.alive ? ringOutside() : -1;
   show('ringwarn', out > 0);
-  if (out > 0) setText($('ringwarn-text'), `リングの外にいます — 円の中へ ${Math.ceil(out)} m (毎秒 −${game.ring.dps} HP)`);
+  if (out > 0) setText($('ringwarn-text'), word('ringwarn', Math.ceil(out), game.ring.dps) || `リングの外にいます — 円の中へ ${Math.ceil(out)} m (毎秒 −${game.ring.dps} HP)`);
   // What e would do here.
   const reach = tankInReach();
   const hint = tank ? (vim.mode === 'view' ? '' : 'e: 戦車を降りる · v: 砲を構える') : reach ? 'e: 戦車に乗る' : '';
@@ -3795,6 +4177,7 @@ $('chatform').addEventListener('submit', (e) => {
 // The × of each window works as Esc there.
 const CLOSERS = {
   customwin: () => customCancel(),
+  themewin: () => closeThemes(false),
   cmdwin: () => closeCommand(),
   chatwin: () => closeChat(),
   msgwin: () => closeMsg(),
@@ -3815,6 +4198,7 @@ for (const [id, fn] of Object.entries(CLOSERS)) {
 if (new URLSearchParams(location.search).has('debug')) window.vimfps = { game, settings, profile, sourceText, importBundle, skins, onMessage: (m) => onMessage(m), startPractice, addTextures, touch: () => touch.scene, sound };
 
 async function boot() {
+  applyTheme();
   showTitle();
   try {
     // Static hosting (GitHub Pages, file://) has no host to join.
