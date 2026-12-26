@@ -718,7 +718,10 @@ function setCommand(words) {
   const names = (list) => list.map((k) => (k === 'all' ? 'すべて初期値' : settings.format(k, settings.own(k)).trim())).join(' ');
   const done = names(r.changed);
   const notes = [...r.notes, ...(r.held.length ? [heldNote(r.held)] : [])];
-  if (r.error) return balloon(r.error, [done && `ここまでは設定しました: ${done}`, ...notes].filter(Boolean).join(' · '), 'err');
+  if (r.error) {
+    const left = r.left.length && `この後は設定していません: ${r.left.join(' ')}`;
+    return balloon(r.error, [done && `ここまでは設定しました: ${done}`, left, ...notes].filter(Boolean).join(' · '), 'err');
+  }
   if (r.lines.length) return showMsg(':set', done ? [...r.lines, '', `設定しました: ${done}`, ...notes] : r.lines);
   if (done) return balloon('設定しました', [done, ...notes].join(' · '));
   return balloon('変わりません', [`もう ${names(r.same)} です`, ...notes].join(' · '));

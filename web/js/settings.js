@@ -258,19 +258,20 @@ export class Settings {
 
   /// Runs the arguments of `:set` (a string, or tokens already split, as
   /// .vimfpsrc does: there `name=a\ b` keeps its space). Returns
-  /// { lines, error, changed, same, held, notes }: what to print, what went
-  /// wrong, the options changed, those named that already were so, those of
-  /// both that wait underneath the host's (share), and what else there is to
-  /// say. As in Vim, an error ends it there and what came before stays set
-  /// (and saved).
+  /// { lines, error, left, changed, same, held, notes }: what to print, what
+  /// went wrong, the words after it, the options changed, those named that
+  /// already were so, those of both that wait underneath the host's (share),
+  /// and what else there is to say. As in Vim, an error ends it there and what
+  /// came before stays set (and saved).
   command(args) {
     const lines = [];
     const changed = [];
     const same = [];
     const notes = [];
-    const out = (error) => ({
+    const out = (error, left = []) => ({
       lines,
       error,
+      left,
       changed: [...new Set(changed)],
       same: same.filter((k) => !changed.includes(k)),
       held: [...new Set([...changed, ...same])].filter((k) => this.isShared(k)),
@@ -286,12 +287,10 @@ export class Settings {
       return out(null);
     }
     let error = null;
-    for (const tok of tokens) {
-      error = this.one(tok, lines, changed, same, notes);
-      if (error) break;
-    }
+    let n = 0;
+    while (n < tokens.length && !error) error = this.one(tokens[n++], lines, changed, same, notes);
     if (changed.length) this.save();
-    return out(error);
+    return out(error, tokens.slice(n));
   }
 
   /// Sets an option, unless it is so already.

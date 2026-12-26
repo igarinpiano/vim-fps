@@ -117,6 +117,7 @@ test('an error ends :set there; what came before stays, and is kept', () => {
   const r = s.command('volume=30 name=foo bar turnangle=30');
   assert.match(r.error, /^E518: Unknown option: bar/);
   assert.deepEqual(r.changed, ['volume', 'name']);
+  assert.deepEqual(r.left, ['turnangle=30'], 'and what was not looked at is told');
   const t = new Settings(store);
   assert.equal(t.get('volume'), 30);
   assert.equal(t.get('name'), 'foo');
@@ -125,7 +126,7 @@ test('an error ends :set there; what came before stays, and is kept', () => {
 
 test('what is already so is told apart from what changed', () => {
   const s = new Settings(null);
-  assert.deepEqual(s.command('fov=80'), { lines: [], error: null, changed: [], same: ['fov'], held: [], notes: [] });
+  assert.deepEqual(s.command('fov=80'), { lines: [], error: null, left: [], changed: [], same: ['fov'], held: [], notes: [] });
   const r = s.command('fov=90 volume=70 nocompass');
   assert.deepEqual([r.changed, r.same], [['fov', 'compass'], ['volume']]);
   assert.deepEqual(s.command('smooth').same, ['smooth']);
