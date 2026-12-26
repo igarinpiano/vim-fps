@@ -2798,6 +2798,20 @@ const HUD_CORNER = new Set(['rank', 'th-tr']);
 const HUD_SIDESTEP = new Set(['compass']);
 let hudLaidAt = 0;
 
+/// The radar is at the top left on a touch screen: room for a bar beside it,
+/// from `top` down, `w` wide or as wide as what is on the right leaves (120
+/// px at least). { left, width, top }, or null.
+function besideRadar(radar, top, w, h, others, right) {
+  while (top < radar.bottom) {
+    const near = others.filter((p) => p.right > radar.right && p.top < top + h + 4 && p.bottom > top - 4);
+    const room = Math.min(right, ...near.map((p) => p.left - 8)) - radar.right - 8;
+    if (room >= 120) return { left: radar.right + 8, width: Math.min(w, Math.floor(room)), top };
+    if (!near.length) return null;
+    top = Math.min(...near.map((p) => p.bottom)) + 6;
+  }
+  return null;
+}
+
 function layoutHud(force = false) {
   const now = performance.now();
   if (!force && now - hudLaidAt < 150) return;
@@ -2805,6 +2819,8 @@ function layoutHud(force = false) {
   const placed = [];
   const left = frameInsets().left + 12;
   const hits = (r, top, p) => r.left < p.right + 4 && r.right > p.left - 4 && top < p.bottom + 4 && top + r.height > p.top - 4;
+  const touching = document.body.classList.contains('touch');
+  const radar = touching && !$('radar').classList.contains('hidden') ? $('radar').getBoundingClientRect() : null;
   for (const id of TOP_HUD) {
     const el = $(id);
     if (!el) continue;
@@ -2843,6 +2859,16 @@ function layoutHud(force = false) {
       if (!hit) break;
       top = hit.bottom + 6;
     }
+    if (radar && HUD_SIDESTEP.has(id) && hits(r, top, radar)) {
+      const keys = [...document.querySelectorAll('#touchpad button')].map((b) => b.getBoundingClientRect()).filter((q) => q.width);
+      const to = besideRadar(radar, top, r.width, r.height, [...placed, ...keys], box.right - 12);
+      if (to) {
+        el.style.width = `${to.width}px`;
+        el.style.left = `${Math.round(to.left + to.width / 2 - box.left)}px`;
+        r = el.getBoundingClientRect();
+      }
+      top = to ? to.top : radar.bottom + 6;
+    }
     if (top !== r.top) el.style.top = `${Math.round(top - box.top)}px`;
     placed.push({ left: r.left, right: r.right, top, bottom: top + r.height, corner: HUD_CORNER.has(id) });
   }
@@ -2852,7 +2878,7 @@ function layoutHud(force = false) {
   const bal = $('balloons');
   if (bal) {
     for (const k of ['top', 'bottom', 'maxHeight']) bal.style[k] = '';
-    if (document.body.classList.contains('touch')) {
+    if (touching) {
       const r = bal.getBoundingClientRect();
       const beside = (q) => q.width !== 0 && q.right > r.right - 340 && q.left < r.right;
       const keys = [...document.querySelectorAll('#touchpad button')].map((b) => b.getBoundingClientRect()).filter(beside);
