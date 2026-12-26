@@ -271,6 +271,7 @@ mod tests {
     fn versions() {
         assert!(is_newer("v1.0.1", "1.0.0"));
         assert!(is_newer("v2.0.0", "1.9.9"));
+        assert!(is_newer("v1.10.0", "1.9.0"));
         assert!(!is_newer("v1.0.0", "1.0.0"));
         assert!(!is_newer("v0.9.0", "1.0.0"));
         assert!(!is_newer("garbage", "1.0.0"));
