@@ -684,8 +684,8 @@ async function copy(text) {
   }
 }
 
-/// The code for a room: as large as the window has room for, the address in
-/// what is left beside it.
+/// The code for a room, and its address under it: as large as the window has
+/// room for with both in sight.
 function bigQr() {
   const j = S.join[qrOf];
   if (!j || !j.qr || !j.qr.length) {
@@ -701,17 +701,7 @@ function bigQr() {
   box.className = 'bigqr';
   box.append(c, url);
   dialog({ title: '参加のしかた', body: box, cls: 'code', buttons: [{ label: '閉じる', key: 'Enter' }] });
-  codeRoom();
 }
-
-/// The address goes beside the code where the window is wide enough for that
-/// to leave the code larger than with the address below it (px: the column
-/// for it, less the line it would take).
-function codeRoom() {
-  const el = $('dialog');
-  if (el.classList.contains('code')) el.classList.toggle('beside', window.innerWidth - window.innerHeight > 196);
-}
-window.addEventListener('resize', codeRoom);
 
 // ---------------------------------------------------------------- the match
 
@@ -1077,7 +1067,7 @@ function dialog({ title, text = '', body = null, buttons, esc: leave = '', cls =
       return undefined;
     },
   });
-  all[0].btn.focus();
+  (seen(all[0].btn) ? all[0].btn : el).focus();
 }
 
 /// Text to read, as it comes from the host.
@@ -1978,8 +1968,8 @@ click('a-watch', toWatch);
 click('a-kick', kick);
 click('a-weaker', () => stepSkill(-1));
 click('a-stronger', () => stepSkill(1));
-click('dialog-x', () => over && over.keys('Escape', 1));
-click('picker-x', () => over && over.keys('Escape', 1));
+// (The room around the cross counts, too.)
+for (const x of ['dialog-x', 'picker-x']) $(x).parentElement.addEventListener('click', () => over && over.keys('Escape', 1));
 click('shade', () => over && over.keys('Escape', 1));
 for (const b of document.querySelectorAll('#tabs [role="tab"]')) b.addEventListener('click', () => goTab(b.dataset.tab));
 // The button in the title, or two clicks on the title, as windows have it.
