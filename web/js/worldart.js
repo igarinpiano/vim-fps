@@ -175,7 +175,10 @@ const PAINTERS = {
       const base = ramp([[0, h], [16, mid], [58, top], [90, rgb('#083f80')]], up);
       const beam = Math.max(0, Math.sin((az * 2 + up * 1.4) * DEG)) ** 6 + 0.8 * Math.max(0, Math.sin((az * 3 - up * 2.1 + 60) * DEG)) ** 9;
       const soft = fbm(x * 1.6, y * 1.6, z * 1.6, 3);
-      return blend(base, [255, 255, 255], clamp01(beam * 0.32 * soft * step(2, 30, up) + 0.16 * step(0.5, 0.8, soft)));
+      // (Gone before the zenith: they go by the compass, and would all meet
+      // there in a star, which a very wide view shows all the time.)
+      const seen = step(2, 30, up) * (1 - step(46, 74, up));
+      return blend(base, [255, 255, 255], clamp01(beam * 0.32 * soft * seen + 0.16 * step(0.5, 0.8, soft)));
     })[0];
   },
 
