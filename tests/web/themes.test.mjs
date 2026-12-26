@@ -9,7 +9,7 @@ import { Vim } from '../../web/js/vim.js';
 import { applyRc, buildRc, parseRc, CUSTOM_DEFAULTS } from '../../web/js/rc.js';
 import { EVENT_SOUNDS } from '../../web/js/audio.js';
 import { TEXTURE_SLOTS } from '../../web/js/textures.js';
-import { PAINTER_NAMES } from '../../web/js/worldart.js';
+import { PAINTER_NAMES, paint } from '../../web/js/worldart.js';
 import { PLAIN, LABELS, CROWNS, trunkTop } from '../../web/js/render.js';
 import { MODES as POST_MODES } from '../../web/js/post.js';
 import { MAP_COLORS, mapColors, mapLegend } from '../../web/js/mapview.js';
@@ -190,6 +190,40 @@ test('themes: the 3D world', () => {
     }
     if (w.post) assert.ok(POST_MODES[w.post.mode], `${t.name}: ${w.post.mode}`);
     if (w.post && w.post.mode === 'shades') assert.equal(w.post.colors.length, 4, t.name);
+  }
+});
+
+test('themes: straight up, a sky is one colour whichever way one faces', () => {
+  // The top row of a panorama is a single point overhead. What goes by the
+  // compass up to there meets in a star, and a very wide view (:set fov=270)
+  // has it on screen all the time, looking straight ahead. (Not blocksky: the
+  // corners of its square clouds do meet overhead.)
+  let top = null;
+  const ctx = {
+    fillRect() {},
+    createLinearGradient: () => ({ addColorStop() {} }),
+    createImageData: (w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
+    putImageData: (img) => (top = img),
+  };
+  const before = globalThis.document;
+  globalThis.document = { createElement: () => ({ getContext: () => ctx }) };
+  try {
+    for (const name of ['clouds', 'aero', 'sunset', 'engraved']) {
+      top = null;
+      paint(name, { horizon: '#d8f0fc' });
+      assert.ok(top, name);
+      for (let c = 0; c < 3; c++) {
+        let low = 255;
+        let high = 0;
+        for (let k = c; k < top.width * 4; k += 4) {
+          low = Math.min(low, top.data[k]);
+          high = Math.max(high, top.data[k]);
+        }
+        assert.ok(high - low <= 30, `${name}: ${low} to ${high}`);
+      }
+    }
+  } finally {
+    globalThis.document = before;
   }
 });
 
