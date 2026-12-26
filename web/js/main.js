@@ -236,7 +236,7 @@ function chatLine(html, cls = '') {
 
 function nameOf(id) {
   const r = game.roster.get(id);
-  return r ? r.name : `#${id}`;
+  return r ? `${r.name}${r.ai ? ' (AI)' : ''}` : `#${id}`;
 }
 
 function gunName(g) {
@@ -567,7 +567,7 @@ function scoreboard() {
     ['   順位', '名前', 'キル', 'デス'],
     ...rows.map((r) => {
       const p = at[playing.indexOf(r)];
-      const tag = r.spectator ? '観戦' : r.out ? '脱落' : r.bot ? 'bot' : '';
+      const tag = r.spectator ? '観戦' : r.out ? '脱落' : r.bot ? 'bot' : r.ai ? 'AI' : '';
       return [`${r.id === game.myId ? '%' : ' '}  ${p ? placeText(p) : '—'}`, r.name, String(r.kills), String(r.deaths), tag];
     }),
   ];
@@ -1740,7 +1740,7 @@ function hostLines() {
     ...(lines.length ? lines.map((l) => `  ${l}`) : ['  (なし)']),
     '',
     '  書ける項目: port bind tunnel password bots bot-skill max-players time-limit frag-limit seed name',
-    '              no-respawn no-ring no-tanks no-update-check no-network-check web skin',
+    '              no-respawn no-ring no-tanks ai-skill no-ai no-update-check no-network-check web skin',
     '              admin admin-port admin-bind admin-tunnel autostart',
     '  全員の設定をそろえる: host set theme=95 fov=90 nocompass (:set と同じ書き方)',
     `  くわしくは ${DOC_URL}`,
@@ -3056,7 +3056,7 @@ function showResult(m) {
   m.ranking.forEach((r, i) => {
     const tr = document.createElement('tr');
     if (r.id === game.myId) tr.className = 'me';
-    tr.innerHTML = `<td>${at[i].place}</td><td>${esc(r.name)}${r.bot ? ' (bot)' : ''}</td><td>${r.kills}</td><td>${r.deaths}</td>`;
+    tr.innerHTML = `<td>${at[i].place}</td><td>${esc(r.name)}${r.bot ? ' (bot)' : r.ai ? ' (AI)' : ''}</td><td>${r.kills}</td><td>${r.deaths}</td>`;
     body.appendChild(tr);
   });
   t.appendChild(body);
@@ -3196,7 +3196,7 @@ function renderLobby() {
   for (const r of [...playing.filter((r) => !r.bot), ...playing.filter((r) => r.bot), ...watching]) {
     const li = document.createElement('li');
     li.className = r.id === game.myId ? 'me' : r.bot ? 'bot' : r.spectator ? 'watch' : '';
-    li.textContent = `${r.name}${r.bot ? ' (bot)' : r.spectator ? ' (観戦)' : ''}`;
+    li.textContent = `${r.name}${r.bot ? ' (bot)' : r.ai ? ' (AI)' : ''}${r.spectator ? ' (観戦)' : ''}`;
     ul.appendChild(li);
   }
 }
