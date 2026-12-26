@@ -2296,6 +2296,8 @@ impl Room {
         self.lobby = true;
         self.intermission = None;
         self.countdown = None;
+        // (The clock of the match to come, not what was left of the last.)
+        self.left = self.next_settings().time_limit * 60.0;
         self.grenades.clear();
         self.bullets.clear();
         self.shells.clear();
@@ -2346,7 +2348,10 @@ impl Room {
     /// The number of bots, at once (also in a match under way). New ones
     /// play at the room's skill.
     pub fn admin_bots(&mut self, n: u32) -> Result<String, String> {
-        let n = n.min(bot_cap(&self.cfg));
+        let cap = bot_cap(&self.cfg);
+        if n > cap {
+            return Err(format!("bot は {cap} 体までです ({n} 体は入れられません)"));
+        }
         self.set_bots(n);
         self.bots_changed(n);
         self.sys(format!("bot の数: {n}"));
@@ -2501,11 +2506,7 @@ impl Room {
             }
             Phase::Lobby => {}
         }
-        let players = self
-            .players
-            .values()
-            .filter(|p| !p.spectator && p.bot.is_none())
-            .count();
+        let players = self.headcount();
         let t = if countdown.is_finite() {
             countdown.clamp(0.0, MAX_COUNTDOWN)
         } else {
@@ -2513,17 +2514,28 @@ impl Room {
         };
         if t <= 0.0 {
             self.start_match();
-            return Ok(format!("試合を開始しました ({players} 人)"));
+            return Ok(format!("試合を開始しました ({players})"));
         }
         self.countdown = Some(t);
         self.sys(format!(
             "管理者が試合を開始しました: {} 秒後に始まります",
             t.ceil()
         ));
-        Ok(format!(
-            "{} 秒後に試合を開始します ({players} 人)",
-            t.ceil()
-        ))
+        Ok(format!("{} 秒後に試合を開始します ({players})", t.ceil()))
+    }
+
+    /// Who plays: "3 人 + bot 5 体".
+    fn headcount(&self) -> String {
+        let count = |bot: bool| {
+            self.players
+                .values()
+                .filter(|p| !p.spectator && p.bot.is_some() == bot)
+                .count()
+        };
+        match (count(false), count(true)) {
+            (people, 0) => format!("{people} 人"),
+            (people, bots) => format!("{people} 人 + bot {bots} 体"),
+        }
     }
 
     /// Call off the countdown.
@@ -2600,6 +2612,7 @@ impl Room {
         if prematch {
             self.next = None;
             self.apply_settings(&s);
+            self.left = self.cfg.time_limit;
             self.renumber_bots();
             self.sys(format!("この試合のルール: {text}"));
             Ok(format!("この試合のルール: {text}{also}"))
@@ -2713,6 +2726,11 @@ impl Room {
                 .count() as u32,
             managed: self.cfg.managed,
             shared: self.cfg.shared.clone(),
+            rules: Some(if self.phase() == Phase::Live {
+                self.settings()
+            } else {
+                self.next_settings()
+            }),
         }
     }
 
@@ -5935,6 +5953,53 @@ mod tests {
         r.admin_settings(s, false).unwrap();
         assert_eq!(r.cfg.frag_limit, 7, "in a match: the next one");
         assert_eq!(r.next_settings().frag_limit, 9);
+    }
+
+    #[test]
+    fn the_clock_of_the_waiting_room_is_that_of_the_match_to_come() {
+        let mut r = managed(0);
+        let mut s = r.settings();
+        s.time_limit = 5.0;
+        r.admin_settings(s, false).unwrap();
+        assert_eq!(r.match_status().left, 300.0);
+        r.admin_start(0.0).unwrap();
+        for _ in 0..(20 * 60) {
+            r.tick(1.0 / 60.0);
+        }
+        let left = r.match_status().left;
+        assert!((279.0..=281.0).contains(&left), "{left}");
+        let rules = |r: &Room| r.match_status().rules.unwrap();
+        // Set in the match, for the next one.
+        let mut s = r.settings();
+        s.time_limit = 7.0;
+        s.respawn = false;
+        r.admin_settings(s, false).unwrap();
+        assert_eq!(r.match_status().left, left);
+        assert!(rules(&r).respawn, "the match under way");
+        r.admin_lobby().unwrap();
+        assert_eq!(r.match_status().left, 420.0);
+        assert!(!rules(&r).respawn, "the one to come");
+        assert_eq!(rules(&r).time_limit, 7.0);
+    }
+
+    #[test]
+    fn the_start_is_told_with_the_bots_and_too_many_are_refused() {
+        let mut r = managed(0);
+        assert_eq!(
+            r.admin_start(9.0).unwrap(),
+            "9 秒後に試合を開始します (0 人)"
+        );
+        r.admin_cancel().unwrap();
+        r.admin_bots(5).unwrap();
+        r.join("alice", None, PROTOCOL, false).unwrap();
+        r.join("watcher", None, PROTOCOL, true).unwrap();
+        let said = r.admin_bots(MAX_BOTS + 1).unwrap_err();
+        assert!(said.contains("500") && said.contains("501"), "{said}");
+        assert_eq!(r.bots_wanted, 5, "as it was");
+        assert_eq!(
+            r.admin_start(0.0).unwrap(),
+            "試合を開始しました (1 人 + bot 5 体)"
+        );
     }
 
     #[test]

@@ -2430,6 +2430,11 @@ async function pollServer() {
     serverWatch.heard = performance.now();
     homeShared = st.shared || [];
     if (takeShared()) sayShared(true);
+    // The menu says what the rules are, which may have changed since.
+    if (st.rules && st.rules.respawn !== serverInfo.respawn) {
+      serverInfo.respawn = st.rules.respawn;
+      buildMenu();
+    }
     if (!waiting()) return;
     const was = serverWatch.phase;
     serverWatch.phase = st.phase;

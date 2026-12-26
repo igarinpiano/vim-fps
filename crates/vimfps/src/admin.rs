@@ -14,7 +14,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 use vimfps_core::protocol::{AdminMsg, AdminState, BotOrder, MatchSettings, Phase};
-use vimfps_core::sim::BOT_SKILL_NAMES;
+use vimfps_core::sim::{BOT_SKILL_NAMES, MAX_BOTS, MAX_TIME_LIMIT};
 use vimfps_core::{ClientId, Room};
 
 /// One person allowed in as admin.
@@ -431,19 +431,31 @@ pub fn switch(v: &str) -> Option<bool> {
     }
 }
 
+/// The number of `k=v`, from `lo` to `hi`: one outside is an error, not cut
+/// to fit without a word.
+fn within<T>(k: &str, v: &str, lo: T, hi: T) -> Result<T, String>
+where
+    T: std::str::FromStr + PartialOrd + std::fmt::Display,
+{
+    match v.parse::<T>() {
+        Ok(n) if n >= lo && n <= hi => Ok(n),
+        Ok(_) => Err(format!("{k}={v}: {lo}〜{hi} で書いてください")),
+        Err(_) => Err(format!("{k}={v}: 数で書いてください ({lo}〜{hi})")),
+    }
+}
+
 /// `time=10 frags=25 ...` on top of `base`.
 pub fn parse_settings(mut s: MatchSettings, text: &str) -> Result<MatchSettings, String> {
     for word in text.split_whitespace() {
         let (k, v) = word
             .split_once('=')
             .ok_or_else(|| format!("{word}: 項目=値 で書いてください"))?;
-        let num = || format!("{k}={v}: 数で書いてください");
         let flag = || format!("{k}={v}: on か off で書いてください");
         match rule(k) {
-            Some("time") => s.time_limit = v.parse().map_err(|_| num())?,
-            Some("frags") => s.frag_limit = v.parse().map_err(|_| num())?,
-            Some("bots") => s.bots = v.parse().map_err(|_| num())?,
-            Some("skill") => s.bot_skill = v.parse().map_err(|_| num())?,
+            Some("time") => s.time_limit = within(k, v, 0.5, MAX_TIME_LIMIT)?,
+            Some("frags") => s.frag_limit = within(k, v, 1, 999)?,
+            Some("bots") => s.bots = within(k, v, 0, MAX_BOTS)?,
+            Some("skill") => s.bot_skill = within(k, v, 1, 5)?,
             Some("respawn") => s.respawn = switch(v).ok_or_else(flag)?,
             Some("ring") => s.ring = switch(v).ok_or_else(flag)?,
             Some("tanks") => s.tanks = switch(v).ok_or_else(flag)?,
@@ -509,7 +521,13 @@ pub fn status(st: &AdminState) -> String {
             "待機中 (start で開始)"
         }
     ));
-    let playing: Vec<_> = st.players.iter().filter(|p| !p.spectator).collect();
+    let mut playing: Vec<_> = st.players.iter().filter(|p| !p.spectator).collect();
+    // People first, then the bots by the number in their names (which goes
+    // by their strength, and not with the one they are called by here).
+    playing.sort_by_key(|p| {
+        let nth = p.name.strip_prefix("bot-").and_then(|n| n.parse().ok());
+        (p.bot, nth.filter(|_| p.bot).unwrap_or(p.id))
+    });
     if playing.is_empty() {
         out.push_str("参加者はまだいません\n");
     } else {
@@ -734,6 +752,15 @@ mod tests {
             "theme=xp time=abc",
             "time=0 theme=xp",
             "time",
+            // Outside the limits: refused, not cut to them.
+            "time=121",
+            "time=NaN",
+            "frags=0",
+            "frags=1000",
+            "bots=501",
+            "bots=-1",
+            "skill=0",
+            "skill=6",
         ] {
             let (r, rules, shared) = run(bad);
             assert!(r.is_err(), "{bad}: {r:?}");
@@ -753,6 +780,51 @@ mod tests {
         assert!(!status(&room.admin_state()).contains("全員の設定"));
         room.share(vec!["theme=95".into()]);
         assert!(status(&room.admin_state()).contains("全員の設定: theme=95"));
+    }
+
+    #[test]
+    fn numbers_outside_the_limits_are_told_them() {
+        let room = Room::new(vimfps_core::sim::Config::default());
+        let set = |text: &str| parse_settings(room.settings(), text);
+        assert_eq!(
+            set("skill=9").unwrap_err(),
+            "skill=9: 1〜5 で書いてください"
+        );
+        assert_eq!(
+            set("time=100000").unwrap_err(),
+            "time=100000: 0.5〜120 で書いてください"
+        );
+        assert_eq!(
+            set("bots=many").unwrap_err(),
+            "bots=many: 数で書いてください (0〜500)"
+        );
+        let s = set("time=0.5 frags=999 bots=500 skill=1").unwrap();
+        assert_eq!(
+            (s.time_limit, s.frag_limit, s.bots, s.bot_skill),
+            (0.5, 999, 500, 1)
+        );
+    }
+
+    #[test]
+    fn status_lists_people_first_and_bots_by_their_number() {
+        let mut r = Room::new(vimfps_core::sim::Config {
+            bots: 3,
+            managed: true,
+            ..Default::default()
+        });
+        r.join("sora", None, vimfps_core::PROTOCOL, false).unwrap();
+        // The strongest is bot-1, whichever it was before.
+        let id = |r: &Room, name: &str| {
+            let players = r.admin_state().players;
+            players.iter().find(|p| p.name == name).unwrap().id
+        };
+        let third = id(&r, "bot-3");
+        r.admin_bot_level(third, Some(5)).unwrap();
+        assert_eq!(id(&r, "bot-1"), third);
+        let text = status(&r.admin_state());
+        let at = |name: &str| text.find(name).unwrap_or_else(|| panic!("{name}: {text}"));
+        assert!(at("sora") < at("bot-1 "), "{text}");
+        assert!(at("bot-1 ") < at("bot-2 ") && at("bot-2 ") < at("bot-3 "));
     }
 
     #[test]

@@ -563,6 +563,10 @@ pub struct MatchStatus {
     /// What the host sets for everyone, see `ServerMsg::Shared`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shared: Vec<String>,
+    /// The rules of the match under way, or of the one to come. (Hosts up to
+    /// 1.10.0 do not tell.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<MatchSettings>,
 }
 
 /// Everything about one player, for the admin.

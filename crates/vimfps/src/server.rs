@@ -35,7 +35,7 @@ pub struct HostArgs {
     #[arg(long)]
     pub password: Option<String>,
     /// bot の数 (0〜500。150 を超えるとホストの処理が追いつかず試合が遅くなります)
-    #[arg(long, default_value_t = 0)]
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=vimfps_core::sim::MAX_BOTS as i64))]
     pub bots: u32,
     /// bot の強さ: 1 とても弱い / 2 弱い / 3 普通 / 4 強い (偏差撃ち) / 5 とても強い
     #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u8).range(1..=5))]
@@ -43,11 +43,11 @@ pub struct HostArgs {
     /// 最大人数 (bot・観戦を除く)
     #[arg(long, default_value_t = 100)]
     pub max_players: usize,
-    /// 1 試合の長さ (分)
-    #[arg(long, default_value_t = 10.0)]
+    /// 1 試合の長さ (分。0.5 以上)
+    #[arg(long, default_value_t = 10.0, value_parser = minutes)]
     pub time_limit: f32,
-    /// このキル数で試合終了
-    #[arg(long, default_value_t = 25)]
+    /// このキル数で試合終了 (1 以上)
+    #[arg(long, default_value_t = 25, value_parser = clap::value_parser!(u32).range(1..))]
     pub frag_limit: u32,
     /// マップのシード (省略時はランダム)
     #[arg(long)]
@@ -116,6 +116,15 @@ pub struct HostArgs {
     /// 管理者を待たずに試合を始め、結果のあとも自動で次の試合へ進む
     #[arg(long)]
     pub autostart: bool,
+}
+
+/// The length of a match in minutes: half a minute at least.
+fn minutes(text: &str) -> Result<f32, String> {
+    match text.parse::<f32>() {
+        Ok(m) if m.is_finite() && m >= 0.5 => Ok(m),
+        Ok(_) => Err("0.5 分以上で指定してください".into()),
+        Err(_) => Err("分の数で指定してください".into()),
+    }
 }
 
 impl Default for HostArgs {
@@ -648,13 +657,24 @@ pub fn url_encode(s: &str) -> String {
 /// What the host is. This and the skin may be read by other pages too: from
 /// there (`:connect`) players find the host's skin.
 async fn server_info(State(st): State<AppState>) -> Response {
+    // The rules as they are now: the admin changes them while it runs.
+    let mut info = (*st.info).clone();
+    let now = st.status.read().ok().map(|s| s.clone());
+    let now = now.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+    if let Some(rules) = now.as_ref().and_then(|v| v.get("rules")) {
+        for k in ["bots", "bot_skill", "respawn", "ring", "tanks"] {
+            if let Some(v) = rules.get(k) {
+                info[k] = v.clone();
+            }
+        }
+    }
     (
         [
             (header::CACHE_CONTROL, "no-store"),
             (header::CONTENT_TYPE, "application/json"),
             (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
         ],
-        st.info.to_string(),
+        info.to_string(),
     )
         .into_response()
 }
