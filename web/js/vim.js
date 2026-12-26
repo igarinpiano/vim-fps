@@ -338,9 +338,10 @@ export class Vim {
 
   view(ev, key) {
     if (key === 'Escape') {
+      // (At once, whatever was typed before it, as Vim leaves Visual mode:
+      // it is pressed to run.)
       this.call('stop');
-      if (this.count || this.pending) this.clear();
-      else this.setMode('normal');
+      this.setMode('normal');
       return true;
     }
     if (this.twoKey(key, [])) return true;
@@ -521,8 +522,22 @@ export class Vim {
 
   /// A settings form (custom match): rows and values.
   form(ev, key) {
+    if (this.pending === 'g') {
+      this.pending = '';
+      if (key === 'g') this.call('formMove', 0, true);
+      this.clear();
+      return true;
+    }
     if (this.digit(key)) return true;
     switch (key) {
+      case 'g':
+        this.pend('g');
+        return true;
+      case 'G': {
+        const n = this.takeCount();
+        this.call('formMove', n ? n - 1 : -1, true);
+        break;
+      }
       case 'j':
       case 'ArrowDown':
         this.call('formMove', this.takeCount(1));
@@ -546,8 +561,9 @@ export class Vim {
         this.call('formChange', -5 * this.takeCount(1));
         break;
       case 'Enter':
-        this.count = '';
-        this.call('formSubmit');
+        // A number typed is the value of the row; Enter alone starts.
+        if (this.count) this.call('formSet', this.takeCount());
+        else this.call('formSubmit');
         break;
       case 'Escape':
       case 'q':

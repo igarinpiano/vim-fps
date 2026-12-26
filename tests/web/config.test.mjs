@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { deflateRawSync } from 'node:zlib';
-import { tokenize, escapeWord, parseRc, applyRc, buildRc, customCommand, stepChoice, isRcName, CUSTOM_DEFAULTS } from '../../web/js/rc.js';
+import { tokenize, escapeWord, parseRc, applyRc, buildRc, customCommand, customNumber, stepChoice, isRcName, CUSTOM_DEFAULTS } from '../../web/js/rc.js';
 import { Profile, PROFILE_KEY } from '../../web/js/profile.js';
 import { Settings } from '../../web/js/settings.js';
 import { parseSkin, safeSkinPath, safeCssValue, skinName, inferSkin, readBundle, skinLayer, readZip, writeZip, crc32 } from '../../web/js/skin.js';
@@ -66,6 +66,23 @@ test('rc: custom match values are checked; nothing changes on an error', () => {
   assert.equal(c.skill, 3, 'not half-applied');
   assert.match(customCommand(['colour=red'], c), /^E518/);
   assert.match(customCommand(['seed=1.5'], c), /^E474/);
+});
+
+test('the custom match form: a number typed for a row', () => {
+  const c = { ...CUSTOM_DEFAULTS };
+  for (const [key, n] of [['bots', 20], ['time', 7], ['frags', 40], ['seed', 2026], ['skill', 1]]) {
+    assert.equal(customNumber(key, n, c), null);
+    assert.equal(c[key], n);
+  }
+  assert.match(customNumber('bots', 101, c), /^E474.*0〜100/);
+  assert.match(customNumber('time', 0, c), /^E474/);
+  assert.equal(c.bots, 20);
+  // Which of the choices, where there are no numbers.
+  assert.equal(customNumber('rule', 2, c), null);
+  assert.equal(c.rule, 'last');
+  assert.equal(customNumber('ring', 1, c), null);
+  assert.equal(c.ring, 'on');
+  for (const n of [0, 3]) assert.match(customNumber('tanks', n, c), /^E474.*1〜2/);
 });
 
 test('rc: :mkvimrc output reads back into the same state', () => {

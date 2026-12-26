@@ -244,6 +244,21 @@ test('custom match form: j/k rows, h/l and H/L values, Enter, Esc', () => {
   assert.equal(only(log, 'formCancel').length, 1);
 });
 
+test('custom match form: a number and Enter is the value of the row, not the start', () => {
+  const { log, down, vim } = setup();
+  vim.mode = 'form';
+  for (const k of ['2', '0', 'Enter']) down(k);
+  assert.deepEqual(only(log, 'formSet'), [['formSet', 20]]);
+  assert.equal(only(log, 'formSubmit').length, 0);
+  // (Shown while it is typed, and gone after.)
+  assert.deepEqual(only(log, 'showcmd').map((l) => l[1]), ['2', '20', '']);
+  down('Enter');
+  assert.equal(only(log, 'formSubmit').length, 1);
+  // The rows are numbered: gg, G and nG go to one, as in the other lists.
+  for (const k of 'gg8GG') down(k);
+  assert.deepEqual(only(log, 'formMove'), [['formMove', 0, true], ['formMove', 7, true], ['formMove', -1, true]]);
+});
+
 test('spectate: O switches to the sky view', () => {
   const { log, vim } = setup();
   vim.mode = 'spectate';
@@ -313,6 +328,15 @@ test('Esc stops what is under way (30j, 999,), in VIEW and while watching too', 
   vim.mode = 'spectate';
   down('Escape');
   assert.equal(only(log, 'stop').length, 3);
+});
+
+test('Esc leaves VIEW at once, with a number or half a command typed too', () => {
+  for (const typed of ['', '4', '12', 'd', '3d']) {
+    const { down, vim } = setup();
+    for (const k of ['v', ...typed, 'Escape']) down(k);
+    assert.equal(vim.mode, 'normal', `v${typed}<Esc>`);
+    assert.equal(vim.count + vim.pending, '', 'and nothing of it is left for the next key');
+  }
 });
 
 test('a long count is taken whole, up to a limit', () => {

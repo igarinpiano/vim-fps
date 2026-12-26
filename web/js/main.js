@@ -2,6 +2,7 @@
 
 import { Settings, OPTIONS, SMOOTH_GROUP, cutText } from './settings.js';
 import { Vim, Aim, MODES, plainKey } from './vim.js';
+import { frames } from './frames.js';
 import { WsConnection, LocalConnection, parseServerUrl, PROTOCOL } from './net.js';
 import { World, wantVelocity, eyeHeight, GUNS, ACCEL, RUN_SPEED, SNEAK_SPEED, wrapAngle, bearing, TANK, tankHold, pushOutOfTanks } from './world.js';
 import { TouchPad } from './touch.js';
@@ -9,7 +10,7 @@ import { Director } from './director.js';
 import { Sound, EVENT_SOUNDS } from './audio.js';
 import { TEXTURE_SLOTS, MAX_TEXTURE_BYTES, TextureStore, slotOf, parseSize, loadImage, fetchPack } from './textures.js';
 import { Profile } from './profile.js';
-import { parseRc, applyRc, buildRc, customCommand, tokenize, stepChoice, isRcName, CUSTOM_DEFAULTS, MAX_BOTS_BROWSER, RC_NAME, DOC_URL } from './rc.js';
+import { parseRc, applyRc, buildRc, customCommand, customNumber, tokenize, stepChoice, isRcName, CUSTOM_DEFAULTS, MAX_BOTS_BROWSER, RC_NAME, DOC_URL } from './rc.js';
 import { candidates } from './complete.js';
 import { places, placeText } from './ranks.js';
 import { SkinStore, mergeSkins, skinLayer, skinName, readBundle, readZip, writeZip, filesFromDrop, UI_VARS } from './skin.js';
@@ -517,7 +518,7 @@ function specLines(sp) {
   L.push(`回復キット: +${sp.medkit_heal} HP、${sp.medkit_time} 秒 (最大 ${sp.max_medkits} 個)`);
   L.push(`グレネード: 信管 ${sp.grenade_fuse} 秒、半径 ${sp.grenade_radius} m、最大 ${sp.grenade_damage} ダメージ (距離で減少・壁で遮断、最大 ${sp.max_grenades} 個)`);
   L.push(`  {n}dd の初速: ${sp.throw_speeds.map((v, i) => `${i + 1}dd=${v}m/s`).join(' ')}`);
-  L.push(`復活: ${sp.respawn} 秒後 · 復活直後 ${sp.protect} 秒は無敵 (撃つと解除)`);
+  L.push(`復活: ${sp.respawn} 秒後 · 復活直後 ${sp.protect} 秒は無敵 (撃つか、グレネードを投げると解除)`);
   if (sp.tank_hp) {
     L.push('');
     L.push(`戦車: HP ${sp.tank_hp} · 前進 ${sp.tank_speed} m/s / 後退 ${sp.tank_reverse} m/s · 旋回 ${sp.tank_turn}°/秒 · 壊されて ${sp.tank_respawn} 秒後に元の場所へ戻る`);
@@ -717,7 +718,10 @@ function setCommand(words) {
   const names = (list) => list.map((k) => (k === 'all' ? 'すべて初期値' : settings.format(k, settings.own(k)).trim())).join(' ');
   const done = names(r.changed);
   const notes = [...r.notes, ...(r.held.length ? [heldNote(r.held)] : [])];
-  if (r.error) return balloon(r.error, [done && `ここまでは設定しました: ${done}`, ...notes].filter(Boolean).join(' · '), 'err');
+  if (r.error) {
+    const left = r.left.length && `この後は設定していません: ${r.left.join(' ')}`;
+    return balloon(r.error, [done && `ここまでは設定しました: ${done}`, left, ...notes].filter(Boolean).join(' · '), 'err');
+  }
   if (r.lines.length) return showMsg(':set', done ? [...r.lines, '', `設定しました: ${done}`, ...notes] : r.lines);
   if (done) return balloon('設定しました', [done, ...notes].join(' · '));
   return balloon('変わりません', [`もう ${names(r.same)} です`, ...notes].join(' · '));
@@ -2038,7 +2042,7 @@ function invSelect(n, absolute) {
     game.conn.send({ t: 'select', slot: r.slot });
     game.me.inv.sel = r.slot;
     sound.click();
-  }
+  } else if (absolute && !r.ok) balloon(r.slot === 'medkit' ? '回復キットがありません' : r.slot === 'grenade' ? 'グレネードがありません' : '銃は 1 丁だけです', '持っているものは、前のままです', 'err');
   renderInventory();
 }
 
@@ -2429,6 +2433,11 @@ async function pollServer() {
     serverWatch.heard = performance.now();
     homeShared = st.shared || [];
     if (takeShared()) sayShared(true);
+    // The menu says what the rules are, which may have changed since.
+    if (st.rules && st.rules.respawn !== serverInfo.respawn) {
+      serverInfo.respawn = st.rules.respawn;
+      buildMenu();
+    }
     if (!waiting()) return;
     const was = serverWatch.phase;
     serverWatch.phase = st.phase;
@@ -2649,8 +2658,10 @@ function onMessage(m) {
         sound.event('error');
         showBsod(self ? null : nameOf(m.killer), detail, m.cause);
         leaveViews();
-        // Nothing held goes on while dead or into the next life.
+        // Nothing held goes on while dead or into the next life, and nothing
+        // half typed (3d) waits there.
         releaseInputs();
+        vim.clear();
         if (!game.respawnMode) {
           // Out of the round: after the stop screen, watch through the
           // killer's eyes (or a free camera with :set nokillcam).
@@ -2797,6 +2808,20 @@ const HUD_CORNER = new Set(['rank', 'th-tr']);
 const HUD_SIDESTEP = new Set(['compass']);
 let hudLaidAt = 0;
 
+/// The radar is at the top left on a touch screen: room for a bar beside it,
+/// from `top` down, `w` wide or as wide as what is on the right leaves (120
+/// px at least). { left, width, top }, or null.
+function besideRadar(radar, top, w, h, others, right) {
+  while (top < radar.bottom) {
+    const near = others.filter((p) => p.right > radar.right && p.top < top + h + 4 && p.bottom > top - 4);
+    const room = Math.min(right, ...near.map((p) => p.left - 8)) - radar.right - 8;
+    if (room >= 120) return { left: radar.right + 8, width: Math.min(w, Math.floor(room)), top };
+    if (!near.length) return null;
+    top = Math.min(...near.map((p) => p.bottom)) + 6;
+  }
+  return null;
+}
+
 function layoutHud(force = false) {
   const now = performance.now();
   if (!force && now - hudLaidAt < 150) return;
@@ -2804,6 +2829,8 @@ function layoutHud(force = false) {
   const placed = [];
   const left = frameInsets().left + 12;
   const hits = (r, top, p) => r.left < p.right + 4 && r.right > p.left - 4 && top < p.bottom + 4 && top + r.height > p.top - 4;
+  const touching = document.body.classList.contains('touch');
+  const radar = touching && !$('radar').classList.contains('hidden') ? $('radar').getBoundingClientRect() : null;
   for (const id of TOP_HUD) {
     const el = $(id);
     if (!el) continue;
@@ -2842,6 +2869,16 @@ function layoutHud(force = false) {
       if (!hit) break;
       top = hit.bottom + 6;
     }
+    if (radar && HUD_SIDESTEP.has(id) && hits(r, top, radar)) {
+      const keys = [...document.querySelectorAll('#touchpad button')].map((b) => b.getBoundingClientRect()).filter((q) => q.width);
+      const to = besideRadar(radar, top, r.width, r.height, [...placed, ...keys], box.right - 12);
+      if (to) {
+        el.style.width = `${to.width}px`;
+        el.style.left = `${Math.round(to.left + to.width / 2 - box.left)}px`;
+        r = el.getBoundingClientRect();
+      }
+      top = to ? to.top : radar.bottom + 6;
+    }
     if (top !== r.top) el.style.top = `${Math.round(top - box.top)}px`;
     placed.push({ left: r.left, right: r.right, top, bottom: top + r.height, corner: HUD_CORNER.has(id) });
   }
@@ -2851,7 +2888,7 @@ function layoutHud(force = false) {
   const bal = $('balloons');
   if (bal) {
     for (const k of ['top', 'bottom', 'maxHeight']) bal.style[k] = '';
-    if (document.body.classList.contains('touch')) {
+    if (touching) {
       const r = bal.getBoundingClientRect();
       const beside = (q) => q.width !== 0 && q.right > r.right - 340 && q.left < r.right;
       const keys = [...document.querySelectorAll('#touchpad button')].map((b) => b.getBoundingClientRect()).filter(beside);
@@ -2867,13 +2904,16 @@ function layoutHud(force = false) {
     }
   }
   // The chat log grows up from the bottom: it stops short of the boxes
-  // above it (older lines go first).
+  // above it (older lines go first, and whole ones).
   const log = $('chatlog');
   if (log) {
     log.style.maxHeight = '';
     const r = log.getBoundingClientRect();
     const above = placed.filter((p) => p.left < r.right && p.right > r.left).reduce((m, p) => Math.max(m, p.bottom), 0);
-    if (above && r.top < above + 6) log.style.maxHeight = `${Math.max(0, Math.round(r.bottom - above - 6))}px`;
+    if (above && r.top < above + 6) {
+      const lines = [...log.children].map((e) => e.getBoundingClientRect().top).filter((top) => top >= above + 6);
+      log.style.maxHeight = `${lines.length ? Math.ceil(r.bottom - Math.min(...lines)) : 0}px`;
+    }
   }
 }
 window.addEventListener('resize', () => layoutHud(true));
@@ -3330,6 +3370,7 @@ const vim = new Vim(settings, {
   },
   showcmd(s) {
     setText($('tb-showcmd'), settings.get('showcmd') ? s : '');
+    if (vim.mode === 'form') renderCustom(/^\d+$/.test(s) ? s : '');
   },
   move(dir, down) {
     game.held[dir] = down;
@@ -3364,7 +3405,11 @@ const vim = new Vim(settings, {
     if (game.conn) game.conn.send({ t: 'pickup' });
   },
   use() {
-    if (game.conn && game.alive) game.conn.send({ t: 'use' });
+    if (!game.conn || !game.alive) return;
+    // Someone is in it already: say so, not to look like a dead key.
+    const taken = game.myTank == null && !tankInReach() && game.tanks.find((t) => t.driver != null && inReach(t));
+    if (taken) balloon(`${nameOf(taken.driver)} が乗っている戦車です`, '乗れるのは、だれも乗っていない戦車だけです', 'err');
+    else game.conn.send({ t: 'use' });
   },
   swapGun() {
     const inv = game.me && game.me.inv;
@@ -3396,8 +3441,9 @@ const vim = new Vim(settings, {
   themeMove: (n, absolute) => themeMove(n, absolute),
   themeKeep: () => closeThemes(true),
   themeCancel: () => closeThemes(false),
-  formMove: (n) => customMove(n),
+  formMove: customMove,
   formChange: (n) => customChange(n),
+  formSet: (n) => customSet(n),
   formSubmit: () => customSubmit(),
   formCancel: () => customCancel(),
   freecam() {
@@ -3719,10 +3765,12 @@ function tankSpeed() {
   return Math.max(-TANK.reverse, Math.min(TANK.speed, (along * 1000) / (b.t - a.t)));
 }
 
+const inReach = (t) => Math.hypot(t.x - game.pos.x, t.z - game.pos.z) < TANK.enter;
+
 /// An empty tank close enough to get into.
 function tankInReach() {
   if (!game.alive || game.myTank != null || game.watching) return null;
-  return game.tanks.find((t) => t.driver == null && Math.hypot(t.x - game.pos.x, t.z - game.pos.z) < TANK.enter) || null;
+  return game.tanks.find((t) => t.driver == null && inReach(t)) || null;
 }
 
 /// How far outside the ring you are (metres; negative inside, -Infinity
@@ -3933,7 +3981,6 @@ function frame(now) {
       fpsN = 0;
     }
   }
-  requestAnimationFrame(frame);
 }
 
 // ---------------------------------------------------------------- network statistics
@@ -4043,7 +4090,8 @@ function openCustom() {
   renderCustom();
 }
 
-function renderCustom() {
+/// `typed`: the number being typed for the row the cursor is on.
+function renderCustom(typed = '') {
   const ol = $('custom-list');
   ol.innerHTML = '';
   CUSTOM_ROWS.forEach((r, i) => {
@@ -4051,14 +4099,16 @@ function renderCustom() {
     if (i === custom.row) li.className = 'sel';
     const off = r.key === 'frags' && custom.rule === 'last';
     if (off) li.classList.add('disabled');
-    const v = r.key === 'start' ? '' : `◀ ${r.fmt(custom[r.key])} ▶`;
+    const v = r.key === 'start' ? '' : typed && i === custom.row ? `${typed} ⏎` : `◀ ${r.fmt(custom[r.key])} ▶`;
     li.innerHTML = `${esc(r.label)}<span class="sub">${esc(off ? '(復活なしでは使わない)' : v)}</span>`;
     ol.appendChild(li);
   });
 }
 
-function customMove(n) {
-  custom.row = Math.max(0, Math.min(CUSTOM_ROWS.length - 1, custom.row + n));
+/// `n` rows on, or to row `n` (absolute; -1: the last).
+function customMove(n, absolute = false) {
+  const end = CUSTOM_ROWS.length - 1;
+  custom.row = absolute && n < 0 ? end : Math.max(0, Math.min(end, absolute ? n : custom.row + n));
   renderCustom();
 }
 
@@ -4070,6 +4120,20 @@ function customChange(n) {
   saveCustom();
   sound.click();
   renderCustom();
+}
+
+/// {n}<Enter>: a number typed for the row the cursor is on. (On the last
+/// one it starts the match, as without.)
+function customSet(n) {
+  const { key } = CUSTOM_ROWS[custom.row];
+  if (key === 'start') return customSubmit();
+  const error = customNumber(key, n, custom);
+  if (error) balloon(error, '', 'err');
+  else {
+    saveCustom();
+    sound.click();
+  }
+  return renderCustom();
 }
 
 /// The form stays until the match is there (onWelcome).
@@ -4729,7 +4793,7 @@ async function boot() {
   // After server-info.json: it says whether the host serves a skin.
   loadLook();
   buildMenu();
-  requestAnimationFrame(frame);
+  frames(frame);
 }
 
 boot();
