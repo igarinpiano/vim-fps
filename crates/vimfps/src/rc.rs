@@ -33,6 +33,7 @@ const VALUE_KEYS: &[&str] = &[
     "admin",
     "admin-port",
     "admin-bind",
+    "ai-skill",
     "set",
 ];
 /// `host` keys that are switches (`tunnel`, or `tunnel=on` / `tunnel=off`).
@@ -41,6 +42,7 @@ const FLAG_KEYS: &[&str] = &[
     "no-respawn",
     "no-ring",
     "no-tanks",
+    "no-ai",
     "no-update-check",
     "no-network-check",
     "admin-tunnel",

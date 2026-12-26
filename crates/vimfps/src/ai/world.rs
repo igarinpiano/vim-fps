@@ -1,0 +1,1045 @@
+//! What a player knows of the match, kept from the very messages a browser
+//! gets. A person at the screen sees whoever stands in a clear line of sight
+//! (all round them with `:set fov=360`), hears shots and running steps, has
+//! the items, the tanks and the ring on the map, and remembers. That, in
+//! numbers, is what is kept here. (The messages also say where someone
+//! behind a wall is. The screen does not show it, so it is left out.)
+
+use super::field::{Field, bearing};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+use vimfps_core::math::{Aabb, Vec3};
+use vimfps_core::protocol::{
+    Cause, GrenadeState, PickupState, PlayerState, RingState, RosterEntry, Specs, TankState,
+};
+use vimfps_core::sim::{
+    CROWD, RUN_SPEED, SNEAK_SPEED, TANK_EYE, TANK_HEIGHT, TANK_RADIUS, TANK_SPEED, eye_height,
+};
+use vimfps_core::weapons::{Gun, Inventory};
+use vimfps_core::{ClientId, ServerMsg};
+
+/// How far anyone is made out (m).
+pub const SIGHT: f32 = 250.0;
+/// Running steps are heard this far, as on the compass.
+pub const STEPS: f32 = 35.0;
+/// Shots and blasts are remembered this long (s).
+pub const HEARD: f64 = 8.0;
+/// Someone who went out of sight comes as news again after this long (s),
+/// and only when nearer than this (m): far off, people flicker in and out of
+/// sight all the time.
+const NEW_AGAIN: f64 = 4.0;
+const NEW_NEAR: f32 = 100.0;
+/// News kept for the next report.
+const NEWS: usize = 80;
+
+/// The rules of the match, as the host tells them.
+#[derive(Debug, Clone)]
+pub struct Rules {
+    pub time_limit: f32,
+    pub frag_limit: u32,
+    pub respawn: bool,
+    pub ring: bool,
+    pub bot_skill: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Stage {
+    /// Waiting for the host to start the match.
+    Lobby,
+    /// It starts in so many seconds.
+    Countdown(f32),
+    Live,
+    /// The results, for so many seconds more.
+    Results(f32),
+}
+
+/// The player itself.
+#[derive(Debug, Clone)]
+pub struct Me {
+    pub alive: bool,
+    /// Without a body: a spectator, out of the round, or no match on.
+    pub watching: bool,
+    /// Where the last snapshot had it.
+    at: Vec3,
+    pub vel: Vec3,
+    pub hp: f32,
+    pub inv: Inventory,
+    /// 0..1 while reloading / healing, -1 otherwise.
+    pub reload: f32,
+    pub heal: f32,
+    pub protect: bool,
+    /// Seconds until it is back on the field.
+    pub respawn: f32,
+    pub sneak: bool,
+    pub tank: Option<u32>,
+    /// When it was last hit, and last shot at (a bullet close by).
+    pub hurt_at: f64,
+    pub shot_at: f64,
+    /// Its own last shot, and how many it has fired.
+    pub fired_at: f64,
+    pub shots: u32,
+}
+
+/// Someone else.
+#[derive(Debug, Clone)]
+pub struct Person {
+    pub id: ClientId,
+    pub name: String,
+    pub bot: bool,
+    pub ai: bool,
+    pub kills: u32,
+    pub deaths: u32,
+    pub spectator: bool,
+    pub out: bool,
+    pub alive: bool,
+    at: Vec3,
+    pub vel: Vec3,
+    pub yaw: f32,
+    pub sneak: bool,
+    pub ads: bool,
+    pub running: bool,
+    pub gun: Option<Gun>,
+    pub tank: Option<u32>,
+    /// Told only to those watching.
+    pub hp: Option<f32>,
+    /// In sight now (its head or its body), and only the head of it.
+    pub seen: bool,
+    pub head_only: bool,
+    /// When it came into sight, and was last in sight.
+    pub since: f64,
+    pub last_seen: Option<f64>,
+    /// Where that was, and how it was moving.
+    pub last_at: Vec3,
+    pub last_vel: Vec3,
+    /// Damage done to it since it last appeared on the field.
+    pub dealt: f32,
+    /// When it last hit this player, and last fired in sight.
+    pub hit_me_at: f64,
+    pub fired_at: f64,
+    /// (For someone never met.)
+    fresh: bool,
+    /// That it came into sight has been told.
+    told: bool,
+}
+
+impl Person {
+    fn new(id: ClientId) -> Person {
+        Person {
+            id,
+            name: format!("#{id}"),
+            bot: false,
+            ai: false,
+            kills: 0,
+            deaths: 0,
+            spectator: false,
+            out: false,
+            alive: false,
+            at: Vec3::ZERO,
+            vel: Vec3::ZERO,
+            yaw: 0.0,
+            sneak: false,
+            ads: false,
+            running: false,
+            gun: None,
+            tank: None,
+            hp: None,
+            seen: false,
+            head_only: false,
+            since: 0.0,
+            last_seen: None,
+            last_at: Vec3::ZERO,
+            last_vel: Vec3::ZERO,
+            dealt: 0.0,
+            hit_me_at: f64::MIN,
+            fired_at: f64::MIN,
+            fresh: true,
+            told: false,
+        }
+    }
+
+    /// The health it has left, as far as this player can tell.
+    pub fn hp_guess(&self) -> f32 {
+        self.hp
+            .unwrap_or_else(|| (100.0 - self.dealt).clamp(1.0, 100.0))
+    }
+
+    /// The middle of the head and of the chest, over its feet.
+    pub fn head(&self) -> f32 {
+        if self.sneak { 1.22 } else { 1.67 }
+    }
+
+    pub fn chest(&self) -> f32 {
+        if self.sneak { 0.8 } else { 1.2 }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Sound {
+    Shot(Gun),
+    Cannon,
+    Blast,
+}
+
+/// Something heard whose source was not in sight.
+#[derive(Debug, Clone)]
+pub struct Noise {
+    pub at: f64,
+    pub pos: Vec3,
+    pub sound: Sound,
+}
+
+/// What kind of news it is: what a waiting player may ask to be woken for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Someone came into sight.
+    Enemy,
+    /// Nobody has been in sight for a while, after a fight.
+    Clear,
+    /// Lost health.
+    Hurt,
+    /// Little health left.
+    Low,
+    /// A hit on someone.
+    Hit,
+    /// A kill of this player's.
+    Kill,
+    Death,
+    Respawn,
+    /// At the place it was sent to (or the item taken).
+    Arrived,
+    /// It cannot get there, or cannot do what it was told.
+    Stuck,
+    Item,
+    Ring,
+    Chat,
+    /// The match: about to start, started, over.
+    Phase,
+    /// Others' kills, who came and went.
+    Feed,
+}
+
+impl Kind {
+    pub const NAMES: [(&'static str, Kind); 15] = [
+        ("enemy", Kind::Enemy),
+        ("clear", Kind::Clear),
+        ("hurt", Kind::Hurt),
+        ("low", Kind::Low),
+        ("hit", Kind::Hit),
+        ("kill", Kind::Kill),
+        ("death", Kind::Death),
+        ("respawn", Kind::Respawn),
+        ("arrived", Kind::Arrived),
+        ("stuck", Kind::Stuck),
+        ("item", Kind::Item),
+        ("ring", Kind::Ring),
+        ("chat", Kind::Chat),
+        ("phase", Kind::Phase),
+        ("feed", Kind::Feed),
+    ];
+
+    pub fn name(self) -> &'static str {
+        Kind::NAMES
+            .iter()
+            .find(|(_, k)| *k == self)
+            .map_or("", |(n, _)| n)
+    }
+
+    pub fn parse(s: &str) -> Option<Kind> {
+        Kind::NAMES.iter().find(|(n, _)| *n == s).map(|(_, k)| *k)
+    }
+}
+
+/// Something that happened, for the next report.
+#[derive(Debug, Clone)]
+pub struct News {
+    pub at: f64,
+    pub kind: Kind,
+    pub text: String,
+    /// Hits in quick succession are one piece of news: whose, how many, how
+    /// much altogether, and whether the head was hit.
+    hits: Option<(ClientId, u32, f32, bool)>,
+}
+
+pub struct World {
+    pub field: Arc<Field>,
+    pub id: ClientId,
+    pub name: String,
+    pub rules: Rules,
+    pub specs: Specs,
+    /// It came only to watch.
+    pub spectator: bool,
+    /// Seconds since this player joined.
+    pub now: f64,
+    pub stage: Stage,
+    /// Seconds left in the match.
+    pub left: f32,
+    pub me: Me,
+    /// This player's own line in the ranking.
+    pub kills: u32,
+    pub deaths: u32,
+    /// Place in the ranking (1 is first), and how many are in it.
+    pub rank: (usize, usize),
+    /// The best of the others: name and kills.
+    pub leader: Option<(String, u32)>,
+    pub people: BTreeMap<ClientId, Person>,
+    pub tanks: Vec<TankState>,
+    pub grenades: Vec<GrenadeState>,
+    pub pickups: Vec<PickupState>,
+    pub ring: Option<RingState>,
+    pub noises: VecDeque<Noise>,
+    pub news: VecDeque<News>,
+    /// The ranking of the last match.
+    pub result: Option<Vec<RosterEntry>>,
+    snap_at: f64,
+    snaps: u32,
+}
+
+impl World {
+    /// `welcome`: the host's first message to this player.
+    pub fn new(
+        welcome: ServerMsg,
+        field: impl FnOnce(vimfps_core::map::Map) -> Arc<Field>,
+    ) -> Option<World> {
+        let ServerMsg::Welcome {
+            id,
+            map,
+            time_limit,
+            frag_limit,
+            specs,
+            respawn,
+            spectator,
+            bot_skill,
+            ring,
+            ..
+        } = welcome
+        else {
+            return None;
+        };
+        Some(World {
+            field: field(*map),
+            id,
+            name: String::new(),
+            rules: Rules {
+                time_limit,
+                frag_limit,
+                respawn,
+                ring,
+                bot_skill,
+            },
+            specs: *specs,
+            spectator,
+            now: 0.0,
+            stage: Stage::Lobby,
+            left: time_limit,
+            me: Me {
+                alive: false,
+                watching: spectator,
+                at: Vec3::ZERO,
+                vel: Vec3::ZERO,
+                hp: 100.0,
+                inv: Inventory::spawn(),
+                reload: -1.0,
+                heal: -1.0,
+                protect: false,
+                respawn: 0.0,
+                sneak: false,
+                tank: None,
+                hurt_at: f64::MIN,
+                shot_at: f64::MIN,
+                fired_at: f64::MIN,
+                shots: 0,
+            },
+            kills: 0,
+            deaths: 0,
+            rank: (0, 0),
+            leader: None,
+            people: BTreeMap::new(),
+            tanks: Vec::new(),
+            grenades: Vec::new(),
+            pickups: Vec::new(),
+            ring: None,
+            noises: VecDeque::new(),
+            news: VecDeque::new(),
+            result: None,
+            snap_at: 0.0,
+            snaps: 0,
+        })
+    }
+
+    pub fn advance(&mut self, dt: f32) {
+        self.now += dt as f64;
+        while self.noises.front().is_some_and(|n| self.now - n.at > HEARD) {
+            self.noises.pop_front();
+        }
+    }
+
+    /// How old the last snapshot is (s): positions are carried on over it.
+    fn age(&self) -> f32 {
+        ((self.now - self.snap_at) as f32).clamp(0.0, 0.15)
+    }
+
+    /// Where this player is now.
+    pub fn here(&self) -> Vec3 {
+        self.me.at + self.me.vel * self.age()
+    }
+
+    pub fn eye(&self) -> Vec3 {
+        let up = if self.me.tank.is_some() {
+            TANK_EYE
+        } else {
+            eye_height(self.me.sneak)
+        };
+        self.here() + Vec3::new(0.0, up, 0.0)
+    }
+
+    /// Where someone in sight is now.
+    pub fn whereabouts(&self, p: &Person) -> Vec3 {
+        p.at + p.vel * self.age()
+    }
+
+    /// Everyone in sight.
+    pub fn in_sight(&self) -> impl Iterator<Item = &Person> {
+        self.people.values().filter(|p| p.seen && p.alive)
+    }
+
+    pub fn my_tank(&self) -> Option<&TankState> {
+        self.me
+            .tank
+            .and_then(|id| self.tanks.iter().find(|t| t.id == id))
+    }
+
+    pub fn name_of(&self, id: ClientId) -> String {
+        if id == self.id {
+            "you".into()
+        } else {
+            self.people
+                .get(&id)
+                .map_or_else(|| format!("#{id}"), |p| format!("#{id} {}", p.name))
+        }
+    }
+
+    pub fn tell(&mut self, kind: Kind, text: impl Into<String>) {
+        let text = text.into();
+        // The same said twice (by the host, and as an order fulfilled) is
+        // one piece of news.
+        let now = self.now;
+        if let Some(n) = self
+            .news
+            .iter_mut()
+            .rev()
+            .take(4)
+            .find(|n| now - n.at < 1.0 && n.text == text)
+        {
+            if n.kind == Kind::Item {
+                n.kind = kind;
+                n.at = now;
+            }
+            return;
+        }
+        self.news.push_back(News {
+            at: self.now,
+            kind,
+            text,
+            hits: None,
+        });
+        if self.news.len() > NEWS {
+            self.news.pop_front();
+        }
+    }
+
+    /// Hits on (or by) the same one in quick succession are told as one.
+    fn tell_hit(&mut self, kind: Kind, id: ClientId, dmg: f32, head: bool, more: &str) {
+        let now = self.now;
+        let merged = self
+            .news
+            .iter_mut()
+            .rev()
+            .take(6)
+            .find(|n| n.kind == kind && now - n.at < 1.2 && n.hits.is_some_and(|h| h.0 == id));
+        let (n, sum, any_head) = match merged.as_ref().and_then(|m| m.hits) {
+            Some((_, n, sum, h)) => (n + 1, sum + dmg, h || head),
+            None => (1, dmg, head),
+        };
+        let times = if n > 1 {
+            format!(" ({n} hits)")
+        } else {
+            String::new()
+        };
+        let part = if any_head { ", head" } else { "" };
+        let text = if kind == Kind::Hit {
+            format!(
+                "you hit {}: -{:.0}{times}{part}{more}",
+                self.name_of(id),
+                sum
+            )
+        } else {
+            format!(
+                "{} hit you: -{:.0}{times}{part}{more}",
+                self.name_of(id),
+                sum
+            )
+        };
+        let hits = Some((id, n, sum, any_head));
+        // (Looked up again: the text above needed all of `self`.)
+        if n > 1
+            && let Some(m) = self
+                .news
+                .iter_mut()
+                .rev()
+                .take(6)
+                .find(|m| m.kind == kind && m.hits.is_some_and(|h| h.0 == id))
+        {
+            m.text = text;
+            m.hits = hits;
+            return;
+        }
+        self.tell(kind, text);
+        if let Some(last) = self.news.back_mut() {
+            last.hits = hits;
+        }
+    }
+
+    pub fn apply(&mut self, msg: ServerMsg) {
+        match msg {
+            ServerMsg::Snap {
+                left,
+                intermission,
+                players,
+                grenades,
+                me,
+                watching,
+                tanks,
+                ring,
+                lobby,
+                countdown,
+                ..
+            } => {
+                self.left = left;
+                self.stage = match (lobby, countdown, intermission) {
+                    (true, Some(t), _) => Stage::Countdown(t),
+                    (true, None, _) => Stage::Lobby,
+                    (_, _, Some(t)) => Stage::Results(t),
+                    _ => Stage::Live,
+                };
+                self.me.watching = watching;
+                if let Some(m) = me {
+                    self.me.hp = m.hp;
+                    self.me.inv = m.inv;
+                    self.me.reload = m.reload;
+                    self.me.heal = m.heal;
+                    self.me.protect = m.protect;
+                    self.me.respawn = m.respawn;
+                }
+                self.grenades = grenades;
+                self.tanks = tanks;
+                self.ring = ring;
+                self.place(players);
+            }
+            ServerMsg::Roster { players } => self.roster(players),
+            ServerMsg::Pickups { list } => self.pickups = list,
+            ServerMsg::Shot {
+                id, from, to, gun, ..
+            } => self.fired(id, from, to, Sound::Shot(gun)),
+            ServerMsg::Shell { id, from, to, .. } => self.fired(id, from, to, Sound::Cannon),
+            ServerMsg::Explode { pos } => self.noise(pos, Sound::Blast),
+            ServerMsg::Hit {
+                attacker,
+                victim,
+                head,
+                dmg,
+                from,
+            } => self.hit(attacker, victim, head, dmg, from),
+            ServerMsg::Kill {
+                killer,
+                victim,
+                cause,
+                head,
+                dist,
+            } => self.killed(killer, victim, &cause, head, dist),
+            ServerMsg::Respawn { pos, .. } => {
+                let was_out = !self.me.alive && self.deaths > 0;
+                self.me.alive = true;
+                self.me.at = pos;
+                self.me.vel = Vec3::ZERO;
+                self.me.hp = 100.0;
+                self.me.inv = Inventory::spawn();
+                self.me.tank = None;
+                for p in self.people.values_mut() {
+                    p.last_seen = None;
+                    p.hit_me_at = f64::MIN;
+                }
+                if was_out && self.stage == Stage::Live {
+                    let (x, y) = (pos.x.round(), -pos.z.round());
+                    self.tell(
+                        Kind::Respawn,
+                        format!("you are back on the field at {x},{y}"),
+                    );
+                }
+            }
+            ServerMsg::Item { text } => self.tell(Kind::Item, item_text(&text)),
+            ServerMsg::Chat { from, name, text } => {
+                if from != self.id {
+                    self.tell(Kind::Chat, format!("{name} says in the chat: \"{text}\""));
+                }
+            }
+            ServerMsg::Sys { text } => {
+                let kind = if text.starts_with("リング") {
+                    Kind::Ring
+                } else {
+                    Kind::Feed
+                };
+                self.tell(kind, sys_text(&text));
+            }
+            ServerMsg::MatchStart {
+                respawn,
+                ring,
+                time_limit,
+                frag_limit,
+                bot_skill,
+            } => {
+                self.rules = Rules {
+                    time_limit,
+                    frag_limit,
+                    respawn,
+                    ring,
+                    bot_skill,
+                };
+                self.result = None;
+                self.stage = Stage::Live;
+                for p in self.people.values_mut() {
+                    p.dealt = 0.0;
+                    p.last_seen = None;
+                    p.seen = false;
+                }
+                self.noises.clear();
+                self.tell(Kind::Phase, "the match has started");
+            }
+            ServerMsg::MatchEnd {
+                ranking, next_in, ..
+            } => {
+                let place = ranking
+                    .iter()
+                    .filter(|r| !r.spectator)
+                    .position(|r| r.id == self.id);
+                let first = ranking.first().map_or("", |r| r.name.as_str()).to_string();
+                let text = match place {
+                    Some(0) => "the match is over: you won".to_string(),
+                    Some(i) => format!("the match is over: you came {}, {first} won", i + 1),
+                    None => format!("the match is over: {first} won"),
+                };
+                self.stage = Stage::Results(next_in);
+                self.result = Some(ranking);
+                self.tell(Kind::Phase, text);
+            }
+            ServerMsg::Welcome { .. }
+            | ServerMsg::Shared { .. }
+            | ServerMsg::Error { .. }
+            | ServerMsg::Pong { .. } => {}
+        }
+    }
+
+    /// Everyone's places from a snapshot, and who of them is in sight.
+    fn place(&mut self, players: Vec<PlayerState>) {
+        let dt = ((self.now - self.snap_at) as f32).clamp(0.03, 0.5);
+        self.snap_at = self.now;
+        self.snaps = self.snaps.wrapping_add(1);
+        for p in &players {
+            let at = Vec3::new(p.x, p.y, p.z);
+            if p.id == self.id {
+                let step = at - self.me.at;
+                self.me.vel = steady(step, dt, p.mv, p.sneak, p.tank.is_some());
+                self.me.at = at;
+                self.me.alive = p.alive;
+                self.me.sneak = p.sneak;
+                self.me.tank = p.tank;
+            }
+        }
+        let crowd = players.len() > CROWD;
+        let eye = self.eye();
+        let all = self.me.watching;
+        let blind = !all && !self.me.alive;
+        let mut met = Vec::new();
+        for p in players {
+            if p.id == self.id {
+                continue;
+            }
+            let at = Vec3::new(p.x, p.y, p.z);
+            let was = self.people.get(&p.id);
+            // In a crowd those far away are looked at every third time.
+            let far = (at - eye).length() > 80.0;
+            let skip = crowd && far && (self.snaps + p.id) % 3 != 0;
+            let (head, body) = if all {
+                (p.alive, p.alive)
+            } else if blind || !p.alive {
+                (false, false)
+            } else if let (true, Some(w)) = (skip, was) {
+                (w.seen, w.seen && !w.head_only)
+            } else {
+                self.can_see(eye, at, &p)
+            };
+            let now = self.now;
+            let e = self.people.entry(p.id).or_insert_with(|| Person::new(p.id));
+            if p.alive && !e.alive {
+                // On the field (again): a new life.
+                e.dealt = 0.0;
+                e.last_seen = None;
+                e.seen = false;
+                e.told = false;
+                e.at = at;
+            }
+            let step = if e.fresh { Vec3::ZERO } else { at - e.at };
+            e.fresh = false;
+            e.vel = steady(step, dt, p.mv, p.sneak, p.tank.is_some());
+            e.at = at;
+            e.alive = p.alive;
+            e.yaw = p.yaw;
+            e.sneak = p.sneak;
+            e.ads = p.ads;
+            e.running = p.mv && !p.sneak;
+            e.gun = p.gun;
+            e.tank = p.tank;
+            e.hp = p.hp;
+            let seen = head || body;
+            if seen && !e.seen {
+                e.since = now;
+            }
+            if seen && !all && !e.told && at.distance(eye) < NEW_NEAR {
+                e.told = true;
+                met.push(p.id);
+            } else if !seen && e.last_seen.is_none_or(|t| now - t > NEW_AGAIN) {
+                e.told = false;
+            }
+            e.seen = seen;
+            e.head_only = head && !body;
+            if seen {
+                e.last_seen = Some(now);
+                e.last_at = at;
+                e.last_vel = e.vel;
+            }
+        }
+        for id in met {
+            let here = self.here();
+            let p = &self.people[&id];
+            let d = p.at - here;
+            let text = format!(
+                "{} came into sight, {:.0} m {}",
+                self.name_of(id),
+                d.length(),
+                super::field::point(bearing(d))
+            );
+            self.tell(Kind::Enemy, text);
+        }
+    }
+
+    /// Whether the head and the body of someone at `at` are in a clear line
+    /// from `eye` (no wall, no hill, no tank in between).
+    fn can_see(&self, eye: Vec3, at: Vec3, p: &PlayerState) -> (bool, bool) {
+        if at.distance(eye) > SIGHT {
+            return (false, false);
+        }
+        let map = &self.field.map;
+        let clear = |to: Vec3| {
+            map.line_of_sight(eye, to) && !self.tank_between(eye, to, [self.me.tank, p.tank])
+        };
+        if p.tank.is_some() {
+            let any = clear(at + Vec3::new(0.0, 2.2, 0.0)) || clear(at + Vec3::new(0.0, 1.2, 0.0));
+            return (any, any);
+        }
+        let (head, chest) = if p.sneak { (1.22, 0.8) } else { (1.67, 1.2) };
+        (
+            clear(at + Vec3::new(0.0, head, 0.0)),
+            clear(at + Vec3::new(0.0, chest, 0.0)),
+        )
+    }
+
+    /// Whether a tank's hull stands between two points (`skip`: the tanks
+    /// the two sit in).
+    pub fn tank_between(&self, a: Vec3, b: Vec3, skip: [Option<u32>; 2]) -> bool {
+        let d = b - a;
+        let len = d.length();
+        if len < 1e-4 {
+            return false;
+        }
+        let r = TANK_RADIUS * 0.85;
+        self.tanks
+            .iter()
+            .filter(|t| !skip.contains(&Some(t.id)))
+            .any(|t| {
+                let c = Vec3::new(t.x, t.y, t.z);
+                Aabb::new(c + Vec3::new(-r, 0.0, -r), c + Vec3::new(r, TANK_HEIGHT, r))
+                    .ray(a, d * (1.0 / len), len)
+                    .is_some()
+            })
+    }
+
+    fn roster(&mut self, players: Vec<RosterEntry>) {
+        let ids: Vec<ClientId> = players.iter().map(|p| p.id).collect();
+        self.people.retain(|id, _| ids.contains(id));
+        let playing: Vec<&RosterEntry> = players.iter().filter(|p| !p.spectator).collect();
+        self.rank = (
+            playing
+                .iter()
+                .position(|p| p.id == self.id)
+                .map_or(0, |i| i + 1),
+            playing.len(),
+        );
+        self.leader = playing
+            .iter()
+            .find(|p| p.id != self.id)
+            .map(|p| (p.name.clone(), p.kills));
+        for r in players {
+            if r.id == self.id {
+                self.name = r.name;
+                self.kills = r.kills;
+                self.deaths = r.deaths;
+                continue;
+            }
+            let e = self.people.entry(r.id).or_insert_with(|| Person::new(r.id));
+            e.name = r.name;
+            e.bot = r.bot;
+            e.ai = r.ai;
+            e.kills = r.kills;
+            e.deaths = r.deaths;
+            e.spectator = r.spectator;
+            e.out = r.out;
+        }
+    }
+
+    fn noise(&mut self, pos: Vec3, sound: Sound) {
+        self.noises.push_back(Noise {
+            at: self.now,
+            pos,
+            sound,
+        });
+        if self.noises.len() > 200 {
+            self.noises.pop_front();
+        }
+    }
+
+    /// A shot: this player's own, one seen, or one only heard (the map
+    /// shows where that came from).
+    fn fired(&mut self, id: ClientId, from: Vec3, to: Vec3, sound: Sound) {
+        if id == self.id {
+            self.me.fired_at = self.now;
+            self.me.shots += 1;
+            return;
+        }
+        let now = self.now;
+        let seen = self.people.get_mut(&id).is_some_and(|p| {
+            if p.seen {
+                p.fired_at = now;
+            }
+            p.seen
+        });
+        if !seen {
+            self.noise(from, sound);
+        }
+        if self.me.alive && passes(from, to, self.eye()) < 2.0 {
+            self.me.shot_at = now;
+        }
+    }
+
+    fn hit(&mut self, attacker: ClientId, victim: ClientId, head: bool, dmg: f32, from: Vec3) {
+        if attacker == victim {
+            if victim == self.id {
+                self.me.hurt_at = self.now;
+            }
+            return;
+        }
+        if victim == self.id {
+            self.me.hurt_at = self.now;
+            self.me.shot_at = self.now;
+            let (now, seen) = (self.now, self.people.get(&attacker).is_some_and(|p| p.seen));
+            if let Some(p) = self.people.get_mut(&attacker) {
+                p.hit_me_at = now;
+                // Whoever shoots shows where they are.
+                if !seen {
+                    p.last_seen = Some(now);
+                    p.last_at = Vec3::new(from.x, self.field.map.height(from.x, from.z), from.z);
+                    p.last_vel = Vec3::ZERO;
+                }
+            }
+            let d = from - self.here();
+            let more = format!(
+                ", from {} {:.0} m",
+                super::field::point(bearing(d)),
+                d.length()
+            );
+            self.tell_hit(Kind::Hurt, attacker, dmg, head, &more);
+        } else if attacker == self.id {
+            let mut more = String::new();
+            if let Some(p) = self.people.get_mut(&victim) {
+                if p.tank.is_some() {
+                    more = " (its tank)".into();
+                } else {
+                    p.dealt += dmg;
+                }
+            } else {
+                // (Nobody in it: 0.)
+                more = " (an empty tank)".into();
+            }
+            self.tell_hit(Kind::Hit, victim, dmg, head, &more);
+        }
+    }
+
+    fn killed(&mut self, killer: ClientId, victim: ClientId, cause: &Cause, head: bool, dist: f32) {
+        let with = match cause {
+            Cause::Gun(g) => g.stats().name.to_string(),
+            Cause::Grenade => "a grenade".into(),
+            Cause::Tank => "a tank".into(),
+            Cause::Ring => "the ring".into(),
+        };
+        let far = if dist > 0.0 {
+            format!(", {dist:.0} m")
+        } else {
+            String::new()
+        };
+        let part = if head { ", head" } else { "" };
+        if victim == self.id {
+            let by = if *cause == Cause::Ring {
+                "the ring killed you".to_string()
+            } else if killer == self.id {
+                format!("you killed yourself with {with}")
+            } else {
+                format!("{} killed you with {with}{far}{part}", self.name_of(killer))
+            };
+            self.me.alive = false;
+            self.tell(Kind::Death, by);
+        } else if killer == self.id {
+            let text = format!("you killed {} with {with}{far}{part}", self.name_of(victim));
+            self.tell(Kind::Kill, text);
+        } else {
+            let text = if killer == victim {
+                format!("{} died ({with})", self.name_of(victim))
+            } else {
+                format!(
+                    "{} killed {} with {with}{far}",
+                    self.name_of(killer),
+                    self.name_of(victim)
+                )
+            };
+            self.tell(Kind::Feed, text);
+        }
+        if let Some(p) = self.people.get_mut(&victim) {
+            p.alive = false;
+            p.seen = false;
+            p.last_seen = None;
+            p.dealt = 0.0;
+        }
+    }
+}
+
+/// A velocity from one step between two snapshots. How long the step took is
+/// known only roughly; how fast people walk is known well.
+fn steady(step: Vec3, dt: f32, moving: bool, sneak: bool, tank: bool) -> Vec3 {
+    let v = Vec3::new(step.x / dt, 0.0, step.z / dt);
+    let speed = v.length_xz();
+    let top = if tank {
+        TANK_SPEED
+    } else if !moving {
+        return Vec3::ZERO;
+    } else if sneak {
+        SNEAK_SPEED
+    } else {
+        RUN_SPEED
+    };
+    // (A new life somewhere else is not a step.)
+    if speed < 0.2 || step.length_xz() > 5.0 {
+        return Vec3::ZERO;
+    }
+    v * ((speed * 1.25).min(top) / speed)
+}
+
+/// How close the line from `a` to `b` passes by `p` (m; far away when it
+/// ends before it gets there).
+fn passes(a: Vec3, b: Vec3, p: Vec3) -> f32 {
+    let d = b - a;
+    let len = d.length();
+    if len < 1.0 {
+        return f32::MAX;
+    }
+    let dir = d * (1.0 / len);
+    let along = (p - a).dot(dir);
+    if along < 0.0 || along > len + 1.0 {
+        return f32::MAX;
+    }
+    (a + dir * along).distance(p)
+}
+
+/// The host's words to a player are Japanese; the common ones in English,
+/// like the rest of what an AI reads.
+fn item_text(text: &str) -> String {
+    for (ja, en) in [
+        ("回復キットを拾いました", "you picked up a medkit"),
+        ("グレネードを拾いました", "you picked up a grenade"),
+        (
+            "弾薬を補充しました",
+            "you picked up ammo: every gun's spare rounds are full",
+        ),
+        ("戦車を降りました", "you are out of the tank"),
+    ] {
+        if text == ja {
+            return en.into();
+        }
+    }
+    if let Some(gun) = text.strip_suffix(" を拾いました") {
+        return format!("you have the {gun}");
+    }
+    if text.starts_with("戦車に乗りました") {
+        return "you are in the tank".into();
+    }
+    text.into()
+}
+
+fn sys_text(text: &str) -> String {
+    if let Some(rest) = text.strip_prefix("リングが縮み始めました") {
+        return format!(
+            "the ring has begun to shrink{}",
+            rest.replace("第 ", "stage ").replace(" 段階", "")
+        );
+    }
+    if text.starts_with("リングは最後の大きさ") {
+        return "the ring has reached its last size".into();
+    }
+    if let Some(who) = text.strip_suffix(" が参加しました") {
+        return format!("{who} joined");
+    }
+    if let Some(who) = text.strip_suffix(" が退出しました") {
+        return format!("{who} left");
+    }
+    for (ja, en) in [
+        (" が観戦に来ました", "came to watch"),
+        (" が観戦に回りました", "only watches now"),
+        (" が試合に参加しました", "plays now"),
+    ] {
+        if let Some(who) = text.strip_suffix(ja) {
+            return format!("{who} {en}");
+        }
+    }
+    if let Some(rest) = text.strip_prefix("管理者が試合を開始しました: ") {
+        let secs: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        return format!("the host has started the match: it begins in {secs} s");
+    }
+    for (ja, en) in [
+        ("待機中", "waiting for the host to start the match"),
+        (
+            "試合の開始が取り消されました",
+            "the host has called the start off",
+        ),
+        ("管理者が試合を終了しました", "the host has ended the match"),
+        (
+            "管理者が試合を中止しました",
+            "the host has stopped the match",
+        ),
+        (
+            "ラウンドの途中です",
+            "a round is under way: you play from the next one, and watch until then",
+        ),
+        ("満員", "the match is full"),
+    ] {
+        if text.starts_with(ja) {
+            return en.into();
+        }
+    }
+    text.into()
+}

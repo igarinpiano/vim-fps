@@ -439,6 +439,8 @@ struct Player {
     out_at: f32,
     /// The tank it drives.
     tank: Option<u32>,
+    /// Played by an AI, see `RosterEntry::ai`.
+    ai: bool,
 }
 
 impl Player {
@@ -1450,6 +1452,18 @@ impl Room {
         protocol: u32,
         spectate: bool,
     ) -> Result<ClientId, String> {
+        self.join_as(name, password, protocol, spectate, false)
+    }
+
+    /// The same, for a person or (`ai`) for an AI, which everyone is told.
+    pub fn join_as(
+        &mut self,
+        name: &str,
+        password: Option<&str>,
+        protocol: u32,
+        spectate: bool,
+        ai: bool,
+    ) -> Result<ClientId, String> {
         if protocol != PROTOCOL {
             return Err(format!(
                 "プロトコルが違います (サーバー {PROTOCOL} / クライアント {protocol})。同じバージョンを使ってください"
@@ -1478,6 +1492,7 @@ impl Room {
         self.add_player(id, name.clone(), None);
         let p = self.players.get_mut(&id).unwrap();
         p.spectator = spectate;
+        p.ai = ai;
         self.send(
             Target::One(id),
             ServerMsg::Welcome {
@@ -1497,11 +1512,12 @@ impl Room {
                 shared: self.cfg.shared.clone(),
             },
         );
+        let who = if ai { format!("{name} (AI)") } else { name };
         if spectate {
-            self.sys(format!("{name} が観戦に来ました"));
+            self.sys(format!("{who} が観戦に来ました"));
         } else {
             self.enter(id);
-            self.sys(format!("{name} が参加しました"));
+            self.sys(format!("{who} が参加しました"));
         }
         if self.lobby {
             self.send(
@@ -1584,6 +1600,7 @@ impl Room {
                 out: false,
                 out_at: 0.0,
                 tank: None,
+                ai: false,
             },
         );
         self.roster_dirty = true;
@@ -2163,6 +2180,7 @@ impl Room {
                 bot: p.bot.is_some(),
                 spectator: p.spectator,
                 out: p.out,
+                ai: p.ai,
             })
             .collect();
         if self.cfg.respawn {
@@ -2726,6 +2744,7 @@ impl Room {
                 ping: None,
                 level: p.bot.as_ref().map(|b| self.level_of(b)),
                 own_level: p.bot.as_ref().is_some_and(|b| b.level.is_some()),
+                ai: p.ai,
             })
             .collect();
         AdminState {
@@ -2739,6 +2758,7 @@ impl Room {
             bot_mix: self.bot_mix().to_vec(),
             bot_order: self.bot_order,
             shared: self.cfg.shared.clone(),
+            ai_skill: None,
             players,
             tanks: self.tank_states(),
             grenades: self.grenade_states(),
