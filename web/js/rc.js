@@ -155,6 +155,16 @@ export function customCommand(args, custom) {
   return null;
 }
 
+/// The number `n` typed for one of them: its value, or which one of its
+/// choices (1 is the first). As customCommand.
+export function customNumber(key, n, custom) {
+  const spec = CUSTOM_SPEC[key];
+  if (typeof spec[0] === 'number') return customCommand([`${key}=${n}`], custom);
+  if (n < 1 || n > spec.length) return `E474: Invalid argument: ${key}=${n} (1〜${spec.length})`;
+  custom[key] = spec[n - 1];
+  return null;
+}
+
 // ---------------------------------------------------------------- writing
 
 /// The whole state as a .vimfpsrc (what :mkvimrc writes). state:

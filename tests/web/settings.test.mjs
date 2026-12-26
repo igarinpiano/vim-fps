@@ -37,6 +37,10 @@ test('booleans: no, inv, !', () => {
   assert.equal(s.get('invert'), true);
   s.command('invinvert');
   assert.equal(s.get('invert'), false);
+  // `=on` is not how (nor in Vim): the error says how it is.
+  for (const [arg, how] of [['compass=on', 'compass / nocompass'], ['invert=off', 'invert / noinvert'], ['smooth=on', 'smooth / nosmooth']]) {
+    assert.equal(s.command(arg).error, `E474: Invalid argument: ${arg} (${how})`);
+  }
 });
 
 test('nosmooth turns every smoothing option off and smooth back on', () => {

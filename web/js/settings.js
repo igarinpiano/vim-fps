@@ -344,7 +344,7 @@ export class Settings {
       } else if (op === '&') v = true;
       else if (op === '!' || inv) v = !this.own('smooth');
       else if (!op) v = !neg;
-      else return `E474: Invalid argument: ${tok}`;
+      else return `E474: Invalid argument: ${tok} (smooth / nosmooth)`;
       const left = SMOOTH_GROUP.filter((g) => this.values[g] !== v);
       if (!left.length) same.push('smooth');
       for (const g of left) this.put(g, v, changed, same);
@@ -364,7 +364,8 @@ export class Settings {
       let v;
       if (op === '!' || inv) v = !this.values[name];
       else if (!op) v = !neg;
-      else return `E474: Invalid argument: ${tok}`;
+      // (As in Vim: on and off are names of their own.)
+      else return `E474: Invalid argument: ${tok} (${name} / no${name})`;
       this.put(name, v, changed, same);
       return null;
     }
