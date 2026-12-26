@@ -365,7 +365,7 @@ impl Pilot {
             let _ = write!(you, ", inside building {}", b.name);
         }
         if me.protect {
-            you.push_str(", cannot be hurt for a moment (until you fire)");
+            you.push_str(", cannot be hurt for a moment (until you fire or throw)");
         }
         let _ = writeln!(s, "{you}");
         if let Some(t) = w.my_tank() {

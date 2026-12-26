@@ -518,7 +518,7 @@ function specLines(sp) {
   L.push(`回復キット: +${sp.medkit_heal} HP、${sp.medkit_time} 秒 (最大 ${sp.max_medkits} 個)`);
   L.push(`グレネード: 信管 ${sp.grenade_fuse} 秒、半径 ${sp.grenade_radius} m、最大 ${sp.grenade_damage} ダメージ (距離で減少・壁で遮断、最大 ${sp.max_grenades} 個)`);
   L.push(`  {n}dd の初速: ${sp.throw_speeds.map((v, i) => `${i + 1}dd=${v}m/s`).join(' ')}`);
-  L.push(`復活: ${sp.respawn} 秒後 · 復活直後 ${sp.protect} 秒は無敵 (撃つと解除)`);
+  L.push(`復活: ${sp.respawn} 秒後 · 復活直後 ${sp.protect} 秒は無敵 (撃つか、グレネードを投げると解除)`);
   if (sp.tank_hp) {
     L.push('');
     L.push(`戦車: HP ${sp.tank_hp} · 前進 ${sp.tank_speed} m/s / 後退 ${sp.tank_reverse} m/s · 旋回 ${sp.tank_turn}°/秒 · 壊されて ${sp.tank_respawn} 秒後に元の場所へ戻る`);

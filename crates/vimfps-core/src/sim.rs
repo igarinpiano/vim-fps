@@ -2003,6 +2003,8 @@ impl Room {
         }
         p.inv.grenades -= 1;
         p.inv.fix_selection();
+        // (An attack, as a shot is.)
+        p.protect = 0.0;
         let dir = Vec3::from_angles(p.yaw, (p.pitch + 0.25).min(1.5));
         let speed = throw_speed(power);
         let eye = p.pos + Vec3::new(0.0, eye_height(p.input.sneak), 0.0);
@@ -4590,6 +4592,26 @@ mod tests {
                 .any(|(_, m)| matches!(m, ServerMsg::Explode { .. }));
         }
         assert!(exploded);
+    }
+
+    #[test]
+    fn an_attack_ends_the_protection_after_a_respawn() {
+        let mut r = walled_room(Vec::new(), vec![Vec3::ZERO]);
+        let a = r.join("alice", None, PROTOCOL, false).unwrap();
+        for attack in [ClientMsg::Trigger, ClientMsg::Throw { power: 3 }] {
+            let p = r.players.get_mut(&a).unwrap();
+            p.protect = PROTECT_TIME;
+            p.cooldown = 0.0;
+            p.inv.grenades = 1;
+            // Walking and looking about do not.
+            r.handle(a, ClientMsg::Reload);
+            r.tick(1.0 / 60.0);
+            assert!(r.players[&a].protect > 0.0);
+            r.players.get_mut(&a).unwrap().reload = None;
+            r.handle(a, attack);
+            r.tick(1.0 / 60.0);
+            assert_eq!(r.players[&a].protect, 0.0);
+        }
     }
 
     /// Two (or three) players on a flat walled field; everyone's spawn
