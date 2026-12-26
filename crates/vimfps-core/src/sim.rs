@@ -428,6 +428,9 @@ struct Player {
     reload: Option<f32>,
     heal: Option<f32>,
     trigger: f32,
+    /// `f` is still down from using an item (a medkit, a grenade): it is not
+    /// for the gun that is in hand after it, until pressed again.
+    spent: bool,
     kills: u32,
     deaths: u32,
     chat_budget: f32,
@@ -1593,6 +1596,7 @@ impl Room {
                 reload: None,
                 heal: None,
                 trigger: 0.0,
+                spent: false,
                 kills: 0,
                 deaths: 0,
                 chat_budget: 3.0,
@@ -1916,6 +1920,7 @@ impl Room {
                     fire,
                     instant,
                 };
+                p.spent &= fire;
                 if p.alive {
                     p.yaw = wrap_angle(yaw);
                     p.pitch = pitch.clamp(-1.45, 1.45);
@@ -1924,6 +1929,7 @@ impl Room {
             ClientMsg::Trigger => {
                 let p = self.players.get_mut(&id).unwrap();
                 p.trigger = 0.2;
+                p.spent = false;
             }
             ClientMsg::Reload => self.start_reload(id),
             ClientMsg::Throw { power } => self.throw(id, power.clamp(1, MAX_THROW)),
@@ -2899,6 +2905,7 @@ impl Room {
         // Trigger / held fire.
         let wants_fire = p.trigger > 0.0
             || (p.input.fire
+                && !p.spent
                 && p.inv
                     .gun_index()
                     .is_some_and(|i| p.inv.guns[i].gun.stats().auto));
@@ -2959,6 +2966,7 @@ impl Room {
         match p.inv.sel {
             Slot::Medkit => {
                 p.trigger = 0.0;
+                p.spent = p.input.fire;
                 if p.inv.medkits > 0 && p.hp < MAX_HP {
                     p.heal = Some(MEDKIT_TIME);
                 }
@@ -2966,6 +2974,7 @@ impl Room {
             }
             Slot::Grenade => {
                 p.trigger = 0.0;
+                p.spent = p.input.fire;
                 p.cooldown = 0.5;
                 self.throw(id, DEFAULT_THROW);
                 return;
@@ -4610,6 +4619,47 @@ mod tests {
                 .any(|(_, m)| matches!(m, ServerMsg::Explode { .. }));
         }
         assert!(exploded);
+    }
+
+    #[test]
+    fn f_held_down_on_an_item_does_not_go_on_to_the_gun() {
+        let hold = |fire: bool| {
+            let mut m = input(false, 0.0);
+            if let ClientMsg::Input { fire: f, .. } = &mut m {
+                *f = fire;
+            }
+            m
+        };
+        for slot in [Slot::Medkit, Slot::Grenade] {
+            let mut r = walled_room(Vec::new(), vec![Vec3::ZERO]);
+            let a = r.join("alice", None, PROTOCOL, false).unwrap();
+            r.players.get_mut(&a).unwrap().hp = 30.0;
+            r.handle(a, ClientMsg::Select { slot });
+            // As a page sends a press: the key is down, and its press.
+            r.handle(a, hold(true));
+            r.handle(a, ClientMsg::Trigger);
+            let wait = |r: &mut Room, secs: f32| {
+                for _ in 0..(secs * 60.0) as usize {
+                    r.tick(1.0 / 60.0);
+                    // (The grenade is not what this is about.)
+                    r.grenades.clear();
+                }
+            };
+            wait(&mut r, MEDKIT_TIME + 1.0);
+            let ammo = |r: &Room| r.players[&a].inv.guns[0].ammo;
+            let full = Gun::Ar.stats().mag;
+            assert_eq!(r.players[&a].inv.sel, Slot::Gun0, "used up: {slot:?}");
+            assert_eq!(ammo(&r), full, "not a shot, still held: {slot:?}");
+            // Pressed again, with or without the page telling of the letting
+            // go in between: the gun's.
+            if slot == Slot::Medkit {
+                r.handle(a, hold(false));
+                r.handle(a, hold(true));
+            }
+            r.handle(a, ClientMsg::Trigger);
+            wait(&mut r, 0.5);
+            assert!(ammo(&r) < full - 2, "{slot:?}: {}", ammo(&r));
+        }
     }
 
     #[test]
