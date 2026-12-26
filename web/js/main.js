@@ -2,6 +2,7 @@
 
 import { Settings, OPTIONS, SMOOTH_GROUP, cutText } from './settings.js';
 import { Vim, Aim, MODES, plainKey } from './vim.js';
+import { frames } from './frames.js';
 import { WsConnection, LocalConnection, parseServerUrl, PROTOCOL } from './net.js';
 import { World, wantVelocity, eyeHeight, GUNS, ACCEL, RUN_SPEED, SNEAK_SPEED, wrapAngle, bearing, TANK, tankHold, pushOutOfTanks } from './world.js';
 import { TouchPad } from './touch.js';
@@ -3933,7 +3934,6 @@ function frame(now) {
       fpsN = 0;
     }
   }
-  requestAnimationFrame(frame);
 }
 
 // ---------------------------------------------------------------- network statistics
@@ -4729,7 +4729,7 @@ async function boot() {
   // After server-info.json: it says whether the host serves a skin.
   loadLook();
   buildMenu();
-  requestAnimationFrame(frame);
+  frames(frame);
 }
 
 boot();

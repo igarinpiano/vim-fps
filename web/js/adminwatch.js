@@ -4,6 +4,7 @@
 
 import { TANK, GUNS, World, eyeHeight, wrapAngle } from './world.js';
 import { Director } from './director.js';
+import { frames } from './frames.js';
 import { mapColors, paintField, paintRing, inShades } from './mapview.js';
 import { TEXTURE_SLOTS } from './textures.js';
 import { paint } from './worldart.js';
@@ -735,7 +736,6 @@ export function watchState(st, prev) {
 let last = performance.now();
 let ticked = 0;
 function frame(now) {
-  requestAnimationFrame(frame);
   const dt = Math.min(0.1, (now - last) / 1000);
   last = now;
   const st = S.state;
@@ -963,7 +963,7 @@ export function startWatch() {
     if (renderer) renderer.resize();
     layoutTiles(true);
   }).observe($('screens'));
-  requestAnimationFrame(frame);
+  frames(frame);
 }
 
 export const watchTitle = () => (S.solo === CAM ? 'カメラ' : S.solo === MAP ? 'マップ' : S.solo != null ? `${nameOf(S.solo)} の視点` : '');
