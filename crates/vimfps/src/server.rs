@@ -1,8 +1,8 @@
 //! HTTP + WebSocket host. Serves the embedded web client at `/`, the game at
 //! `/ws`, the admin page's connection at `/admin/ws` (with a key; on its own
 //! port with `--admin-port`), the host's skin (`--skin DIR`) at `/skin/`,
-//! and runs one `Room` in a task at 60 Hz. Lines typed into the terminal are
-//! admin commands (`help`).
+//! AI players' tools at `/mcp` (ai/), and runs one `Room` in a task at 60 Hz.
+//! Lines typed into the terminal are admin commands (`help`).
 
 use crate::shared::Catalog;
 use axum::Router;
@@ -14,6 +14,7 @@ use axum::routing::get;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use vimfps_core::protocol::{AdminMsg, AdminOut, JoinUrl, Reach, Specs};
@@ -63,6 +64,13 @@ pub struct HostArgs {
     /// 戦車なし (既定: マップに 3 両)
     #[arg(long)]
     pub no_tanks: bool,
+    /// AI の参加者 (MCP でつなぐ Claude Code や Muse など) を入れない
+    #[arg(long)]
+    pub no_ai: bool,
+    /// AI の参加者の腕前 (反応・照準の速さと正確さ): 1 とても弱い 〜 5 とても強い。
+    /// 作戦は AI が考えます。起動した後は管理コマンドの ai で変えられます
+    #[arg(long, default_value_t = crate::ai::DEFAULT_SKILL, value_parser = clap::value_parser!(u8).range(1..=5))]
+    pub ai_skill: u8,
     /// 起動時に新しいバージョンを確認しない
     #[arg(long)]
     pub no_update_check: bool,
@@ -127,6 +135,8 @@ impl Default for HostArgs {
             no_respawn: false,
             no_ring: false,
             no_tanks: false,
+            no_ai: false,
+            ai_skill: crate::ai::DEFAULT_SKILL,
             no_update_check: false,
             no_network_check: false,
             web: crate::webclient::DEFAULT_WEB.into(),
@@ -143,12 +153,14 @@ impl Default for HostArgs {
     }
 }
 
-enum Event {
+pub enum Event {
     Join {
         name: String,
         password: Option<String>,
         protocol: u32,
         spectate: bool,
+        /// Played by an AI (ai/), which everyone is told.
+        ai: bool,
         tx: mpsc::Sender<Arc<str>>,
         reply: oneshot::Sender<Result<ClientId, String>>,
     },
@@ -188,11 +200,11 @@ struct AppState {
     status: Status,
 }
 
-type Status = Arc<std::sync::RwLock<Arc<str>>>;
+pub type Status = Arc<std::sync::RwLock<Arc<str>>>;
 
 /// Where players join, for the admin page (known once the tunnel is up,
 /// before anybody is let in).
-type Join = Arc<std::sync::OnceLock<(Vec<JoinUrl>, Option<String>)>>;
+pub type Join = Arc<std::sync::OnceLock<(Vec<JoinUrl>, Option<String>)>>;
 
 /// The skin folder: resolved, with a readable skin.json. Returns (folder,
 /// the skin's name).
@@ -353,6 +365,7 @@ async fn host(args: HostArgs) -> i32 {
     };
     let server_name = args.name.clone();
     let join = Join::default();
+    let ai_skill = Arc::new(AtomicU8::new(if args.no_ai { 0 } else { args.ai_skill }));
     tokio::spawn(game_loop(
         cfg.clone(),
         ev_rx,
@@ -360,7 +373,24 @@ async fn host(args: HostArgs) -> i32 {
         status,
         web,
         join.clone(),
+        ai_skill.clone(),
     ));
+    let door = crate::ai::mcp::Door {
+        hub: Arc::new(crate::ai::Hub::new(ev_tx.clone(), ai_skill)),
+        join: join.clone(),
+    };
+    let mcp = Router::new()
+        .route(
+            "/mcp",
+            axum::routing::post(crate::ai::mcp::post)
+                .get(crate::ai::mcp::get)
+                .options(crate::ai::mcp::options)
+                .fallback(crate::ai::mcp::no_method),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(
+            crate::ai::mcp::MAX_BODY,
+        ))
+        .with_state(door);
 
     let app = Router::new()
         .route("/ws", get(ws_handler))
@@ -369,7 +399,8 @@ async fn host(args: HostArgs) -> i32 {
         .route("/match.json", get(match_status))
         .route("/skin/{*path}", get(skin_file))
         .fallback(static_file)
-        .with_state(state.clone());
+        .with_state(state.clone())
+        .merge(mcp);
     let admin_app = admin_listener.as_ref().map(|_| {
         Router::new()
             .route("/admin/ws", get(admin_ws_handler))
@@ -416,6 +447,12 @@ async fn host(args: HostArgs) -> i32 {
         if let Some(url) = url {
             let qr = crate::tunnel::qr_rows(&url);
             addresses.push(JoinUrl { reach, url, qr });
+        }
+    }
+    if !args.no_ai {
+        // (The address that gets farthest.)
+        for url in addresses.iter().take(1).filter_map(|a| mcp_url(&a.url)) {
+            println!("  AI:       {url} (MCP。AI に渡すと試合に参加できます)");
         }
     }
     let here = admin_port.is_none().then(|| format!("/{pw_frag}"));
@@ -507,6 +544,13 @@ fn lan_ip() -> Option<IpAddr> {
     s.connect("192.0.2.1:80").ok()?;
     let ip = s.local_addr().ok()?.ip();
     (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+}
+
+/// Where AI players connect, by an address people join at (the password is
+/// left out: it is an argument there).
+pub fn mcp_url(join: &str) -> Option<String> {
+    let base = join.split('#').next()?.trim_end_matches('/');
+    Some(format!("{base}/mcp"))
 }
 
 /// The admin page's addresses, with each admin's key (for `admins`).
@@ -843,6 +887,7 @@ async fn client(mut socket: WebSocket, st: AppState, ip: IpAddr) {
             password,
             protocol,
             spectate,
+            ai: false,
             tx,
             reply: reply_tx,
         })
@@ -944,20 +989,37 @@ fn kick(
     room.leave(id);
 }
 
+/// What admin commands may need besides the room.
+struct Around {
+    web: crate::webclient::Shared,
+    /// How good AI players' hands are (0: none are let in).
+    ai_skill: Arc<AtomicU8>,
+    join: Join,
+}
+
 /// One admin command line (the terminal's, or `:` on the admin page).
 fn run_line(
     room: &mut Room,
     clients: &mut HashMap<ClientId, mpsc::Sender<Arc<str>>>,
     pings: &mut HashMap<ClientId, f32>,
-    web: &crate::webclient::Shared,
+    around: &Around,
     who: &str,
     line: &str,
 ) -> Result<String, String> {
     match line.split_whitespace().next() {
         Some("status" | "s") => return Ok(crate::admin::status(&admin_state(room, pings))),
+        Some("ai") => {
+            let urls: Vec<String> = around
+                .join
+                .get()
+                .map(|(a, _)| a.iter().filter_map(|j| mcp_url(&j.url)).collect())
+                .unwrap_or_default();
+            let word = line.trim().trim_start_matches("ai").trim();
+            return crate::admin::ai(room, &around.ai_skill, &urls, word);
+        }
         Some(set @ ("set" | "se")) => {
             let words = line.trim_start().trim_start_matches(set);
-            return crate::admin::set(room, &Catalog::of(web), words);
+            return crate::admin::set(room, &Catalog::of(&around.web), words);
         }
         _ => {}
     }
@@ -974,14 +1036,20 @@ fn run_line(
     }
 }
 
-async fn game_loop(
+pub async fn game_loop(
     cfg: Config,
     mut events: mpsc::Receiver<Event>,
     server_name: String,
     status: Status,
     web: crate::webclient::Shared,
     join: Join,
+    ai_skill: Arc<AtomicU8>,
 ) {
+    let around = Around {
+        web,
+        ai_skill,
+        join: join.clone(),
+    };
     let mut room = Room::new(cfg);
     let mut clients: HashMap<ClientId, mpsc::Sender<Arc<str>>> = HashMap::new();
     let mut admins: HashMap<u32, AdminConn> = HashMap::new();
@@ -996,8 +1064,8 @@ async fn game_loop(
             ev = events.recv() => {
                 let Some(ev) = ev else { break };
                 match ev {
-                    Event::Join { name, password, protocol, spectate, tx, reply } => {
-                        let r = room.join(&name, password.as_deref(), protocol, spectate);
+                    Event::Join { name, password, protocol, spectate, ai, tx, reply } => {
+                        let r = room.join_as(&name, password.as_deref(), protocol, spectate, ai);
                         if let Ok(id) = r {
                             clients.insert(id, tx);
                         }
@@ -1047,7 +1115,7 @@ async fn game_loop(
                         let Some(name) = admins.get(&aid).map(|a| a.name.clone()) else { continue };
                         let r = match msg {
                             // A `:` line from the page: the terminal's commands.
-                            AdminMsg::Command { line } => run_line(&mut room, &mut clients, &mut pings, &web, &name, &line),
+                            AdminMsg::Command { line } => run_line(&mut room, &mut clients, &mut pings, &around, &name, &line),
                             msg => {
                                 let (r, effect) = crate::admin::apply(&mut room, &name, msg);
                                 if let crate::admin::Effect::Kick(id) = effect {
@@ -1066,7 +1134,7 @@ async fn game_loop(
                         }
                     }
                     Event::Terminal { line, reply } => {
-                        let text = match run_line(&mut room, &mut clients, &mut pings, &web, "ホスト", &line) {
+                        let text = match run_line(&mut room, &mut clients, &mut pings, &around, "ホスト", &line) {
                             Ok(t) => t,
                             Err(t) => format!("できません: {t}"),
                         };
@@ -1116,7 +1184,10 @@ async fn game_loop(
                 }
                 // Admins: the whole state 20 times a second.
                 if !admins.is_empty() && ticks.is_multiple_of(3)
-                    && let Some(m) = json(&AdminOut::AdminState { state: Box::new(admin_state(&room, &pings)) })
+                    && let Some(m) = json(&AdminOut::AdminState { state: Box::new(vimfps_core::protocol::AdminState {
+                        ai_skill: Some(around.ai_skill.load(Ordering::Relaxed)),
+                        ..admin_state(&room, &pings)
+                    }) })
                 {
                     for (aid, a) in &admins {
                         if let Err(mpsc::error::TrySendError::Closed(_)) = a.tx.try_send(m.clone()) {

@@ -11,8 +11,10 @@ use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::net::IpAddr;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 use vimfps_core::protocol::{AdminMsg, AdminState, BotOrder, MatchSettings, Phase};
+use vimfps_core::sim::BOT_SKILL_NAMES;
 use vimfps_core::{ClientId, Room};
 
 /// One person allowed in as admin.
@@ -218,14 +220,66 @@ pub const HELP: &str = "\
   order strong|weak|random   bot の番号の振り方 (強い順・弱い順・ランダム)
   level 名前|番号 1〜5   bot 1 体の強さをすぐ変える (auto で全体の設定に戻す)
   level all 1〜5      全員の強さをすぐ変える (auto で全員を全体の設定に)
+  ai                  AI の参加者 (MCP) の一覧と、つなぐための URL
+  ai on|off           AI を参加させるか
+  ai 1〜5             AI の腕前 (反応・照準) をすぐ変える
   kick 名前|番号      退出させる
   watch 名前|番号     観戦に回す
   say テキスト        全員にメッセージ
   admins              管理ページの URL (鍵つき)
   help                この説明";
 
+/// `ai`: whether AI players are let in, and how good their hands are
+/// (`skill`; 0: none are let in). `urls`: where they connect.
+pub fn ai(room: &Room, skill: &AtomicU8, urls: &[String], word: &str) -> Result<String, String> {
+    let now = skill.load(Ordering::Relaxed);
+    let name = |l: u8| BOT_SKILL_NAMES[l.clamp(1, 5) as usize - 1];
+    match word {
+        "" | "?" => {
+            let who: Vec<String> = room
+                .admin_state()
+                .players
+                .iter()
+                .filter(|p| p.ai)
+                .map(|p| format!("#{} {}", p.id, p.name))
+                .collect();
+            let mut out = if now == 0 {
+                "AI は参加できません (ai on で参加できるようになります)".to_string()
+            } else {
+                format!("AI は参加できます (腕前 {now} {})", name(now))
+            };
+            if !who.is_empty() {
+                out.push_str(&format!("\n  いまいる AI: {}", who.join(", ")));
+            }
+            for u in urls {
+                out.push_str(&format!("\n  つなぐ URL (MCP): {u}"));
+            }
+            Ok(out)
+        }
+        "off" => {
+            skill.store(0, Ordering::Relaxed);
+            Ok("AI は新しく参加できません (いまいる AI は残ります。退出は kick)".into())
+        }
+        "on" => {
+            if now == 0 {
+                skill.store(crate::ai::DEFAULT_SKILL, Ordering::Relaxed);
+            }
+            let l = skill.load(Ordering::Relaxed);
+            Ok(format!("AI が参加できます (腕前 {l} {})", name(l)))
+        }
+        _ => match word.parse::<u8>() {
+            Ok(l @ 1..=5) => {
+                skill.store(l, Ordering::Relaxed);
+                Ok(format!("AI の腕前: {l} ({})", name(l)))
+            }
+            _ => Err("ai on、ai off か ai 1〜5 で指定してください".into()),
+        },
+    }
+}
+
 /// A line typed into the host's terminal, but for those that take more than
-/// the room (`status`, and `set`: see `set`). `Ok(None)`: nothing to say.
+/// the room (`status`, `ai`, and `set`: see `set`). `Ok(None)`: nothing to
+/// say.
 pub fn parse_line(room: &Room, line: &str) -> Result<Option<AdminMsg>, String> {
     let line = line.trim();
     let (cmd, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));

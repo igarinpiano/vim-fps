@@ -124,6 +124,8 @@ vimfps host --no-config # 設定ファイルを読まずに起動
 | `no-respawn` | `no-respawn` | 復活なし (最後の 1 人が勝つラウンド制) |
 | `no-ring` | `no-ring` | リングなし |
 | `no-tanks` | `no-tanks` | 戦車なし |
+| `ai-skill` | `ai-skill=4` | AI の参加者 (MCP) の腕前 (1〜5、既定 3) |
+| `no-ai` | `no-ai` | AI を参加させない |
 | `set` | `set theme=95 fov=90 nocompass` | 参加者全員の設定をそろえる ([下](#全員の設定をそろえる-host-set))。行の終わりまでが設定です |
 | `skin` | `skin=./my-skin` | 参加者全員に配るスキン ([下](#全員に配る-ホストのスキン)) |
 | `web` | `web=embedded` | 配信する Web クライアント |

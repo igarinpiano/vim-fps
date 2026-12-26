@@ -15,10 +15,10 @@
 import { OPTIONS } from './settings.js';
 import { THEMES, DEFAULT_THEME, findTheme } from './themes.js';
 import { VERSION } from './version.js';
-import { SHARED, candidates, fullName, optionOf } from './admincmd.js';
+import { SHARED, candidates, fullName, inviteAi, optionOf } from './admincmd.js';
 import { rows, paintChips } from './adminform.js';
 import { letter, meantKey } from './adminkeys.js';
-import { $, S, SKILLS, own, keep, bots, byName, clamp, emit, esc, fmtTime, gunName, hpClass, nameOf, on, person, phase, pingClass, players, setText, urlPieces, waiting, watchers } from './adminstate.js';
+import { $, S, SKILLS, own, keep, bots, byName, clamp, emit, esc, fmtTime, gunName, hpClass, label, nameOf, on, person, phase, pingClass, players, setText, urlPieces, waiting, watchers } from './adminstate.js';
 import { CAM, MAP, birdsEye, layoutTiles, setCam, startWatch, takeMap, toggleSolo, updateTiles, watchKey, watchMessage, watchState, watchTitle, wearTheme } from './adminwatch.js';
 
 // ---------------------------------------------------------------- log on
@@ -243,6 +243,8 @@ function renderAll() {
   if (!S.state) return;
   renderMatch();
   for (const r of made) r.render();
+  // (An older host takes no AI players.)
+  for (const el of document.querySelectorAll('[data-row="ai"], #join-ai')) el.hidden = el.id ? !aiSkill() : aiSkill() == null;
   renderCaptions();
   renderPeople();
   renderHints();
@@ -305,6 +307,7 @@ const setup = () => ({
   mix: JSON.stringify(mix()),
   auto: auto(),
   order: order(),
+  ai: aiSkill(),
 });
 
 function putBack(names, all) {
@@ -315,6 +318,7 @@ function putBack(names, all) {
     else if (kind === 'shared') putShared(k, all[name]);
     else if (kind === 'mix') putMix(JSON.parse(all[name]));
     else if (kind === 'auto') putAuto(all[name]);
+    else if (kind === 'ai') putAi(all[name]);
     else putOrder(all[name]);
   }
   if (Object.keys(rules).length) putRules(rules);
@@ -396,6 +400,17 @@ function putAuto(v) {
   send({ t: 'auto', on: v }, { quiet: true, of: ['auto'] });
 }
 
+// AI players (over MCP): how good their hands are, 0: none are let in, null:
+// this host does not know them.
+
+const aiSkill = () => current('ai', S.state && S.state.ai_skill != null ? S.state.ai_skill : null);
+
+function putAi(v) {
+  if (v == null) return;
+  expect('ai', v);
+  soon('ai', () => command(`ai ${aiSkill() || 'off'}`, { quiet: true, of: ['ai'] }));
+}
+
 // What everyone's screen has from the host: words of :set (settings.js).
 
 const sharedWord = (k) => current(`shared.${k}`, ((S.state && S.state.shared) || []).find((w) => optionOf(w) === k) || null);
@@ -450,6 +465,19 @@ const botDefs = [
       const was = order();
       putOrder(v);
       remember('order', `bot の番号を${ORDERS.find(([o]) => o === v)[1]}に振ります`, () => putOrder(v), () => putOrder(was));
+    },
+  },
+  {
+    id: 'ai',
+    label: 'AI の腕前',
+    title: 'MCP でつなぐ AI の参加者 (Claude Code や Muse など) の、反応と狙いの速さ・正確さ。1 とても弱い 〜 5 とても強い (作戦は AI が考えます)。なし: 参加させない',
+    kind: 'choice',
+    options: [[0, 'なし'], ...[1, 2, 3, 4, 5].map((l) => [l, String(l)])],
+    get: () => aiSkill() ?? 0,
+    set: (v) => {
+      const was = aiSkill();
+      putAi(v);
+      remember('ai', v ? `AI の腕前を ${v} (${SKILLS[v - 1]}) にしました` : 'AI は新しく参加できないようにしました', () => putAi(v), () => putAi(was));
     },
   },
 ];
@@ -625,7 +653,30 @@ function renderJoin() {
     box.append(row);
   });
   setText($('join-pw'), S.join.some(secret) ? '合言葉は、コピーした URL と QR に入っています。' : '');
+  if (S.join.length) box.append(aiRow());
   showQr(0);
+}
+
+/// For an AI to play: what to tell it, to copy.
+function aiRow() {
+  const row = document.createElement('div');
+  row.id = 'join-ai';
+  row.className = 'joinrow stop';
+  row.tabIndex = 0;
+  row.hidden = true;
+  row.title = 'Claude Code や Muse など、MCP につなげる AI に貼り付けると、この試合に参加して遊びます';
+  row._enter = copyInvite;
+  row.innerHTML = '<span class="reach">AI に遊んでもらう</span><button type="button" class="xpbtn" tabindex="-1">案内をコピー</button>';
+  row.querySelector('button').addEventListener('click', copyInvite);
+  return row;
+}
+
+async function copyInvite() {
+  const j = S.join[0];
+  if (!j) return note('参加用の URL は、ホストの端末に出ています', true);
+  const text = inviteAi(j.url);
+  if (!(await copy(text))) return tell('AI への案内', text);
+  return note(j.reach === 'internet' ? 'AI への案内をコピーしました。AI との会話に貼り付けてください' : 'AI への案内をコピーしました (同じネットワークかこのパソコンで動く AI 用。Muse などは --tunnel で)');
 }
 
 /// Whether the address has the password in it: then its code is shown only
@@ -684,8 +735,8 @@ async function copy(text) {
   }
 }
 
-/// The code for a room: as large as the window has room for, the address in
-/// what is left beside it.
+/// The code for a room, and its address under it: as large as the window has
+/// room for with both in sight.
 function bigQr() {
   const j = S.join[qrOf];
   if (!j || !j.qr || !j.qr.length) {
@@ -701,17 +752,7 @@ function bigQr() {
   box.className = 'bigqr';
   box.append(c, url);
   dialog({ title: '参加のしかた', body: box, cls: 'code', buttons: [{ label: '閉じる', key: 'Enter' }] });
-  codeRoom();
 }
-
-/// The address goes beside the code where the window is wide enough for that
-/// to leave the code larger than with the address below it (px: the column
-/// for it, less the line it would take).
-function codeRoom() {
-  const el = $('dialog');
-  if (el.classList.contains('code')) el.classList.toggle('beside', window.innerWidth - window.innerHeight > 196);
-}
-window.addEventListener('resize', codeRoom);
 
 // ---------------------------------------------------------------- the match
 
@@ -841,7 +882,7 @@ function renderPeople() {
     tr.classList.toggle('bot', !!p.bot);
     tr.classList.toggle('away', p.spectator || (!before && !p.alive));
     setText(rank, p.spectator || before ? '' : String(ranked.indexOf(id) + 1));
-    setText(name, p.name);
+    setText(name, label(p));
     const n = p.alive ? Math.max(0, Math.round(p.hp)) : 0;
     hp.classList.toggle('out', before || p.spectator || !p.alive);
     hp.firstChild.firstChild.style.width = `${n}%`;
@@ -849,7 +890,7 @@ function renderPeople() {
     setText(hp.lastChild, p.spectator ? '観戦' : before ? '' : p.alive ? String(n) : S.state.settings.respawn ? '復活待ち' : '敗退');
     setText(k, p.spectator ? '' : String(p.kills));
     setText(d, p.spectator ? '' : String(p.deaths));
-    setText(ping, p.bot ? SKILLS[current(`level.${p.id}`, p.level || 3) - 1] : p.ping != null ? `${p.ping} ms` : '');
+    setText(ping, p.bot ? SKILLS[current(`level.${p.id}`, p.level || 3) - 1] : p.ping != null && !p.ai ? `${p.ping} ms` : '');
     ping.className = `ping ${pingClass(p.ping)}`;
   });
   // Only what is out of its place moves.
@@ -1077,7 +1118,7 @@ function dialog({ title, text = '', body = null, buttons, esc: leave = '', cls =
       return undefined;
     },
   });
-  all[0].btn.focus();
+  (seen(all[0].btn) ? all[0].btn : el).focus();
 }
 
 /// Text to read, as it comes from the host.
@@ -1485,7 +1526,8 @@ function normal(e) {
       undo();
       return true;
     case 'y':
-      copyUrl();
+      if (document.activeElement.id === 'join-ai') copyInvite();
+      else copyUrl();
       return true;
     case '}':
     case '{':
@@ -1978,8 +2020,8 @@ click('a-watch', toWatch);
 click('a-kick', kick);
 click('a-weaker', () => stepSkill(-1));
 click('a-stronger', () => stepSkill(1));
-click('dialog-x', () => over && over.keys('Escape', 1));
-click('picker-x', () => over && over.keys('Escape', 1));
+// (The room around the cross counts, too.)
+for (const x of ['dialog-x', 'picker-x']) $(x).parentElement.addEventListener('click', () => over && over.keys('Escape', 1));
 click('shade', () => over && over.keys('Escape', 1));
 for (const b of document.querySelectorAll('#tabs [role="tab"]')) b.addEventListener('click', () => goTab(b.dataset.tab));
 // The button in the title, or two clicks on the title, as windows have it.

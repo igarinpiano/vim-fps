@@ -5,7 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
-import { COMMANDS, HOST_COMMANDS, PAGE_COMMANDS, SHARED, candidates, fullName, optionOf } from '../../web/js/admincmd.js';
+import { COMMANDS, HOST_COMMANDS, PAGE_COMMANDS, SHARED, candidates, fullName, inviteAi, optionOf } from '../../web/js/admincmd.js';
 import { letter, meantKey } from '../../web/js/adminkeys.js';
 import { urlPieces } from '../../web/js/adminstate.js';
 import { OPTIONS } from '../../web/js/settings.js';
@@ -191,4 +191,22 @@ test('style: the page and the game do not use the same id', () => {
     const used = new Set([...selectors.matchAll(/#([\w-]+)/g)].map((m) => m[1]));
     assert.deepEqual(ids.filter((id) => used.has(id)), [], file);
   }
+});
+
+test('what an AI is told to join', () => {
+  const plain = inviteAi('https://a-b.trycloudflare.com/');
+  assert.match(plain, /https:\/\/a-b\.trycloudflare\.com\/mcp\n/);
+  assert.match(plain, /claude mcp add --transport http vimfps https:\/\/a-b\.trycloudflare\.com\/mcp$/);
+  assert.doesNotMatch(plain, /合言葉/);
+  // The password is told apart from the address, as it is typed.
+  const secret = inviteAi('http://192.168.0.5:7777/#pw=%E3%81%B2%20%E3%81%BF%26');
+  assert.match(secret, /http:\/\/192\.168\.0\.5:7777\/mcp\n合言葉: ひ み& /);
+  assert.doesNotMatch(secret, /pw=/);
+});
+
+test('ai: on, off, or how good its hands are', () => {
+  const words = (line) => candidates(line).cands.map(([w]) => w);
+  assert.deepEqual(words('ai '), ['on', 'off', '1', '2', '3', '4', '5']);
+  assert.deepEqual(words('ai o'), ['on', 'off']);
+  assert.ok(HOST_COMMANDS.some(([c]) => c === 'ai'));
 });

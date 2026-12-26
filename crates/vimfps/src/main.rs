@@ -1,11 +1,13 @@
 //! vimfps — CLI host of vim-fps.
 //!
 //!   vimfps host [--port 7777] [--tunnel] [--bots N] [--password PW]
+//!   vimfps mcp [URL]
 //!   vimfps config [--init]
 //!   vimfps update [--check] [--yes]
 //!   vimfps uninstall [--yes]
 
 mod admin;
+mod ai;
 mod firewall;
 mod flow;
 mod rc;
@@ -38,6 +40,9 @@ enum Cmd {
     Host(Box<server::HostArgs>),
     /// 設定ファイル (~/.vimfpsrc) の場所と、host が読む内容を表示する (--init でひな形を作る)
     Config(rc::ConfigArgs),
+    /// AI に遊ばせる: Claude Code などの AI のプログラムが起動して使う MCP サーバー
+    /// (登録: claude mcp add vimfps -- vimfps mcp)。AI に URL を渡すだけなら、これは要りません
+    Mcp(ai::stdio::McpArgs),
     /// 最新版に更新する (GitHub Releases から)
     Update(update::UpdateArgs),
     /// アンインストールする (この実行ファイルを削除。Windows ではインストール先のフォルダと PATH も)
@@ -58,6 +63,7 @@ fn main() {
         Some(Cmd::Config(a)) => rc::run(&a),
         Some(Cmd::Update(a)) => update::run(&a),
         Some(Cmd::Uninstall(a)) => uninstall::run(&a),
+        Some(Cmd::Mcp(a)) => ai::stdio::run(&a),
         Some(Cmd::Host(a)) => server::run(*a),
         // No subcommand (e.g. double-clicked): host with the defaults.
         None => server::run(server::HostArgs::default()),

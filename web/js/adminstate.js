@@ -122,9 +122,12 @@ export const phase = () => (S.state ? S.state.phase : 'none');
 export const waiting = () => phase() === 'lobby' || phase() === 'countdown';
 export const person = (id) => (id != null && S.state ? S.state.players.find((p) => p.id === id) || null : null);
 
+/// A player as everyone is told: an AI is one by its name, too.
+export const label = (p) => (p.ai ? `${p.name} (AI)` : p.name);
+
 export function nameOf(id) {
   const p = person(id) || S.roster.get(id);
-  return p ? p.name : `#${id}`;
+  return p ? label(p) : `#${id}`;
 }
 
 export const gunName = (g) => (GUNS[g] || { name: g || '—' }).name;

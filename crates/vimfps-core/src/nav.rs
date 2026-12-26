@@ -3,8 +3,9 @@
 //! it finds the way round walls, out through a building's door, past rocks
 //! and crates. Built once per map, on first use.
 //!
-//! Only walkers: a tank (much wider) does not fit through doors, and keeps
-//! its old ways (drive at the goal, leave the tank when stuck).
+//! Bots use it on foot only: in a tank (much wider, it does not fit through
+//! doors) they keep their old ways (drive at the goal, leave the tank when
+//! stuck). The grid can be built for something wider all the same.
 
 use crate::map::{Map, PLAYER_RADIUS, STEP};
 use crate::math::Vec3;
@@ -29,7 +30,13 @@ pub struct NavGrid {
 }
 
 impl NavGrid {
+    /// For someone on foot.
     pub fn build(map: &Map) -> NavGrid {
+        NavGrid::build_for(map, CLEAR)
+    }
+
+    /// For something that needs this much room around it (m).
+    pub fn build_for(map: &Map, clear: f32) -> NavGrid {
         let n = ((map.half * 2.0) / CELL).ceil() as usize;
         let mut g = NavGrid {
             n,
@@ -40,7 +47,7 @@ impl NavGrid {
         for j in 0..n {
             for i in 0..n {
                 let (x, z) = g.centre(i, j);
-                if x.abs() > map.half - CLEAR || z.abs() > map.half - CLEAR {
+                if x.abs() > map.half - clear || z.abs() > map.half - clear {
                     g.free[j * n + i] = false;
                 }
             }
@@ -48,8 +55,8 @@ impl NavGrid {
         // Each solid on the cells it can touch (as Map::blocked sees it).
         for s in &map.solids {
             let a = &s.aabb;
-            let (i0, j0) = g.cell_xz(a.min.x - CLEAR, a.min.z - CLEAR);
-            let (i1, j1) = g.cell_xz(a.max.x + CLEAR, a.max.z + CLEAR);
+            let (i0, j0) = g.cell_xz(a.min.x - clear, a.min.z - clear);
+            let (i1, j1) = g.cell_xz(a.max.x + clear, a.max.z + clear);
             for j in j0..=j1 {
                 for i in i0..=i1 {
                     let k = j * n + i;
@@ -57,10 +64,10 @@ impl NavGrid {
                         continue;
                     }
                     let (x, z) = g.centre(i, j);
-                    if x + CLEAR <= a.min.x
-                        || x - CLEAR >= a.max.x
-                        || z + CLEAR <= a.min.z
-                        || z - CLEAR >= a.max.z
+                    if x + clear <= a.min.x
+                        || x - clear >= a.max.x
+                        || z + clear <= a.min.z
+                        || z - clear >= a.max.z
                     {
                         continue;
                     }

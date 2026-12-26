@@ -7,7 +7,7 @@ import { Director } from './director.js';
 import { mapColors, paintField, paintRing, inShades } from './mapview.js';
 import { TEXTURE_SLOTS } from './textures.js';
 import { paint } from './worldart.js';
-import { $, S, SKILLS, own, keep, CYCLES, MAX_PER_PAGE, byName, clamp, emit, gunName, hpClass, nameOf, person, phase, pingClass, players, setText, waiting } from './adminstate.js';
+import { $, S, SKILLS, own, keep, CYCLES, MAX_PER_PAGE, byName, clamp, emit, gunName, hpClass, label, nameOf, person, phase, pingClass, players, setText, waiting } from './adminstate.js';
 
 /// The tiles that are nobody's view.
 export const CAM = 'cam';
@@ -501,7 +501,7 @@ function updateCamTile() {
     const box = el.querySelector(`.sbar .${cls}`);
     box.hidden = !p;
     if (!p) continue;
-    setText(box.querySelector('b'), p.name);
+    setText(box.querySelector('b'), label(p));
     setBar(box.querySelector('.xpbar'), life(p));
     setText(box.querySelector('i'), String(life(p)));
   }
@@ -534,13 +534,13 @@ export function updateTiles() {
     set('cur', p.id === S.sel);
     set('scoped', p.alive && p.ads && p.gun === 'sr' && p.tank == null && st.phase === 'live');
     set('aim', p.alive && !!p.ads);
-    setText(el.querySelector('.ttl span'), p.name);
+    setText(el.querySelector('.ttl span'), label(p));
     setText(el.querySelector('.ttl em'), p.tank != null ? '戦車' : p.alive && p.gun ? `${gunName(p.gun)}${p.zoom === 2 ? ' スコープ' : p.ads ? ' 構え' : ''}` : '');
     setBar(el.querySelector('.xpbar'), life(p));
     setText(el.querySelector('.hpn'), String(life(p)));
     setText(el.querySelector('.kd'), `${p.kills} / ${p.deaths}`);
     const ping = el.querySelector('.ping');
-    setText(ping, p.bot ? SKILLS[(p.level || 3) - 1] : p.ping != null ? `${p.ping} ms` : '');
+    setText(ping, p.bot ? SKILLS[(p.level || 3) - 1] : p.ping != null && !p.ai ? `${p.ping} ms` : '');
     ping.className = `ping ${pingClass(p.ping)}`;
     const over = el.querySelector('.over');
     const text = before ? '待機中' : st.phase === 'results' ? '試合終了' : p.alive ? '' : !st.settings.respawn && p.out ? '敗退' : `${Math.ceil(p.respawn)} 秒後に復活`;
@@ -785,7 +785,7 @@ function drawTiles(dt) {
       renderer.hidePlayer(p.id);
       continue;
     }
-    renderer.setPlayer(p.id, { ...p, ...v, hp: p.hp }, p.name);
+    renderer.setPlayer(p.id, { ...p, ...v, hp: p.hp }, label(p));
   }
   for (const id of [...renderer.players.keys()]) if (!st.players.some((p) => p.id === id && !p.spectator)) renderer.removePlayer(id);
   renderer.setTanks(st.tanks, S.specs && S.specs.tank_hp, null, (t) => (t.driver != null ? `戦車 ${nameOf(t.driver)}` : '戦車'));

@@ -108,6 +108,10 @@ pub struct RosterEntry {
     /// Out of this round (no-respawn match).
     #[serde(default)]
     pub out: bool,
+    /// Played by an AI (through the host's MCP server), not by a person.
+    /// (Clients that predate it ignore it, so the protocol number stays.)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ai: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -595,6 +599,9 @@ pub struct AdminPlayer {
     /// The bot has a skill of its own (not the room's).
     #[serde(default)]
     pub own_level: bool,
+    /// Played by an AI, see `RosterEntry::ai`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ai: bool,
 }
 
 /// The whole match at a glance, sent to admins 20 times a second.
@@ -619,6 +626,10 @@ pub struct AdminState {
     /// What is set for everyone (`ServerMsg::Shared`).
     #[serde(default)]
     pub shared: Vec<String>,
+    /// How good AI players' hands are, 1..=5; 0: none are let in (filled in
+    /// by a host that takes them).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_skill: Option<u8>,
     /// Ranked as in the match.
     pub players: Vec<AdminPlayer>,
     pub tanks: Vec<TankState>,

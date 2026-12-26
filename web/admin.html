@@ -144,12 +144,12 @@
 
   <!-- Over the page -->
   <div id="shade" hidden></div>
-  <div id="dialog" class="window over" role="dialog" aria-modal="true" aria-labelledby="dialog-title" hidden>
-    <div class="titlebar"><span id="dialog-title"></span><span class="tb-btns"><i class="x" id="dialog-x">×</i></span></div>
+  <div id="dialog" class="window over" role="dialog" aria-modal="true" aria-labelledby="dialog-title" tabindex="-1" hidden>
+    <div class="titlebar"><span id="dialog-title"></span><span class="tb-btns"><i class="x" id="dialog-x" role="button" aria-label="閉じる" title="閉じる (Esc)">×</i></span></div>
     <div class="body"><div id="dialog-body"></div><div class="btns" id="dialog-btns"></div></div>
   </div>
   <div id="picker" class="window over" role="dialog" aria-modal="true" aria-labelledby="picker-title" hidden>
-    <div class="titlebar"><span id="picker-title"></span><span class="tb-btns"><i class="x" id="picker-x">×</i></span></div>
+    <div class="titlebar"><span id="picker-title"></span><span class="tb-btns"><i class="x" id="picker-x" role="button" aria-label="閉じる" title="閉じる (Esc)">×</i></span></div>
     <div class="body">
       <p id="picker-lead"></p>
       <ol id="picker-list" class="listview" role="listbox" tabindex="0" aria-labelledby="picker-title"></ol>

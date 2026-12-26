@@ -18,6 +18,7 @@ export const HOST_COMMANDS = [
   ['bots', '数 / 強さ:数 …', 'bot の数 (5:5 4:2 なら強さ 5 を 5 体、4 を 2 体)'],
   ['order', '並べ方', 'bot の番号の振り方'],
   ['level', '名前 1〜5', 'bot の強さ (all で全員)'],
+  ['ai', 'on / off / 1〜5', 'AI の参加者 (MCP) を入れるか、その腕前'],
   ['kick', '名前', '退出させる'],
   ['watch', '名前', '観戦に回す'],
   ['say', 'ことば', '全員にメッセージを送る'],
@@ -122,6 +123,9 @@ export function candidates(line, { names = [], bots = [], now = [] } = {}) {
     case 'auto':
       cands = oneOf([['on', '自動で次の試合へ'], ['off', '管理者が開始するまで待機']]);
       break;
+    case 'ai':
+      cands = oneOf([['on', 'AI の参加者を入れる'], ['off', '新しく入れない'], ...['とても弱い', '弱い', '普通', '強い', 'とても強い'].map((t, i) => [String(i + 1), `腕前: ${t}`])]);
+      break;
     case 'order':
       cands = oneOf([['strong', '強い順'], ['weak', '弱い順'], ['random', 'ランダム']]);
       break;
@@ -139,4 +143,18 @@ export function candidates(line, { names = [], bots = [], now = [] } = {}) {
       break;
   }
   return cands.length ? { head, cands } : null;
+}
+
+/// What to tell an AI for it to play in the match people join at `url`.
+export function inviteAi(url) {
+  const [base, frag = ''] = url.split('#');
+  const mcp = `${base.replace(/\/+$/, '')}/mcp`;
+  const pw = frag.startsWith('pw=') ? decodeURIComponent(frag.slice(3)) : '';
+  return [
+    'vim-fps (ブラウザーの FPS) の試合に、プレイヤーとして参加して遊んでください。',
+    `MCP サーバー (Streamable HTTP、サインイン不要): ${mcp}`,
+    ...(pw ? [`合言葉: ${pw} (join の password に入れてください)`] : []),
+    'つないだら join で参加し、試合が終わるまで act を繰り返し呼びます。くわしい使い方は、つなぐとサーバーから届きます。',
+    `Claude Code で登録するなら: claude mcp add --transport http vimfps ${mcp}`,
+  ].join('\n');
 }
