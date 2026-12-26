@@ -2901,13 +2901,16 @@ function layoutHud(force = false) {
     }
   }
   // The chat log grows up from the bottom: it stops short of the boxes
-  // above it (older lines go first).
+  // above it (older lines go first, and whole ones).
   const log = $('chatlog');
   if (log) {
     log.style.maxHeight = '';
     const r = log.getBoundingClientRect();
     const above = placed.filter((p) => p.left < r.right && p.right > r.left).reduce((m, p) => Math.max(m, p.bottom), 0);
-    if (above && r.top < above + 6) log.style.maxHeight = `${Math.max(0, Math.round(r.bottom - above - 6))}px`;
+    if (above && r.top < above + 6) {
+      const lines = [...log.children].map((e) => e.getBoundingClientRect().top).filter((top) => top >= above + 6);
+      log.style.maxHeight = `${lines.length ? Math.ceil(r.bottom - Math.min(...lines)) : 0}px`;
+    }
   }
 }
 window.addEventListener('resize', () => layoutHud(true));
