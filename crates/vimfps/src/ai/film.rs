@@ -25,8 +25,7 @@ const EVERY: f64 = 0.1;
 pub const KEPT: f64 = 45.0;
 /// In a crowd for less long: so many figures altogether.
 const FIGURES: usize = 40_000;
-/// A shot stays in the picture for so long, an explosion for so long (s).
-const STREAK: f64 = 0.12;
+/// An explosion stays in the picture for so long (s).
 const BLAST: f64 = 0.5;
 /// An image takes this much at most (bytes; a third more as text). Claude
 /// takes some 150,000 characters in one answer.
@@ -197,19 +196,23 @@ impl Reel {
             }),
             score: format!("{} kills {} deaths  {}", w.kills, w.deaths, clock(w.left)),
         });
-        // (One dot for all that comes from one spot.)
+        // (One dot for all that comes from one spot; as near as there are
+        // hints, but for those who watch.)
         let mut heard: Vec<(Vec3, bool)> = Vec::new();
+        let told = |at: Vec3| w.me.watching || w.tells(at);
         let near = |a: Vec3, b: Vec3| (a - b).length_xz() < 6.0;
         for n in w.noises.iter().rev() {
             if w.now - n.at < HEARD
                 && n.sound != Sound::Blast
+                && told(n.pos)
                 && !heard.iter().any(|h| near(h.0, n.pos))
             {
                 heard.push((n.pos, true));
             }
         }
         if alive {
-            let runs = |f: &&Figure| f.id != w.id && f.at.distance(w.here()) < STEPS;
+            let near = |at: Vec3| at.distance(w.here()) < STEPS && told(at);
+            let runs = |f: &&Figure| f.id != w.id && near(f.at);
             let runs = |f: &&Figure| runs(f) && w.people.get(&f.id).is_some_and(|q| q.running);
             heard.extend(people.iter().filter(runs).map(|f| (f.at, false)));
         }
@@ -235,7 +238,7 @@ impl Reel {
             streaks: w
                 .streaks
                 .iter()
-                .filter(|s| w.now - s.at < STREAK)
+                .filter(|s| s.flying(w.now))
                 .copied()
                 .collect(),
             blasts: w
@@ -429,6 +432,9 @@ pub fn picture(o: &Order, p: &Pilot, reel: &mut Reel) -> Result<Plan, String> {
     }
     if let View::Above { mid, radius } = &o.view {
         let me = (!watching).then(|| (w.here(), m.yaw));
+        // (A tank with somebody in it is like that one: there, or not there.)
+        let mut m = m;
+        m.tanks.retain(|t| watching || w.knows_tank(t));
         let mid = mid.unwrap_or(match o.of.and_then(|id| w.people.get(&id)) {
             Some(q) => w.whereabouts(q),
             None if watching || *radius >= 199.0 => Vec3::ZERO,
@@ -536,9 +542,7 @@ fn out(m: &Moment, toward: Toward, fov: Option<f32>, size: Size) -> (scene::View
 /// Whom and what one knows of, for the picture from above.
 fn pins(p: &Pilot) -> Vec<Pin> {
     let mut out: Vec<Pin> = Vec::new();
-    // (Farther off than there are hints a shot is heard, but not from where.)
-    let heard = p.sounds().into_iter().filter(|s| p.w.tells(s.1));
-    for (what, at, _, ago) in heard.take(6) {
+    for (what, at, _, ago) in p.sounds().into_iter().take(6) {
         out.push(Pin {
             at,
             text: format!("{} {ago:.0}s ago", what.trim_start_matches("a ")),
@@ -1280,6 +1284,26 @@ mod tests {
         );
         let here = m.p.w.people.values().filter(|p| p.alive).count();
         assert_eq!(pins(&m.p).len(), here);
+    }
+
+    #[test]
+    fn who_drives_a_tank_far_off_is_not_on_the_map() {
+        let mut m = Match::new(3, false);
+        m.until(1.0, |_| false);
+        let other = *m.p.w.people.keys().next().unwrap();
+        m.p.w.tanks[0].driver = Some(other);
+        for (range, there) in [(0.0, false), (SIGHT, true)] {
+            m.p.w.range = range;
+            let o = parse_picture(&json!({"view": "above", "radius": 200}), &m.p).unwrap();
+            let plan = picture(&o, &m.p, &mut m.reel).unwrap();
+            let What::Above { m: shown, .. } = &plan.what else {
+                panic!("not from above");
+            };
+            let driven = shown.tanks.iter().any(|t| t.driver == Some(other));
+            assert_eq!(driven, there);
+            // Empty ones are on everybody's map.
+            assert_eq!(shown.tanks.len(), 2 + there as usize);
+        }
     }
 
     #[test]

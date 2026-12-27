@@ -6,7 +6,8 @@ use super::pilot::{Fight, Go, Orders, Pilot, Step, Style};
 use super::world::{Kind, News, Person, SIGHT, Stage, World};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use vimfps_core::math::Vec3;
+use vimfps_core::math::{Vec3, wrap_angle};
+use vimfps_core::weapons::Gun;
 use vimfps_core::{ClientId, Config, PROTOCOL, Room, ServerMsg, Target};
 
 pub fn join(r: &mut Room, level: u8, seed: u64) -> (ClientId, Pilot) {
@@ -73,6 +74,10 @@ pub struct Looker {
     pub ahead: bool,
     /// No eyes at all: a script that has whoever the words tell of fought.
     pub echo: bool,
+    /// Nor here: a script that reads where along the compass a dot is, looks
+    /// there closely (or else ahead), and points at the middle if somebody's
+    /// colour is there.
+    pub middle: bool,
 }
 
 impl Looker {
@@ -112,7 +117,7 @@ impl Looker {
             }
             let d = p.w.whereabouts(q) - here;
             let off = super::field::bearing(d) - deg;
-            if vimfps_core::math::wrap_angle(off.to_radians()).abs() > half {
+            if wrap_angle(off.to_radians()).abs() > half {
                 continue;
             }
             let tall = match (q.tank, q.head_only, q.sneak) {
@@ -140,12 +145,45 @@ struct Looking {
     found: Option<(f64, Option<ClientId>)>,
     next: f64,
     deg: f32,
+    reel: super::film::Reel,
 }
 
 impl Looking {
     /// A tick of it: takes the next picture, or orders what it has thought of.
     fn go(&mut self, l: &Looker, p: &mut Pilot, luck: &mut vimfps_core::rng::Rng) {
         let now = p.w.now;
+        if l.middle {
+            if now >= self.next && p.w.me.alive && !matches!(p.orders.fight, Fight::Only(_)) {
+                self.next = now + l.think as f64;
+                let dot = super::film::Reel::default()
+                    .moment(p)
+                    .heard
+                    .first()
+                    .copied();
+                let toward = dot.map(|(at, _)| super::field::bearing(at - p.w.here()));
+                let view = super::film::View::Out {
+                    toward: toward.map(super::pilot::Look::Bearing),
+                    fov: Some(10.0),
+                };
+                let order = super::film::Order {
+                    view,
+                    ..Default::default()
+                };
+                let plan = super::film::picture(&order, p, &mut self.reel);
+                p.sight = plan.ok().and_then(|plan| plan.sight());
+                // (Whether there is the colour of somebody it can tell, too: it
+                // points at nobody in vain.)
+                let middle = super::sight::Point::parse("@50%,50%").unwrap().unwrap();
+                let who = p.sight.as_ref().and_then(|s| s.who(middle).ok()?);
+                if let Some(id) = who {
+                    p.order(Orders {
+                        fight: Fight::Only(id),
+                        ..p.orders.clone()
+                    });
+                }
+            }
+            return;
+        }
         if l.echo {
             if now >= self.next {
                 self.next = now + l.think as f64;
@@ -248,19 +286,21 @@ pub fn play_at(
 
 /// LOOK: "0" nobody looks, "5:13:60" five seconds a picture, 13 points to make
 /// somebody out, 60 degrees; "5:13:120:ahead" never says which way; "echo" a
-/// script that hands the words back.
+/// script that hands the words back; "middle" one that points at the middle of
+/// where a dot on the compass is.
 fn lookers(usual: &str) -> Vec<Option<Looker>> {
     let s = std::env::var("LOOK").unwrap_or(usual.into());
     s.split(',')
         .map(|l| {
             let v: Vec<f32> = l.split(':').filter_map(|v| v.parse().ok()).collect();
-            let echo = l == "echo";
-            (echo || v.len() == 3).then(|| Looker {
-                think: if echo { 1.0 } else { v[0] },
-                points: if echo { 0.0 } else { v[1] },
-                fov: if echo { 0.0 } else { v[2] },
+            let (echo, middle) = (l == "echo", l == "middle");
+            (echo || middle || v.len() == 3).then(|| Looker {
+                think: v.first().copied().unwrap_or(1.0),
+                points: v.get(1).copied().unwrap_or(0.0),
+                fov: v.get(2).copied().unwrap_or(0.0),
                 ahead: l.ends_with("ahead"),
                 echo,
+                middle,
             })
         })
         .collect()
@@ -660,9 +700,58 @@ fn metres(s: &str) -> Vec<f32> {
         .collect()
 }
 
-/// Of whoever is farther off than the host says, words tell only that they
-/// are there: in the report, the data, on the map; and to those who watch
-/// (who might be playing, too) of nobody where they are.
+/// Of a shot farther off than hints reach nobody tells an AI player, and its
+/// body neither turns nor goes there: a picture of what is ahead would have
+/// whoever fired in the middle.
+#[test]
+fn it_hears_as_far_as_hints_reach() {
+    use super::field::heading;
+    use super::world::{Noise, Sound};
+    let shot = |p: &mut Pilot, pos: Vec3| {
+        let (at, sound) = (p.w.now, Sound::Shot(Gun::Ar));
+        p.w.noises.push_back(Noise { at, pos, sound });
+    };
+    for (range, hears) in [(0.0, false), (19.0, false), (21.0, true), (SIGHT, true)] {
+        let mut r = Room::new(Config {
+            seed: 3,
+            bots: 0,
+            ring: false,
+            ..Default::default()
+        });
+        let (id, mut p) = join(&mut r, 3, 5);
+        p.w.range = range;
+        p.order(Orders {
+            go: Go::Stay,
+            ..Default::default()
+        });
+        for _ in 0..60 {
+            turn(&mut r, id, &mut p);
+        }
+        let before = p.facing().0;
+        let side = before + 100.0;
+        let from = p.w.here() + heading(side) * 20.0;
+        shot(&mut p, from);
+        let m = super::film::Reel::default().moment(&p);
+        assert_eq!(m.heard.len(), hears as usize, "{range}");
+        assert_eq!(p.text(&[], true, true).contains("HEARD"), hears, "{range}");
+        for _ in 0..100 {
+            turn(&mut r, id, &mut p);
+        }
+        let off = |to: f32| wrap_angle((p.facing().0 - to).to_radians()).abs();
+        assert!(off(if hears { side } else { before }) < 0.1, "{range}");
+        // (Nothing else to go for.)
+        p.w.pickups.clear();
+        p.order(Orders::default());
+        shot(&mut p, from);
+        turn(&mut r, id, &mut p);
+        assert_eq!(p.doing.contains("shots"), hears, "{range}: {}", p.doing);
+    }
+}
+
+/// Of whoever is farther off than the host says, and of their shots and steps,
+/// words tell nothing: in the report, the data, on the map; and to those who
+/// watch (who might be playing, too) of nobody where they are. Nor does the
+/// compass of a picture.
 #[test]
 fn words_tell_of_nobody_farther_off() {
     for (range, watch) in [(0.0, false), (40.0, false), (40.0, true)] {
@@ -700,6 +789,9 @@ fn words_tell_of_nobody_farther_off() {
                 for d in metres(&n.text).into_iter().filter(|_| to_me) {
                     assert!(d <= most, "{}", n.text);
                 }
+                // From where it was hit: with how far, or not at all.
+                let from = n.kind == Kind::Hurt && n.text.contains(", from ");
+                assert!(!from || !metres(&n.text).is_empty(), "{}", n.text);
             }
             let driven = list("tanks").into_iter().filter(|t| {
                 t["driven"] == serde_json::json!(true) && t["yours"] != serde_json::json!(true)
@@ -710,7 +802,7 @@ fn words_tell_of_nobody_farther_off() {
                 assert!(!who.contains(" at "), "{who}");
                 assert!(map.is_none_or(|m| !m.contains("in sight)") && !m.contains(" ago)")));
                 assert!(list("in_sight").iter().all(|v| v["pos"].is_null()));
-                assert!(list("heard").iter().all(|v| v["pos"].is_null()));
+                assert!(list("heard").is_empty() && list("grenades").is_empty());
                 assert_eq!(driven.count(), 0);
                 near += list("in_sight").len();
                 continue;
@@ -719,15 +811,20 @@ fn words_tell_of_nobody_farther_off() {
                 assert!(metres(line).iter().all(|d| *d <= most), "{text}");
             }
             let heard = text.lines().find(|l| l.starts_with("HEARD"));
-            for d in heard.map_or(vec![], metres) {
-                assert!(d <= range + 1.0, "{text}");
+            for one in heard.iter().flat_map(|l| l.split(';')) {
+                let d = metres(one);
+                assert!(d.len() == 1 && d[0] <= range + 1.0, "{text}");
             }
+            let m = super::film::Reel::default().moment(&p);
+            let here = p.w.here();
+            assert!(m.heard.iter().all(|h| h.0.distance(here) <= range + 0.2));
+            // Nor does its body tell, by what it does.
+            assert!(range > 0.0 || !p.doing.contains("shots"), "{}", p.doing);
             for v in list("in_sight").iter().chain(&driven.collect::<Vec<_>>()) {
                 assert!(off(v).is_some_and(|d| d <= most), "{v}");
             }
-            for v in list("heard") {
-                assert!(off(&v).is_none_or(|d| d <= range + 0.2), "{v}");
-                assert_eq!(v["pos"].is_null(), off(&v).is_none());
+            for v in list("heard").iter().chain(&list("grenades")) {
+                assert!(off(v).is_some_and(|d| d <= range + 0.2), "{v}");
             }
             near += p.views().len();
             let marked = map.map(|m| m.matches("(in sight)").count());

@@ -11,6 +11,7 @@ use vimfps_core::ClientId;
 use vimfps_core::map::{BoxKind, Map, PickupKind};
 use vimfps_core::math::{Aabb, Vec3, wrap_angle};
 use vimfps_core::protocol::{PickupState, RingState, TankState};
+use vimfps_core::sim::GRAVITY;
 use vimfps_core::weapons::Gun;
 
 // The plain look.
@@ -356,6 +357,35 @@ pub struct Streak {
     pub by: ClientId,
     pub from: Vec3,
     pub to: Vec3,
+    pub vel: Vec3,
+    /// A tank's.
+    pub shell: bool,
+}
+
+/// As much of a bullet's way is seen at a time (s).
+const STREAK: f32 = 0.015;
+
+impl Streak {
+    /// How long it takes to where it lands (s).
+    fn flight(&self) -> f32 {
+        let d = self.to - self.from;
+        let t = if self.vel.length_xz() > 1.0 {
+            d.length_xz() / self.vel.length_xz()
+        } else {
+            d.length() / self.vel.length().max(1.0)
+        };
+        t.max(0.03)
+    }
+
+    pub fn flying(&self, now: f64) -> bool {
+        now - self.at < self.flight() as f64
+    }
+
+    /// Where it is so long after the shot.
+    fn after(&self, t: f32) -> Vec3 {
+        let t = t.clamp(0.0, self.flight());
+        self.from + self.vel * t + Vec3::new(0.0, -0.5 * GRAVITY * t * t, 0.0)
+    }
 }
 
 /// All there is to draw at one moment.
@@ -382,7 +412,8 @@ pub struct Moment {
     /// Explosions: where, and how long ago.
     pub blasts: Vec<(Vec3, f32)>,
     pub ring: Option<RingState>,
-    /// Shots (true) and running steps heard just now, for the compass: from
+    /// Shots (true) and running steps heard just now (as near as there are
+    /// hints), for the compass: from
     /// where.
     pub heard: Vec<(Vec3, bool)>,
 }
@@ -788,16 +819,22 @@ impl Painter {
         }
         let wide = self.eye.w / 640.0;
         let ads = m.people.iter().any(|f| f.id == m.own && f.ads);
+        // (As players see them: a short piece of its way, where the bullet is
+        // just now. Nothing shows who has fired it.)
         for s in &m.streaks {
-            let mut from = s.from;
-            if s.by == m.own {
+            let t = (m.now - s.at) as f32;
+            let to = s.after(t);
+            if s.shell {
+                self.ball(to, 0.22, light(0xffd36b), 1.0);
+                continue;
+            }
+            let mut from = s.after(t - STREAK);
+            if s.by == m.own && t < STREAK {
                 // Out of the gun, not out of the eye.
                 let (x, y) = Painter::grip(ads);
                 from = from + self.eye.right * x + self.eye.up * y + self.eye.ahead * 0.7;
-            } else {
-                self.ball(from, 0.16, light(0xffd36b), 0.85);
             }
-            self.streak(from, s.to, wide * 1.6, TRACER, 0.75);
+            self.streak(from, to, wide * 1.6, TRACER, 0.75);
         }
         for (at, ago) in &m.blasts {
             let t = (ago / 0.5).clamp(0.0, 1.0);
@@ -1028,7 +1065,10 @@ fn paint(field: &Field, m: &Moment, v: &View, own: bool) -> (Image, Clear) {
             && let Some(g) = m.people.iter().find(|f| f.id == m.own)
             && let Some(gun) = g.gun
         {
-            let fired = m.streaks.iter().any(|s| s.by == m.own);
+            let fired = m
+                .streaks
+                .iter()
+                .any(|s| s.by == m.own && m.now - s.at < 0.05);
             p.hands(gun, g.ads, fired);
         }
         let clear = move |s: [f32; 2], z: f32| in_view(&q, wide, s[0] * 2.0, s[1] * 2.0, z);
@@ -1721,6 +1761,43 @@ mod tests {
     }
 
     #[test]
+    fn a_bullet_shows_where_it_is_not_who_fired_it() {
+        let f = Field::new(Map::firing_range());
+        let eye = f.ground(0.0, 0.0) + Vec3::new(0.0, 1.6, 0.0);
+        let mut m = moment(eye, 0.0);
+        m.now = 5.0;
+        let ahead = |d: f32, side: f32| eye + Vec3::new(side, -0.3, -d);
+        let shot = Shot {
+            view: View::new(eye, 0.0, 0.0, 90.0, (640, 360)),
+            own: false,
+            words: Words::None,
+            hints: 250.0,
+        };
+        let bare = look(&f, &m, &shot, &|_| String::new()).0;
+        let (from, to) = (ahead(30.0, -20.0), ahead(30.0, 25.0));
+        let vel = (to - from).normalize() * 880.0;
+        m.streaks = vec![Streak {
+            at: m.now - 0.03,
+            by: 7,
+            from,
+            to,
+            vel,
+            shell: false,
+        }];
+        let now = look(&f, &m, &shot, &|_| String::new()).0;
+        let changed: Vec<f32> = (0..now.px.len())
+            .filter(|i| now.px[*i] != bare.px[*i])
+            .map(|i| (i % now.w) as f32)
+            .collect();
+        // Between where it was 15 ms ago and where it is.
+        let x = |t: f32| shot.view.place(from + vel * t).unwrap().0[0];
+        let (a, b) = (x(0.015), x(0.03));
+        assert!(changed.len() > 20 && changed.iter().all(|x| (a - 3.0..b + 3.0).contains(x)));
+        // It is gone once it is there.
+        assert!(m.streaks[0].flying(m.now) && !m.streaks[0].flying(m.now + 0.03));
+    }
+
+    #[test]
     fn a_point_of_a_picture_is_a_way_to_look() {
         let at = Vec3::new(3.0, 1.6, -7.0);
         for (fov, size) in [
@@ -1868,11 +1945,17 @@ mod tests {
             dps: 2.0,
             stage: 2,
         });
+        let (from, to) = (
+            side(-8.0, -14.0) + Vec3::new(0.2, 1.3, 0.4),
+            at + Vec3::new(3.0, 0.5, 12.0),
+        );
         m.streaks = vec![Streak {
-            at: 0.0,
+            at: m.now - 0.02,
             by: 7,
-            from: side(-8.0, -14.0) + Vec3::new(0.2, 1.3, 0.4),
-            to: at + Vec3::new(3.0, 0.5, 12.0),
+            from,
+            to,
+            vel: (to - from).normalize() * 880.0,
+            shell: false,
         }];
         let name = |id: ClientId| format!("bot-{id}");
         m.heard = vec![(side(-30.0, -20.0), true), (side(10.0, 14.0), false)];
@@ -1969,10 +2052,12 @@ mod tests {
             m.blasts = vec![(*s, 0.2)];
             m.grenades = vec![*s];
             m.streaks = vec![Streak {
-                at: 0.0,
+                at: m.now,
                 by: 1,
                 from: m.eye,
                 to: m.eye + Vec3::from_angles(k as f32, 0.0) * 50.0,
+                vel: Vec3::from_angles(k as f32, 0.0) * [880.0, 0.0][k % 2],
+                shell: k % 3 == 0,
             }];
             m.people = vec![figure(1, *s), figure(2, *s + Vec3::new(1.0, 0.0, 1.0))];
             m.tanks = vec![TankState {

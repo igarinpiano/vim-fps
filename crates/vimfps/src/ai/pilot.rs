@@ -772,7 +772,8 @@ impl Pilot {
         way
     }
 
-    /// Looks to where someone was seen or heard a moment ago.
+    /// Looks to where someone was seen or heard a moment ago (not farther off
+    /// than there are hints: its pictures look where it does).
     fn face_danger(&mut self, dt: f32) -> bool {
         let here = self.w.here();
         let now = self.w.now;
@@ -787,8 +788,7 @@ impl Pilot {
             .map(|(p, _)| p);
         let at = seen.or_else(|| {
             self.w
-                .noises
-                .iter()
+                .heard()
                 .rev()
                 .find(|n| {
                     now - n.at < 2.0 && n.sound != Sound::Blast && (n.pos - here).length() < 45.0
@@ -1387,14 +1387,7 @@ impl Pilot {
                         let mut eyes = self.eyes(20.0);
                         if eyes.is_empty() {
                             let up = Vec3::new(0.0, 1.6, 0.0);
-                            eyes = self
-                                .w
-                                .noises
-                                .iter()
-                                .rev()
-                                .take(3)
-                                .map(|n| n.pos + up)
-                                .collect();
+                            eyes = self.w.heard().rev().take(3).map(|n| n.pos + up).collect();
                         }
                         if eyes.is_empty() {
                             // Nobody known: from the middle of the field.
@@ -1788,8 +1781,7 @@ impl Pilot {
         if self.orders.fight != Fight::Hold {
             let shot = self
                 .w
-                .noises
-                .iter()
+                .heard()
                 .rev()
                 .find(|n| now - n.at < 5.0 && (15.0..150.0).contains(&(n.pos - here).length()));
             if let Some(n) = shot {
