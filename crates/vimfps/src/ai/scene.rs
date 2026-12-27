@@ -1,11 +1,12 @@
-//! The match as a picture: from an eye on the field, all the way round it, or
+//! The match as a picture: from an eye on the field, as wide as one likes, or
 //! from above. The shapes and colours are those of the browser's plain look
-//! (web/js/render.js). Over them go the names orders are given with (#7, B3,
-//! T2), only for what is in sight: a picture shows no more than the screen.
+//! (web/js/render.js). Near by, what is in sight is marked and named as orders
+//! name it (#7, B3, T2). How near that is the host says: farther off a picture
+//! only shows what there is, and finding it is up to whoever looks.
 
 use super::canvas::{Corner, Haze, Image, Raster, Rgb, hex, mix, width};
 use super::field::{Field, bearing_of, heading, point};
-use std::f32::consts::{FRAC_PI_2, PI, TAU};
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 use vimfps_core::ClientId;
 use vimfps_core::map::{BoxKind, Map, PickupKind};
 use vimfps_core::math::{Aabb, Vec3, wrap_angle};
@@ -335,13 +336,9 @@ pub struct Figure {
     pub gun: Option<Gun>,
     pub tank: Option<u32>,
     pub hp: Option<f32>,
-    /// In sight: only then is anything written over them.
     pub seen: bool,
-    /// Whether words tell of them, too.
+    /// In sight, and near enough to be marked: a mark and a name go over them.
     pub known: bool,
-    /// Somebody the player has not noticed: what is written over them in
-    /// place of who they are (0: nothing to call them by).
-    pub mark: Option<u32>,
 }
 
 /// What is written at the edge of a picture.
@@ -385,6 +382,9 @@ pub struct Moment {
     /// Explosions: where, and how long ago.
     pub blasts: Vec<(Vec3, f32)>,
     pub ring: Option<RingState>,
+    /// Shots (true) and running steps heard just now, for the compass: from
+    /// where.
+    pub heard: Vec<(Vec3, bool)>,
 }
 
 /// Something named in a picture, and where in it.
@@ -393,8 +393,6 @@ pub struct Tag {
     pub text: String,
     pub x: i32,
     pub y: i32,
-    /// Whether words tell of it, too.
-    pub known: bool,
 }
 
 // ------------------------------------------------------------ the eye
@@ -866,16 +864,125 @@ fn who(id: ClientId, names: &dyn Fn(ClientId) -> String) -> String {
     }
 }
 
+/// Up to so wide a picture is flat, as through a window (degrees). Wider it is
+/// bent, so that all of it is as near as its middle; and all the way round
+/// comes in two halves, what is ahead above what is behind.
+pub const FLAT: f32 = 100.0;
+pub const HALF: f32 = 180.0;
+
+/// From where a picture looks, which way, and how wide.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct View {
+    pub at: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    /// From side to side (degrees).
+    pub fov: f32,
+    pub w: usize,
+    pub h: usize,
+}
+
+impl View {
+    pub fn new(at: Vec3, yaw: f32, pitch: f32, fov: f32, (w, h): (usize, usize)) -> View {
+        let fov = if fov > HALF + 0.5 { 360.0 } else { fov };
+        View {
+            at,
+            yaw,
+            // (A bent one looks level.)
+            pitch: if fov > FLAT { 0.0 } else { pitch },
+            fov,
+            w,
+            h,
+        }
+    }
+
+    fn flat(&self) -> bool {
+        self.fov <= FLAT
+    }
+
+    /// How many halves it comes in, and how high each is.
+    fn rows(&self) -> (usize, f32) {
+        let n = if self.fov > HALF { 2 } else { 1 };
+        (n, self.h as f32 / n as f32)
+    }
+
+    /// Points for a metre across, a metre ahead.
+    pub fn per(&self) -> f32 {
+        if self.flat() {
+            self.w as f32 / 2.0 / (self.fov / 2.0).to_radians().tan()
+        } else {
+            (self.w * self.rows().0) as f32 / self.fov.to_radians()
+        }
+    }
+
+    fn eye(&self) -> Eye {
+        Eye::new(self.at, self.yaw, self.pitch, self.per(), self.w, self.h)
+    }
+
+    /// Where something is in the picture, and how far ahead. None: outside.
+    pub fn place(&self, at: Vec3) -> Option<([f32; 2], f32)> {
+        let eye = self.eye();
+        let v = eye.view(at);
+        let inside = |s: [f32; 2], top: f32, end: f32| {
+            (0.0..self.w as f32).contains(&s[0]) && (top..end).contains(&s[1])
+        };
+        if self.flat() {
+            let s = eye.on_screen(v);
+            return (v.z > 0.3 && inside(s, 0.0, self.h as f32)).then_some((s, v.z));
+        }
+        let (rows, high) = self.rows();
+        let far = v.x.hypot(v.z);
+        let (mut a, mut top) = (v.x.atan2(v.z), 0.0);
+        if rows > 1 && a.abs() > FRAC_PI_2 {
+            (a, top) = (wrap_angle(a - PI), high);
+        }
+        let per = self.per();
+        let s = [
+            self.w as f32 / 2.0 + a * per,
+            top + high / 2.0 - v.y / far * per,
+        ];
+        (far > 0.3 && inside(s, top, top + high)).then_some((s, far))
+    }
+
+    /// Which way a point of the picture is.
+    pub fn ray(&self, [x, y]: [f32; 2]) -> Vec3 {
+        let (eye, per) = (self.eye(), self.per());
+        let x = (x - self.w as f32 / 2.0) / per;
+        if self.flat() {
+            let y = (self.h as f32 / 2.0 - y) / per;
+            return (eye.ahead + eye.right * x + eye.up * y).normalize();
+        }
+        let (rows, high) = self.rows();
+        let row = ((y / high).max(0.0) as usize).min(rows - 1) as f32;
+        let d = Vec3::from_angles(self.yaw - row * PI - x, 0.0);
+        Vec3::new(d.x, (high * (row + 0.5) - y) / per, d.z).normalize()
+    }
+
+    /// Where along the compass a bearing (degrees) is: which half, and how far
+    /// from the left. None: outside.
+    fn along(&self, deg: f32) -> Option<(usize, f32)> {
+        let off = wrap_angle((deg - bearing_of(self.yaw)).to_radians());
+        let mid = self.w as f32 / 2.0;
+        if self.flat() {
+            let in_it = off.abs() < (self.fov / 2.0).to_radians();
+            return in_it.then(|| (0, mid + off.tan() * self.per()));
+        }
+        if self.fov > HALF && off.abs() > FRAC_PI_2 {
+            return Some((1, mid + wrap_angle(off - PI) * self.per()));
+        }
+        (off.abs() < (self.fov / 2.0).to_radians()).then(|| (0, mid + off * self.per()))
+    }
+}
+
 /// How a picture is to be taken.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Shot {
-    pub w: usize,
-    pub h: usize,
-    /// Another way to look than the moment's: (yaw, pitch).
-    pub look: Option<(f32, f32)>,
-    /// So many times nearer.
-    pub zoom: f32,
+    pub view: View,
+    /// It looks where the body does: the gun in its hands is in it.
+    pub own: bool,
     pub words: Words,
+    /// What is so near (m) has its name.
+    pub hints: f32,
 }
 
 /// What is written over a picture.
@@ -883,76 +990,141 @@ pub struct Shot {
 pub enum Words {
     #[cfg_attr(not(test), allow(dead_code))]
     None,
-    /// Names, and how one is.
+    /// People, and how one is.
     Names,
-    /// The compass, too.
+    /// Things and the compass, too.
     All,
 }
 
-/// How wide a picture is at no zoom, from side to side (degrees).
+/// How wide one looks oneself: what the picture from above shows as in front
+/// (degrees).
 pub const WIDE: f32 = 90.0;
 
+/// Whether something at a point of a picture, so far ahead, is in plain view.
+type Clear = Box<dyn Fn([f32; 2], f32) -> bool>;
+
+/// The same on one painted screen: `q`, one over the distances on it, `w` to
+/// a row.
+fn in_view(q: &[f32], w: usize, x: f32, y: f32, z: f32) -> bool {
+    let row = (y.max(0.0) as usize).min(q.len() / w - 1);
+    q[row * w + (x.max(0.0) as usize).min(w - 1)] <= 1.0 / (z - 0.6).max(0.1)
+}
+
+/// What there is to see, with nothing written over it.
+fn paint(field: &Field, m: &Moment, v: &View, own: bool) -> (Image, Clear) {
+    let per = v.per();
+    if v.flat() {
+        let eye = Eye::new(v.at, v.yaw, v.pitch, per * 2.0, v.w * 2, v.h * 2);
+        let mut p = Painter {
+            eye,
+            r: Raster::new(v.w * 2, v.h * 2, HAZE),
+        };
+        p.draw(field, m);
+        // (Before the gun in the hands, which hides nothing.)
+        let (q, wide) = (p.r.q.clone(), p.r.w);
+        if own
+            && m.alive
+            && m.own_tank.is_none()
+            && let Some(g) = m.people.iter().find(|f| f.id == m.own)
+            && let Some(gun) = g.gun
+        {
+            let fired = m.streaks.iter().any(|s| s.by == m.own);
+            p.hands(gun, g.ads, fired);
+        }
+        let clear = move |s: [f32; 2], z: f32| in_view(&q, wide, s[0] * 2.0, s[1] * 2.0, z);
+        return (p.r.halved(), Box::new(clear));
+    }
+    // Pieces, each a flat picture 45 degrees wide at most, bent into one.
+    let (rows, high) = v.rows();
+    let span = v.fov.to_radians() / rows as f32;
+    let n = (span / FRAC_PI_4 - 0.01).ceil() as usize;
+    let step = span / n as f32;
+    let middle = move |k: usize| (k as f32 + 0.5) * step - span / 2.0;
+    let f = per * 1.1;
+    let side = (f * 2.0 * (step / 2.0).tan()).ceil() as usize + 2;
+    let tall = (high * 1.1 / (step / 2.0).cos()).ceil() as usize + 4;
+    let pieces: Vec<(Raster, Image)> = (0..rows * n)
+        .map(|i| {
+            let yaw = v.yaw - (i / n) as f32 * PI - middle(i % n);
+            let mut p = Painter {
+                eye: Eye::new(v.at, yaw, 0.0, f * 2.0, side * 2, tall * 2),
+                r: Raster::new(side * 2, tall * 2, HAZE),
+            };
+            p.draw(field, m);
+            let img = p.r.halved();
+            (p.r, img)
+        })
+        .collect();
+    // Which piece has a point, and where in it.
+    let mid = v.w as f32 / 2.0;
+    let part = move |x: f32| {
+        let a = (x - mid) / per;
+        let k = (((a + span / 2.0) / step).max(0.0) as usize).min(n - 1);
+        (k, a - middle(k))
+    };
+    let mut img = Image::new(v.w, v.h, SKY);
+    for x in 0..v.w {
+        let (k, off) = part(x as f32 + 0.5);
+        let sx = side as f32 / 2.0 + off.tan() * f;
+        for y in 0..v.h {
+            let row = ((y as f32 / high) as usize).min(rows - 1);
+            let t = (high * (row as f32 + 0.5) - y as f32 - 0.5) / per;
+            let sy = tall as f32 / 2.0 - t / off.cos() * f;
+            img.px[y * v.w + x] = pieces[row * n + k].1.between(sx - 0.5, sy - 0.5);
+        }
+    }
+    let depths: Vec<Vec<f32>> = pieces.into_iter().map(|p| p.0.q).collect();
+    let clear = move |s: [f32; 2], far: f32| {
+        let (k, off) = part(s[0]);
+        let row = ((s[1] / high).max(0.0) as usize).min(rows - 1);
+        let t = (high * (row as f32 + 0.5) - s[1]) / per;
+        let x = side as f32 / 2.0 + off.tan() * f;
+        let y = tall as f32 / 2.0 - t / off.cos() * f;
+        let q = &depths[row * n + k];
+        in_view(q, side * 2, x * 2.0, y * 2.0, far * off.cos())
+    };
+    (img, Box::new(clear))
+}
+
 /// What one sees: the picture, and what is named in it.
-pub fn eyes(
+pub fn look(
     field: &Field,
     m: &Moment,
     shot: &Shot,
     names: &dyn Fn(ClientId) -> String,
 ) -> (Image, Vec<Tag>) {
-    let (yaw, pitch) = shot.look.unwrap_or((m.yaw, m.pitch));
-    let near = shot.zoom * if shot.look.is_none() { m.near } else { 1.0 };
-    let f = shot.w as f32 / 2.0 / (WIDE / 2.0).to_radians().tan() * near;
-    let eye = Eye::new(m.eye, yaw, pitch, f * 2.0, shot.w * 2, shot.h * 2);
-    let mut p = Painter {
-        eye,
-        r: Raster::new(shot.w * 2, shot.h * 2, HAZE),
-    };
-    p.draw(field, m);
-    let depth = p.r.q.clone();
-    // The gun in the hands: only where one really looks.
-    if shot.look.is_none()
-        && m.alive
-        && m.own_tank.is_none()
-        && let Some(g) = m.people.iter().find(|f| f.id == m.own)
-        && let Some(gun) = g.gun
-    {
-        let fired = m.streaks.iter().any(|s| s.by == m.own);
-        p.hands(gun, g.ads, fired);
-    }
-    let mut img = p.r.halved();
+    let v = &shot.view;
+    let (mut img, clear) = paint(field, m, v, shot.own);
     let mut tags = Vec::new();
     if shot.words == Words::None {
         return (img, tags);
     }
-    let (w, h) = (shot.w as f32, shot.h as f32);
-    let tall = (h / 45.0).max(8.0);
-    // Where something is in the picture, and how far ahead; None: outside.
-    let place = |at: Vec3| -> Option<([f32; 2], f32)> {
-        let v = eye.view(at);
-        let s = eye.on_screen(v).map(|v| v / 2.0);
-        (v.z > 0.3 && s[0] > 0.0 && s[0] < w && s[1] > 0.0 && s[1] < h).then_some((s, v.z))
-    };
-    // Whether what is drawn there leaves it in view.
-    let clear = |s: [f32; 2], z: f32| {
-        let i = (s[1] * 2.0) as usize * shot.w * 2 + (s[0] * 2.0) as usize;
-        depth.get(i).is_some_and(|q| *q <= 1.0 / (z - 0.6).max(0.1))
-    };
+    let (w, h) = (v.w as f32, v.h as f32);
+    let tall = (h.min(w * 0.55) / 45.0).max(8.0);
     let mut labels = Labels::new(tall);
+    let all = shot.words == Words::All;
+    if all {
+        // (Nothing is written over the compass.)
+        let (rows, high) = v.rows();
+        for k in 0..rows {
+            let top = high * k as f32;
+            labels.taken.push([0.0, top, w, top + tall * 2.1]);
+        }
+    }
     write_names(
         field,
         m,
+        shot,
         names,
-        shot.words == Words::All,
         &mut img,
         &mut labels,
         &mut tags,
-        &place,
         &clear,
     );
-    if shot.words == Words::All {
-        compass(&mut img, &eye, yaw, tall);
+    if all {
+        compass(&mut img, v, m, tall);
     }
-    if shot.look.is_none() || shot.zoom > 1.0 {
+    if v.flat() && (shot.own || v.fov < 60.0) {
         let (cx, cy, r) = (w / 2.0, h / 2.0, tall * 0.7);
         for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
             let a = [cx + dx * r * 0.45, cy + dy * r * 0.45];
@@ -969,29 +1141,27 @@ pub fn eyes(
     (img, tags)
 }
 
-/// Marks and names over players and tanks in view, and over items and houses
-/// (`things`).
+/// Marks and names over the players near by, and names over tanks, items and
+/// houses there.
 #[allow(clippy::too_many_arguments)]
 fn write_names(
     field: &Field,
     m: &Moment,
+    shot: &Shot,
     names: &dyn Fn(ClientId) -> String,
-    things: bool,
     img: &mut Image,
     labels: &mut Labels,
     tags: &mut Vec<Tag>,
-    place: &dyn Fn(Vec3) -> Option<([f32; 2], f32)>,
-    clear: &dyn Fn([f32; 2], f32) -> bool,
+    clear: &Clear,
 ) {
-    let tall = labels.tall;
+    let (v, tall) = (&shot.view, labels.tall);
     let far = |at: Vec3| (at - m.eye).length_xz().round();
     let up = |at: Vec3, y: f32| at + Vec3::new(0.0, y, 0.0);
-    let mut tag = |text: String, s: [f32; 2], known: bool| {
+    let mut tag = |text: String, s: [f32; 2]| {
         tags.push(Tag {
             text,
             x: s[0].round() as i32,
             y: s[1].round() as i32,
-            known,
         });
     };
     let mut seen: Vec<&Figure> = m
@@ -1000,127 +1170,138 @@ fn write_names(
         .filter(|f| f.seen && f.id != m.own)
         .collect();
     seen.sort_by(|a, b| far(a.at).total_cmp(&far(b.at)));
-    for f in seen.into_iter().take(24) {
+    // (No name goes over somebody, marked or not.)
+    let mut marked = Vec::new();
+    for f in seen {
         let (head, chest) = match (f.tank, f.sneak) {
             (Some(_), _) => (3.0, 1.5),
             (_, true) => (1.6, 0.8),
             _ => (2.05, 1.2),
         };
-        let (Some((s, _)), Some((c, _))) = (place(up(f.at, head)), place(up(f.at, chest))) else {
+        let (Some((s, _)), Some((c, _))) = (v.place(up(f.at, head)), v.place(up(f.at, chest)))
+        else {
             continue;
         };
-        // (No other name goes over somebody.)
         let half = ((c[1] - s[1]) * 0.5).max(2.0);
         labels
             .taken
             .push([c[0] - half, s[1], c[0] + half, c[1] * 2.0 - s[1]]);
+        if f.known && marked.len() < 24 {
+            marked.push((f, s, c));
+        }
+    }
+    for (f, s, c) in marked {
         let (x, y, r) = (s[0], s[1] - tall * 0.2, tall * 0.55);
         let mark = [[x - r, y - r * 1.5], [x + r, y - r * 1.5], [x, y]];
         img.shape(&mark, RED, 1.0);
-        let mut text = match f.mark {
-            None => who(f.id, names),
-            Some(0) => "?".into(),
-            Some(n) => format!("#{n}"),
-        };
+        let mut text = who(f.id, names);
         if f.tank.is_some() {
             text += " in a tank";
         }
         if let Some(hp) = f.hp {
             text = format!("{text} HP {hp:.0}");
         }
-        labels.over(
-            img,
-            x,
-            y - r * 1.5 - tall * 1.1,
-            &format!("{text} {}m", far(f.at)),
-            WHITE,
-        );
-        tag(format!("{text} {} m", far(f.at)), c, f.known);
+        let y = y - r * 1.5 - tall * 1.1;
+        labels.over(img, x, y, &format!("{text} {}m", far(f.at)), WHITE);
+        tag(format!("{text} {} m", far(f.at)), c);
     }
+    if shot.words != Words::All {
+        return;
+    }
+    let near = |at: Vec3, most: f32| far(at) <= most.min(shot.hints);
     for t in &m.tanks {
         let at = Vec3::new(t.x, t.y, t.z);
-        if m.own_tank == Some(t.id) {
+        if m.own_tank == Some(t.id) || !near(at, f32::MAX) {
             continue;
         }
-        if let Some((s, z)) = place(up(at, 3.0))
+        if let Some((s, z)) = v.place(up(at, 3.0))
             && clear(s, z)
         {
             let driven = if t.driver.is_some() { "driven " } else { "" };
             let text = format!("T{} {driven}{}m", t.id + 1, far(at));
             labels.over(img, s[0], s[1], &text, ORANGE);
-            let c = place(up(at, 1.4)).map_or(s, |c| c.0);
-            // (With somebody in it: as that one.)
-            let known = t
-                .driver
-                .and_then(|id| m.people.iter().find(|f| f.id == id))
-                .is_none_or(|f| f.known);
-            tag(
-                format!("T{} ({driven}tank) {} m", t.id + 1, far(at)),
-                c,
-                known,
-            );
+            let c = v.place(up(at, 1.4)).map_or(s, |c| c.0);
+            tag(format!("T{} ({driven}tank) {} m", t.id + 1, far(at)), c);
         }
-    }
-    if !things {
-        return;
     }
     let mut items: Vec<_> = m
         .items
         .iter()
         .map(|k| (k, field.ground(k.x, k.z)))
-        .filter(|(_, at)| far(*at) < 45.0)
+        .filter(|(_, at)| near(*at, 45.0))
         .collect();
     items.sort_by(|a, b| far(a.1).total_cmp(&far(b.1)));
     for (k, at) in items.into_iter().take(10) {
-        if let Some((s, z)) = place(up(at, 0.45))
+        if let Some((s, z)) = v.place(up(at, 0.45))
             && clear(s, z)
         {
             let text = format!("{} {}m", item_word(k.kind), far(at));
             labels.over(img, s[0], s[1] - tall * 1.4, &text, hex(0xa8e6ff));
-            tag(format!("{} {} m", item_word(k.kind), far(at)), s, true);
+            tag(format!("{} {} m", item_word(k.kind), far(at)), s);
         }
     }
-    for b in field.places().iter().filter(|b| far(b.pos) < 130.0) {
+    for b in field.places().iter().filter(|b| near(b.pos, 130.0)) {
         let high = if b.size.is_some() { 4.6 } else { 0.5 };
-        if let Some((s, z)) = place(up(b.pos, high))
+        if let Some((s, z)) = v.place(up(b.pos, high))
             && far(b.pos) > 8.0
             && clear(s, z - b.size.map_or(0.0, |(w, d)| w.max(d) / 2.0))
         {
             labels.over(img, s[0], s[1], &b.name, hex(0xffe9a0));
-            tag(format!("{} {} m", b.name, far(b.pos)), s, true);
+            tag(format!("{} {} m", b.name, far(b.pos)), s);
         }
     }
 }
 
-/// Along the top: which way is what in the picture.
-fn compass(img: &mut Image, eye: &Eye, yaw: f32, tall: f32) {
+/// Along the top (of each half): which way is what in the picture, and from
+/// where something was heard, as players have it on their screens.
+fn compass(img: &mut Image, v: &View, m: &Moment, tall: f32) {
     let w = img.w as f32;
-    img.rect(0.0, 0.0, w, tall * 2.1, hex(0x101418), 0.45);
-    let to = bearing_of(yaw);
-    for k in 0..24 {
-        let deg = k as f32 * 15.0;
-        let off = wrap_angle((deg - to).to_radians());
-        if off.abs() > 1.45 {
+    let (rows, high) = v.rows();
+    for k in 0..rows {
+        img.rect(0.0, high * k as f32, w, tall * 2.1, hex(0x101418), 0.45);
+    }
+    let every = if v.fov <= 40.0 { 5 } else { 15 };
+    for k in 0..360 / every {
+        let deg = (k * every) as f32;
+        let Some((row, x)) = v.along(deg) else {
             continue;
-        }
-        let x = w / 2.0 + off.tan() * eye.f / 2.0;
-        if !(0.0..w).contains(&x) {
-            continue;
-        }
-        let s = if k % 3 == 0 {
+        };
+        let top = high * row as f32;
+        let main = k * every % 45 == 0;
+        let s = if main {
             point(deg).to_string()
         } else {
             format!("{deg:.0}")
         };
-        let c = if k % 3 == 0 { WHITE } else { hex(0xb8c4cc) };
-        img.text(
-            x - width(&s, tall * 0.85) / 2.0,
-            tall * 0.35,
-            tall * 0.85,
-            &s,
+        let c = if main { WHITE } else { hex(0xb8c4cc) };
+        let long = width(&s, tall * 0.85);
+        let left = (x - long / 2.0).clamp(1.0, w - long - 1.0);
+        img.text(left, top + tall * 0.35, tall * 0.85, &s, c);
+        img.line(
+            [x, top + tall * 1.55],
+            [x, top + tall * 2.0],
+            tall * 0.12,
             c,
+            1.0,
         );
-        img.line([x, tall * 1.55], [x, tall * 2.0], tall * 0.12, c, 1.0);
+    }
+    for (at, shot) in &m.heard {
+        let c = if *shot { RED } else { ORANGE };
+        let deg = super::field::bearing(*at - m.eye);
+        let y = tall * 1.75;
+        if let Some((row, x)) = v.along(deg) {
+            img.disc(x, high * row as f32 + y, tall * 0.38, c, 1.0);
+        } else {
+            // (Outside: at the end nearer to it.)
+            let right = wrap_angle((deg - bearing_of(v.yaw)).to_radians()) > 0.0;
+            let (x, d) = if right { (w - 2.0, -1.0) } else { (2.0, 1.0) };
+            let r = tall * 0.6;
+            img.shape(
+                &[[x, y], [x + d * r, y - r * 0.7], [x + d * r, y + r * 0.7]],
+                c,
+                1.0,
+            );
+        }
     }
     let (x, r) = (w / 2.0, tall * 0.45);
     let tip = tall * 2.1;
@@ -1129,108 +1310,9 @@ fn compass(img: &mut Image, eye: &Eye, yaw: f32, tall: f32) {
         WHITE,
         1.0,
     );
-}
-
-/// All the way round, with where one looks in the middle: 360 degrees.
-pub fn around(
-    field: &Field,
-    m: &Moment,
-    w: usize,
-    h: usize,
-    names: &dyn Fn(ClientId) -> String,
-) -> (Image, Vec<Tag>) {
-    // Eight sides, each a picture 45 degrees wide, then bent into one. (With
-    // four most of what is painted would be in corners nobody sees.)
-    const SIDES: usize = 8;
-    let step = TAU / SIDES as f32;
-    let per = w as f32 / TAU;
-    let f = per * 1.1;
-    let side = (f * 2.0 * (step / 2.0).tan()).ceil() as usize + 2;
-    let tall_side = (h as f32 * 1.1 / (step / 2.0).cos()).ceil() as usize + 4;
-    let sides: Vec<(Eye, Raster, Image)> = (0..SIDES)
-        .map(|k| {
-            let yaw = m.yaw - k as f32 * step;
-            let eye = Eye::new(m.eye, yaw, 0.0, f * 2.0, side * 2, tall_side * 2);
-            let mut p = Painter {
-                eye,
-                r: Raster::new(side * 2, tall_side * 2, HAZE),
-            };
-            p.draw(field, m);
-            let img = p.r.halved();
-            (eye, p.r, img)
-        })
-        .collect();
-    let (wf, hf) = (w as f32, h as f32);
-    let mut img = Image::new(w, h, SKY);
-    for x in 0..w {
-        let a = (x as f32 + 0.5 - wf / 2.0) / per;
-        let k = (a / step).round();
-        let off = a - k * step;
-        let (_, _, from) = &sides[k.rem_euclid(SIDES as f32) as usize % SIDES];
-        let sx = side as f32 / 2.0 + off.tan() * f;
-        for y in 0..h {
-            let t = (hf / 2.0 - y as f32 - 0.5) / per;
-            let sy = tall_side as f32 / 2.0 - t / off.cos() * f;
-            img.px[y * w + x] = from.between(sx - 0.5, sy - 0.5);
-        }
+    if rows > 1 {
+        img.line([0.0, high], [w, high], 2.0, hex(0x101418), 1.0);
     }
-    let tall = (hf / 32.0).max(8.0);
-    let turn = |v: Vec3| v.x.atan2(v.z);
-    let level = Eye::new(m.eye, m.yaw, 0.0, f, w, h);
-    let place = |at: Vec3| -> Option<([f32; 2], f32)> {
-        let v = level.view(at);
-        let far = v.x.hypot(v.z);
-        let s = [
-            (wf / 2.0 + turn(v) * per).rem_euclid(wf),
-            hf / 2.0 - v.y / far * per,
-        ];
-        (far > 0.3 && s[1] > 0.0 && s[1] < hf).then_some((s, far))
-    };
-    let clear = |s: [f32; 2], far: f32| {
-        let a = (s[0] - wf / 2.0) / per;
-        let k = (a / step).round();
-        let off = a - k * step;
-        let (eye, r, _) = &sides[k.rem_euclid(SIDES as f32) as usize % SIDES];
-        let z = far * off.cos();
-        let x = eye.w / 2.0 + off.tan() * eye.f;
-        let y = eye.h / 2.0 - (hf / 2.0 - s[1]) / per / off.cos() * eye.f;
-        let i = (y.max(0.0) as usize).min(r.h - 1) * r.w + (x.max(0.0) as usize).min(r.w - 1);
-        r.q[i] <= 1.0 / (z - 0.6).max(0.1)
-    };
-    let mut labels = Labels::new(tall);
-    let mut tags = Vec::new();
-    write_names(
-        field,
-        m,
-        names,
-        true,
-        &mut img,
-        &mut labels,
-        &mut tags,
-        &place,
-        &clear,
-    );
-    img.rect(0.0, 0.0, wf, tall * 2.1, hex(0x101418), 0.45);
-    for k in 0..24 {
-        let deg = k as f32 * 15.0;
-        let off = wrap_angle((deg - bearing_of(m.yaw)).to_radians());
-        let x = wf / 2.0 + off * per;
-        let (s, c) = if k % 3 == 0 {
-            (point(deg).to_string(), WHITE)
-        } else {
-            (format!("{deg:.0}"), hex(0xb8c4cc))
-        };
-        let left = (x - width(&s, tall * 0.85) / 2.0).clamp(1.0, wf - width(&s, tall * 0.85) - 1.0);
-        img.text(left, tall * 0.35, tall * 0.85, &s, c);
-        img.line([x, tall * 1.55], [x, tall * 2.0], tall * 0.12, c, 1.0);
-    }
-    let (x, r, tip) = (wf / 2.0, tall * 0.45, tall * 2.1);
-    img.shape(
-        &[[x - r, tip + r * 1.6], [x + r, tip + r * 1.6], [x, tip]],
-        WHITE,
-        1.0,
-    );
-    (img, tags)
 }
 
 /// Something to put on the picture from above.
@@ -1519,6 +1601,7 @@ mod tests {
             streaks: Vec::new(),
             blasts: Vec::new(),
             ring: None,
+            heard: Vec::new(),
         }
     }
 
@@ -1535,7 +1618,6 @@ mod tests {
             hp: None,
             seen: true,
             known: true,
-            mark: None,
         }
     }
 
@@ -1554,13 +1636,15 @@ mod tests {
         Field::new(map)
     }
 
-    const PLAIN: Shot = Shot {
-        w: 320,
-        h: 180,
-        look: None,
-        zoom: 1.0,
-        words: Words::None,
-    };
+    /// 90 degrees wide, looking where the moment does, and nothing written.
+    fn plain(m: &Moment) -> Shot {
+        Shot {
+            view: View::new(m.eye, m.yaw, m.pitch, 90.0, (320, 180)),
+            own: true,
+            words: Words::None,
+            hints: f32::MAX,
+        }
+    }
 
     #[test]
     fn a_wall_hides_who_is_behind_it() {
@@ -1569,9 +1653,9 @@ mod tests {
         let with = |x: f32| {
             let mut m = bare.clone();
             m.people = vec![figure(7, Vec3::new(x, 0.0, -20.0))];
-            eyes(&f, &m, &PLAIN, &nobody).0
+            look(&f, &m, &plain(&m), &nobody).0
         };
-        let empty = eyes(&f, &bare, &PLAIN, &nobody).0;
+        let empty = look(&f, &bare, &plain(&bare), &nobody).0;
         // Behind the wall (it stands to the left): not a trace.
         assert_eq!(with(-12.0), empty);
         // To the right of it: in the right half of the picture, a person
@@ -1594,6 +1678,7 @@ mod tests {
             figure(7, Vec3::new(8.0, 0.0, -20.0)),
             Figure {
                 seen: false,
+                known: false,
                 ..figure(8, Vec3::new(-12.0, 0.0, -20.0))
             },
             // Behind one's back.
@@ -1601,7 +1686,7 @@ mod tests {
         ];
         let shot = Shot {
             words: Words::All,
-            ..PLAIN
+            ..plain(&m)
         };
         let name = |id: ClientId| {
             if id == 7 {
@@ -1610,22 +1695,55 @@ mod tests {
                 "いがりん".to_string()
             }
         };
-        let (_, tags) = eyes(&f, &m, &shot, &name);
+        let (_, tags) = look(&f, &m, &shot, &name);
         assert_eq!(tags.len(), 1, "{tags:?}");
         assert_eq!(tags[0].text, "#7 bot-3 22 m");
         assert!((tags[0].x - 224).abs() <= 1, "{tags:?}");
-        // All the way round, the one behind is there too, at an end; and a
-        // name without letters for it goes as its number.
-        let (img, tags) = around(&f, &m, 720, 200, &name);
-        assert_eq!((img.w, img.h), (720, 200));
+        // All the way round, the one behind is there too, in the middle of the
+        // lower half; and a name without letters for it goes as its number.
+        let wide = Shot {
+            view: View::new(m.eye, m.yaw, 0.0, 360.0, (720, 400)),
+            ..shot
+        };
+        let (img, tags) = look(&f, &m, &wide, &name);
+        assert_eq!((img.w, img.h), (720, 400));
         let mut all: Vec<&str> = tags.iter().map(|t| t.text.as_str()).collect();
         all.sort();
         assert_eq!(all, ["#7 bot-3 22 m", "#9 15 m"]);
         let back = tags.iter().find(|t| t.text.starts_with("#9")).unwrap();
-        assert!(back.x < 3 || back.x > 717, "{back:?}");
-        // To the right by 21.8 degrees: two points to the degree.
+        assert!((back.x - 360).abs() < 3 && back.y > 200, "{back:?}");
+        // To the right by 21.8 degrees: four points to the degree.
         let ahead = tags.iter().find(|t| t.text.starts_with("#7")).unwrap();
-        assert!((ahead.x - 360 - 44).abs() <= 2, "{ahead:?}");
+        assert!(
+            (ahead.x - 360 - 87).abs() <= 2 && ahead.y < 200,
+            "{ahead:?}"
+        );
+    }
+
+    #[test]
+    fn a_point_of_a_picture_is_a_way_to_look() {
+        let at = Vec3::new(3.0, 1.6, -7.0);
+        for (fov, size) in [
+            (60.0, (640, 360)),
+            (90.0, (640, 360)),
+            (150.0, (900, 300)),
+            (360.0, (900, 400)),
+        ] {
+            for yaw in [0.0f32, 1.0, -2.5] {
+                let v = View::new(at, yaw, 0.1, fov, size);
+                let mut inside = 0;
+                for k in 0..72 {
+                    let d = Vec3::from_angles(k as f32 * 0.0873, 0.05) * 40.0;
+                    let Some((s, _)) = v.place(at + d) else {
+                        continue;
+                    };
+                    inside += 1;
+                    assert!(v.ray(s).dot(d.normalize()) > 0.99999, "{fov} {yaw} {k}");
+                }
+                let share = inside as f32 / 72.0 * 360.0;
+                assert!((share - fov).abs() < 11.0, "{fov}: {share}");
+            }
+        }
     }
 
     #[test]
@@ -1638,21 +1756,15 @@ mod tests {
         let d = at + Vec3::new(0.0, 1.2, 0.0) - m.eye;
         let look = ((-d.x).atan2(-d.z), d.y.atan2(d.length_xz()));
         let shot = Shot {
-            look: Some(look),
-            zoom: 4.0,
-            words: Words::Names,
-            ..PLAIN
+            view: View::new(m.eye, look.0, look.1, 28.0, (320, 180)),
+            own: false,
+            words: Words::All,
+            hints: 25.0,
         };
-        let (_, tags) = eyes(&f, &m, &shot, &nobody);
+        let (_, tags) = look_at(&f, &m, &shot);
         assert_eq!((tags[0].x, tags[0].y), (160, 90));
         // One in a tank is no easy prey: that is said.
         m.people[0].tank = Some(0);
-        let (_, tags) = eyes(&f, &m, &shot, &nobody);
-        assert_eq!(tags[0].text, "#7 in a tank 22 m");
-        // Somebody not noticed: a number for this picture, not who they are,
-        // and no word of them; nor of the tank they are in.
-        m.people[0].known = false;
-        m.people[0].mark = Some(742);
         m.tanks = vec![TankState {
             id: 0,
             driver: Some(7),
@@ -1665,9 +1777,31 @@ mod tests {
             hp: 500.0,
             reload: -1.0,
         }];
-        let (_, tags) = eyes(&f, &m, &shot, &nobody);
-        assert_eq!(tags[0].text, "#742 in a tank 22 m");
-        assert!(tags.len() == 2 && tags.iter().all(|t| !t.known), "{tags:?}");
+        let (marked, tags) = look_at(&f, &m, &shot);
+        let all: Vec<&str> = tags.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(all, ["#7 in a tank 22 m", "T1 (driven tank) 22 m"]);
+        // Farther off than there are hints nothing is written over anything:
+        // it is there to be seen, and that is all.
+        m.people[0].known = false;
+        let far = Shot {
+            hints: 20.0,
+            ..shot
+        };
+        let (bare, tags) = look_at(&f, &m, &far);
+        assert!(tags.is_empty(), "{tags:?}");
+        assert!(marked != bare);
+        let nothing = Shot {
+            words: Words::None,
+            ..far
+        };
+        let (empty, _) = look_at(&f, &m, &nothing);
+        // (But for the compass along the top, and the cross in the middle.)
+        let rows = |i: &Image| i.px[320 * 30..320 * 80].to_vec();
+        assert_eq!(rows(&bare), rows(&empty));
+    }
+
+    fn look_at(f: &Field, m: &Moment, shot: &Shot) -> (Image, Vec<Tag>) {
+        super::look(f, m, shot, &nobody)
     }
 
     /// Pictures to look at: SKETCHES=folder cargo test --release -p vimfps
@@ -1741,12 +1875,12 @@ mod tests {
             to: at + Vec3::new(3.0, 0.5, 12.0),
         }];
         let name = |id: ClientId| format!("bot-{id}");
-        let shot = Shot {
-            w: 960,
-            h: 540,
-            look: None,
-            zoom: 1.0,
+        m.heard = vec![(side(-30.0, -20.0), true), (side(10.0, 14.0), false)];
+        let shot = |fov: f32, size| Shot {
+            view: View::new(m.eye, m.yaw, m.pitch, fov, size),
+            own: true,
             words: Words::All,
+            hints: 30.0,
         };
         let pins = [
             Pin {
@@ -1767,12 +1901,19 @@ mod tests {
         ];
         let me = Some((at, m.yaw));
         f.model();
-        for (n, go) in [("eyes", 0), ("around", 1), ("above", 2), ("whole", 3)] {
+        for (n, go) in [
+            ("eyes", 0),
+            ("wide", 1),
+            ("round", 2),
+            ("above", 3),
+            ("whole", 4),
+        ] {
             let t = std::time::Instant::now();
             let img = match go {
-                0 => eyes(&f, &m, &shot, &name).0,
-                1 => around(&f, &m, 1536, 420, &name).0,
-                2 => above(&f, &m, at, 50.0, 900, me, &pins),
+                0 => look(&f, &m, &shot(90.0, (1280, 720)), &name).0,
+                1 => look(&f, &m, &shot(140.0, (1536, 600)), &name).0,
+                2 => look(&f, &m, &shot(360.0, (1536, 720)), &name).0,
+                3 => above(&f, &m, at, 50.0, 900, me, &pins),
                 _ => above(&f, &m, Vec3::ZERO, 200.0, 900, me, &pins),
             };
             let drawn = t.elapsed();
@@ -1795,11 +1936,10 @@ mod tests {
         let mut m = moment(f.ground(v[1], v[2]) + Vec3::new(0.0, 1.6, 0.0), v[3]);
         m.pitch = v[4];
         let shot = Shot {
-            w: 960,
-            h: 540,
-            ..PLAIN
+            view: View::new(m.eye, m.yaw, m.pitch, 90.0, (960, 540)),
+            ..plain(&m)
         };
-        let (img, _) = eyes(&f, &m, &shot, &nobody);
+        let (img, _) = look(&f, &m, &shot, &nobody);
         std::fs::write(
             format!("{dir}/spot.png"),
             super::super::canvas::png(&img, 100_000),
@@ -1849,9 +1989,9 @@ mod tests {
             }];
             let shot = Shot {
                 words: Words::All,
-                ..PLAIN
+                ..plain(&m)
             };
-            let (img, _) = eyes(&f, &m, &shot, &nobody);
+            let (img, _) = look(&f, &m, &shot, &nobody);
             let sky = img.px.iter().filter(|p| **p == [0x8e, 0xc5, 0xf5]).count();
             assert!(sky < img.px.len(), "nothing drawn");
             let pins = [Pin {

@@ -18,7 +18,7 @@ export const HOST_COMMANDS = [
   ['bots', '数 / 強さ:数 …', 'bot の数 (5:5 4:2 なら強さ 5 を 5 体、4 を 2 体)'],
   ['order', '並べ方', 'bot の番号の振り方'],
   ['level', '名前 1〜5', 'bot の強さ (all で全員)'],
-  ['ai', 'on / off / 1〜5 / range 距離', 'AI の参加者 (MCP) を入れるか、その腕前と、敵に気づく距離'],
+  ['ai', 'on / off / 1〜5 / range 距離 / see …', 'AI の参加者 (MCP) を入れるか、腕前、手がかりの距離、画像かテキストか'],
   ['kick', '名前', '退出させる'],
   ['watch', '名前', '観戦に回す'],
   ['say', 'ことば', '全員にメッセージを送る'],
@@ -31,6 +31,7 @@ export const PAGE_COMMANDS = [
   ['map', '', 'マップを大きく映す'],
   ['cam', 'auto / free / off', 'カメラを自動・手動・なしに'],
   ['full', '', 'モニターだけを画面いっぱいに'],
+  ['detail', '', 'AI の詳細設定を開く'],
   ['undo', '', '直前の変更を元に戻す'],
   ['redo', '', '元に戻したのをやり直す'],
   ['help', '', '操作の一覧'],
@@ -54,13 +55,19 @@ const RULES = [
 ];
 const SWITCHES = ['respawn', 'ring', 'tanks'];
 
-/// How far off AI players may notice people (m).
+/// How far off there may be hints of enemies for AI players (m), and what they
+/// may be given.
 const AI_RANGES = [
-  ['0', '画像で見つけた相手とだけ戦う'],
-  ['15', 'すぐそばだけ'],
-  ['25', '近くの敵だけ (初期値)'],
+  ['0', '手がかりなし (画像で見つけた相手とだけ戦う)'],
+  ['10', 'すぐそばの敵だけ (初期値)'],
+  ['25', '近くの敵'],
   ['50', '中くらいの距離まで'],
   ['250', '見える敵すべて'],
+];
+const AI_SEES = [
+  ['both', '画像とテキスト'],
+  ['picture', '画像のみ'],
+  ['text', 'テキストのみ'],
 ];
 
 /// The options of :set that a host may set for everyone.
@@ -133,11 +140,11 @@ export function candidates(line, { names = [], bots = [], now = [] } = {}) {
       cands = oneOf([['on', '自動で次の試合へ'], ['off', '管理者が開始するまで待機']]);
       break;
     case 'ai': {
-      const far = rest.match(/^range\s+(\S*)$/);
-      if (far) {
-        head += rest.slice(0, rest.length - far[1].length);
-        cands = AI_RANGES.filter(([m]) => m.startsWith(far[1]));
-      } else cands = oneOf([['on', 'AI の参加者を入れる'], ['off', '新しく入れない'], ...['とても弱い', '弱い', '普通', '強い', 'とても強い'].map((t, i) => [String(i + 1), `腕前: ${t}`]), ['range', '敵に気づく距離 (m)']]);
+      const more = rest.match(/^(range|see)\s+(\S*)$/);
+      if (more) {
+        head += rest.slice(0, rest.length - more[2].length);
+        cands = (more[1] === 'range' ? AI_RANGES : AI_SEES).filter(([w]) => w.startsWith(more[2]));
+      } else cands = oneOf([['on', 'AI の参加者を入れる'], ['off', '新しく入れない'], ...['とても弱い', '弱い', '普通', '強い', 'とても強い'].map((t, i) => [String(i + 1), `腕前: ${t}`]), ['range', '敵の手がかりを出す距離 (m)'], ['see', '画像とテキストのどちらを渡すか']]);
       break;
     }
     case 'order':

@@ -8,7 +8,8 @@ use super::field::{Field, bearing_of, point, yaw_of};
 use super::pilot::{Look, Pilot};
 use super::report::{clock, xy};
 use super::scene::{self, Figure, How, Moment, Pin, Shot, Status, Tag, Words};
-use super::world::{SIGHT, Stage, World};
+use super::sight::{Body, Kind, Sight};
+use super::world::{SIGHT, STEPS, Sound, Stage, World};
 use super::{Answer, Picture, lock};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -32,6 +33,12 @@ const BLAST: f64 = 0.5;
 const ROOM: usize = 100_000;
 /// Longest stretch that can be seen again (s).
 pub const LONGEST: f32 = 12.0;
+/// How wide a picture is when nobody says (degrees), and may be at least.
+pub const FOV: f32 = 360.0;
+pub const NARROW: f32 = 10.0;
+/// So long the compass shows where a shot came from (s), as on a player's
+/// screen.
+const HEARD: f64 = 3.5;
 
 // ------------------------------------------------------------ what is asked
 
@@ -55,11 +62,12 @@ impl Size {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum View {
-    Eyes {
+    /// Out of the eyes: which way (as one looks oneself), and how wide
+    /// (degrees).
+    Out {
         toward: Option<Look>,
-        zoom: Option<f32>,
+        fov: Option<f32>,
     },
-    Around,
     Above {
         mid: Option<Vec3>,
         radius: f32,
@@ -78,9 +86,9 @@ pub struct Order {
 impl Default for Order {
     fn default() -> Order {
         Order {
-            view: View::Eyes {
+            view: View::Out {
                 toward: None,
-                zoom: None,
+                fov: None,
             },
             of: None,
             size: Size::Medium,
@@ -154,8 +162,7 @@ impl Reel {
                 tank: q.tank,
                 hp: q.hp,
                 seen: q.visible,
-                known: q.seen && (w.sees_all() || !w.me.watching),
-                mark: (!q.seen).then(|| p.mark_of(q.id)),
+                known: q.seen,
             })
             .collect();
         let alive = w.me.alive && !w.me.watching;
@@ -174,7 +181,6 @@ impl Reel {
                 hp: Some(w.me.hp),
                 seen: false,
                 known: true,
-                mark: None,
             });
         }
         let status = (!w.me.watching).then(|| Status {
@@ -191,6 +197,22 @@ impl Reel {
             }),
             score: format!("{} kills {} deaths  {}", w.kills, w.deaths, clock(w.left)),
         });
+        // (One dot for all that comes from one spot.)
+        let mut heard: Vec<(Vec3, bool)> = Vec::new();
+        let near = |a: Vec3, b: Vec3| (a - b).length_xz() < 6.0;
+        for n in w.noises.iter().rev() {
+            if w.now - n.at < HEARD
+                && n.sound != Sound::Blast
+                && !heard.iter().any(|h| near(h.0, n.pos))
+            {
+                heard.push((n.pos, true));
+            }
+        }
+        if alive {
+            let runs = |f: &&Figure| f.id != w.id && f.at.distance(w.here()) < STEPS;
+            let runs = |f: &&Figure| runs(f) && w.people.get(&f.id).is_some_and(|q| q.running);
+            heard.extend(people.iter().filter(runs).map(|f| (f.at, false)));
+        }
         let mut m = Moment {
             now: w.now,
             left: w.left,
@@ -223,6 +245,7 @@ impl Reel {
                 .map(|b| (b.1, (w.now - b.0) as f32))
                 .collect(),
             ring: w.ring.clone(),
+            heard,
         };
         m.near = nearer(&m);
         m
@@ -272,7 +295,7 @@ fn through(m: &mut Moment, id: ClientId, field: &Field, w: &HashMap<ClientId, Ca
         .map(|p| p.into_iter().any(sees))
         .collect();
     for (p, s) in m.people.iter_mut().zip(seen) {
-        p.seen = s;
+        (p.seen, p.known) = (s, s);
     }
     m.near = nearer(m);
     let (kills, deaths) = w.get(&id).map_or((0, 0), |c| (c.kills, c.deaths));
@@ -301,6 +324,12 @@ pub struct Plan {
     cards: HashMap<ClientId, Card>,
     /// Through whose eyes, when not one's own: who, and what they are called.
     of: Option<(ClientId, String)>,
+    /// How far off things have their names (m).
+    hints: f32,
+    /// Whether words say, too, what is marked in it.
+    pub tells: bool,
+    /// It goes with a report: no word more than it takes.
+    pub brief: bool,
     what: What,
 }
 
@@ -309,18 +338,20 @@ pub struct Plan {
 enum Toward {
     Ahead,
     Bearing(f32),
-    /// A point; or a player there, who is brought near.
-    Point(Vec3, bool),
+    Place(Vec3),
+    /// Something seen in a picture: closer.
+    Spot(Vec3),
+    /// A player: so near that one can make them out.
+    Person(Vec3),
 }
 
 enum What {
-    Eyes {
+    Out {
         m: Box<Moment>,
         toward: Toward,
-        zoom: Option<f32>,
-        size: (usize, usize),
+        fov: Option<f32>,
+        size: Size,
     },
-    Around(Box<Moment>, (usize, usize)),
     Above {
         m: Box<Moment>,
         mid: Vec3,
@@ -415,6 +446,9 @@ pub fn picture(o: &Order, p: &Pilot, reel: &mut Reel) -> Result<Plan, String> {
             field,
             cards,
             of: None,
+            hints: w.range,
+            tells: true,
+            brief: false,
         });
     }
     let of = if watching {
@@ -428,21 +462,23 @@ pub fn picture(o: &Order, p: &Pilot, reel: &mut Reel) -> Result<Plan, String> {
     } else {
         None
     };
-    let what = match &o.view {
-        View::Eyes { toward, zoom } => What::Eyes {
-            m,
-            toward: toward
-                .as_ref()
-                .map_or(Ok(Toward::Ahead), |t| whither(t, w))?,
-            zoom: *zoom,
-            size: o.size.pick([(640, 360), (960, 540), (1440, 810)]),
-        },
-        _ => What::Around(m, o.size.pick([(1024, 288), (1536, 420), (2048, 560)])),
+    let View::Out { toward, fov } = &o.view else {
+        return Err("there is no such view".into());
+    };
+    let toward = toward.as_ref();
+    let what = What::Out {
+        m,
+        toward: toward.map_or(Ok(Toward::Ahead), |t| whither(t, w))?,
+        fov: *fov,
+        size: o.size,
     };
     Ok(Plan {
         field,
         cards,
         of,
+        hints: if watching { f32::MAX } else { w.range },
+        tells: true,
+        brief: false,
         what,
     })
 }
@@ -451,7 +487,8 @@ fn whither(to: &Look, w: &World) -> Result<Toward, String> {
     Ok(match to {
         Look::Bearing(deg) => Toward::Bearing(*deg),
         Look::Turn(_) => Toward::Ahead,
-        Look::Point(at) => Toward::Point(*at + Vec3::new(0.0, 1.2, 0.0), false),
+        Look::Point(at) => Toward::Place(*at + Vec3::new(0.0, 1.2, 0.0)),
+        Look::Spot(at) => Toward::Spot(*at),
         Look::At(id) => {
             let q = w.people.get(id).ok_or("there is no such player here")?;
             let at = if w.me.watching || q.seen {
@@ -461,34 +498,45 @@ fn whither(to: &Look, w: &World) -> Result<Toward, String> {
             } else {
                 return Err(format!("you do not know where {} is", w.name_of(*id)));
             };
-            Toward::Point(at + Vec3::new(0.0, 1.0, 0.0), true)
+            Toward::Person(at + Vec3::new(0.0, 1.0, 0.0))
         }
     })
 }
 
-/// How to look there from `eye`: (yaw, pitch), and how much nearer (a player
-/// about a quarter of the picture high).
-fn aim(to: Toward, eye: Vec3, size: (usize, usize)) -> (Option<(f32, f32)>, f32) {
-    let (at, person) = match to {
-        Toward::Ahead => return (None, 1.0),
-        Toward::Bearing(deg) => return (Some((yaw_of(deg), 0.0)), 1.0),
-        Toward::Point(at, person) => (at, person),
+/// The picture out of someone's eyes; and whether it looks where their body
+/// does. A player one turns to is about a quarter of it high.
+fn out(m: &Moment, toward: Toward, fov: Option<f32>, size: Size) -> (scene::View, bool) {
+    let sizes = |fov: f32| {
+        if fov <= scene::FLAT {
+            size.pick([(800, 450), (1280, 720), (1536, 864)])
+        } else if fov <= scene::HALF {
+            size.pick([(1024, 400), (1536, 600), (1536, 600)])
+        } else {
+            size.pick([(1024, 480), (1536, 720), (1536, 720)])
+        }
     };
-    let d = at - eye;
-    let look = ((-d.x).atan2(-d.z), d.y.atan2(d.length_xz()));
-    let f = size.0 as f32 / 2.0 / (scene::WIDE / 2.0).to_radians().tan();
-    let zoom = if person {
-        (size.1 as f32 * 0.25 * d.length() / 1.9 / f).clamp(1.0, 8.0)
-    } else {
-        1.0
+    let view = |yaw, pitch, fov| scene::View::new(m.eye, yaw, pitch, fov, sizes(fov));
+    let (at, by_itself) = match toward {
+        Toward::Ahead => return (view(m.yaw, m.pitch, fov.unwrap_or(FOV)), true),
+        Toward::Bearing(deg) => return (view(yaw_of(deg), 0.0, fov.unwrap_or(FOV)), false),
+        Toward::Place(at) => (at, 60.0),
+        Toward::Spot(at) => (at, 20.0),
+        Toward::Person(at) => {
+            let (w, h) = sizes(60.0);
+            let per = h as f32 * 0.25 * at.distance(m.eye) / 1.9;
+            let wide = (w as f32 / 2.0 / per).atan().to_degrees() * 2.0;
+            (at, wide.clamp(NARROW, 90.0))
+        }
     };
-    (Some(look), zoom)
+    let d = at - m.eye;
+    let (yaw, pitch) = ((-d.x).atan2(-d.z), d.y.atan2(d.length_xz()));
+    (view(yaw, pitch, fov.unwrap_or(by_itself)), false)
 }
 
 /// Whom and what one knows of, for the picture from above.
 fn pins(p: &Pilot) -> Vec<Pin> {
     let mut out: Vec<Pin> = Vec::new();
-    // (What is too far off to notice is heard, but not from where.)
+    // (Farther off than there are hints a shot is heard, but not from where.)
     let heard = p.sounds().into_iter().filter(|s| p.w.tells(s.1));
     for (what, at, _, ago) in heard.take(6) {
         out.push(Pin {
@@ -604,6 +652,9 @@ pub fn again(o: &Rerun, p: &Pilot, reel: &Reel) -> Result<Plan, String> {
         field: w.field.clone(),
         cards,
         of,
+        hints: w.range,
+        tells: true,
+        brief: false,
         what: What::Again(Again {
             moments,
             zero,
@@ -624,35 +675,13 @@ fn stamp(t: f64) -> String {
     }
 }
 
-/// "#7 bot-3 31 m at 412,230; ..." (Of whoever has not been noticed: that
-/// they are there, and no more. The rest is for the eye.)
-fn list(tags: &[Tag], watching: bool) -> String {
+/// "#7 bot-3 31 m at 412,230; ..."
+fn list(tags: &[Tag]) -> String {
     let all: Vec<String> = tags
         .iter()
-        .filter(|t| t.known)
         .map(|t| format!("{} at {},{}", t.text, t.x, t.y))
         .collect();
-    let mut out: Vec<String> = Vec::new();
-    if !all.is_empty() {
-        out.push(format!(
-            "In it, by points from the left and from the top: {}.",
-            all.join("; ")
-        ));
-    }
-    if tags.iter().any(|t| !t.known) {
-        out.push(
-            if watching {
-                "Who is in it, and where, is for you to see."
-            } else {
-                "In it, too, is somebody you have not noticed yourself. Find the red marks with a number of three digits over them: by that number you can name them (fight, go)."
-            }
-            .into(),
-        );
-    }
-    if out.is_empty() {
-        out.push("Nothing in it has a name.".into());
-    }
-    out.join(" ")
+    all.join("; ")
 }
 
 impl Again {
@@ -689,14 +718,15 @@ impl Again {
         names: &dyn Fn(ClientId) -> String,
         size: (usize, usize),
     ) -> Image {
+        // (Nearer while one aims down the sights.)
+        let fov = (1.0 / m.near).atan().to_degrees() * 2.0;
         let shot = Shot {
-            w: size.0,
-            h: size.1,
-            look: None,
-            zoom: 1.0,
+            view: scene::View::new(m.eye, m.yaw, m.pitch, fov, size),
+            own: true,
             words: Words::Names,
+            hints: 0.0,
         };
-        let (mut img, _) = scene::eyes(field, m, &shot, names);
+        let (mut img, _) = scene::look(field, m, &shot, names);
         let tall = (size.1 as f32 / 26.0).max(10.0);
         let s = format!("{} s", stamp(m.now - self.zero));
         img.plate(0.0, tall * 0.9, tall, &s, hex(0xffe060));
@@ -751,16 +781,59 @@ impl Again {
 }
 
 impl Plan {
+    /// What is where in it, for those who point at something in it. (None:
+    /// what was a while ago, or what others see.)
+    pub fn sight(&self) -> Option<Sight> {
+        if self.of.is_some() {
+            return None;
+        }
+        let body = |f: &Figure| Body {
+            id: f.id,
+            at: f.at,
+            tall: match (f.tank, f.sneak) {
+                (Some(_), _) => 2.6,
+                (_, true) => 1.45,
+                _ => 1.92,
+            },
+            wide: if f.tank.is_some() { 3.0 } else { 0.62 },
+        };
+        let (m, kind, all) = match &self.what {
+            What::Again(_) => return None,
+            What::Out {
+                m,
+                toward,
+                fov,
+                size,
+            } => (m, Kind::Out(out(m, *toward, *fov, *size).0), true),
+            What::Above {
+                m,
+                mid,
+                radius,
+                size,
+                ..
+            } => (m, Kind::Above(*mid, *radius, *size), false),
+        };
+        let there = |f: &&Figure| f.id != m.own && f.seen && (all || f.known);
+        Some(Sight {
+            taken: m.now,
+            kind,
+            people: m.people.iter().filter(there).map(body).collect(),
+        })
+    }
+
     fn draw(self, shelf: &Shelf) -> Answer {
         let Plan {
             field,
             cards,
             of,
+            hints,
+            tells,
+            brief,
             mut what,
         } = self;
         if let Some((id, name)) = &of {
             let up = match &mut what {
-                What::Eyes { m, .. } | What::Around(m, _) => through(m, *id, &field, &cards),
+                What::Out { m, .. } => through(m, *id, &field, &cards),
                 What::Above { .. } => true,
                 What::Again(a) => a.through(*id, &field, &cards),
             };
@@ -768,6 +841,8 @@ impl Plan {
                 return Answer::err(format!("{name} was down then"));
             }
         }
+        // (Those who watch have nobody to point out.)
+        let brief = brief || of.is_some();
         let names = |id: ClientId| cards.get(&id).map_or(String::new(), |c| c.name.clone());
         let still = |img: &Image, text: String| {
             let png = canvas::png(img, ROOM);
@@ -782,47 +857,49 @@ impl Plan {
                 ..Answer::ok(text)
             }
         };
-        let watching = of.is_some();
         let eyes = of.map_or("your eyes".to_string(), |(_, n)| format!("the eyes of {n}"));
         match what {
-            What::Eyes {
+            What::Out {
                 m,
                 toward,
-                zoom,
+                fov,
                 size,
             } => {
-                let (look, by_itself) = aim(toward, m.eye, size);
+                let (view, own) = out(&m, toward, fov, size);
                 let shot = Shot {
-                    w: size.0,
-                    h: size.1,
-                    look,
-                    zoom: zoom.unwrap_or(by_itself).clamp(1.0, 10.0),
+                    view,
+                    own,
                     words: Words::All,
+                    hints,
                 };
-                let (img, tags) = scene::eyes(&field, &m, &shot, &names);
-                let deg = bearing_of(shot.look.map_or(m.yaw, |l| l.0));
-                let near = shot.zoom * if shot.look.is_none() { m.near } else { 1.0 };
-                let wide = 2.0
-                    * ((scene::WIDE / 2.0).to_radians().tan() / near)
-                        .atan()
-                        .to_degrees();
-                let text = format!(
-                    "From {eyes}, looking {} ({deg:.0}), {wide:.0} degrees wide, {} x {} points. {}",
-                    point(deg),
-                    img.w,
-                    img.h,
-                    list(&tags, watching)
-                );
-                still(&img, text)
-            }
-            What::Around(m, (w, h)) => {
-                let (img, tags) = scene::around(&field, &m, w, h, &names);
-                let deg = bearing_of(m.yaw);
-                let text = format!(
-                    "All the way round from {eyes}, 360 degrees in {w} x {h} points: ahead is the middle ({} {deg:.0}), behind are both ends. {}",
-                    point(deg),
-                    list(&tags, watching)
-                );
+                let (img, tags) = scene::look(&field, &m, &shot, &names);
+                let way = |yaw: f32| {
+                    let deg = bearing_of(yaw);
+                    format!("{} ({deg:.0})", point(deg))
+                };
+                let (w, h) = (img.w, img.h);
+                let mut text = if view.fov > scene::HALF {
+                    format!(
+                        "All the way round from {eyes}, {w} x {h} points in two halves: above what is ahead, {} in the middle, below what is behind, {}; each 180 degrees wide.",
+                        way(view.yaw),
+                        way(view.yaw + std::f32::consts::PI)
+                    )
+                } else {
+                    format!(
+                        "From {eyes}, looking {}, {:.0} degrees wide, {w} x {h} points.",
+                        way(view.yaw),
+                        view.fov
+                    )
+                };
+                if tells && !tags.is_empty() {
+                    text += &format!(
+                        " Marked in it, by points from the left and from the top: {}.",
+                        list(&tags)
+                    );
+                }
+                if !brief {
+                    text += " (What you find in it you can point at: @412,230, or in percent @33%,42%. fight=@... takes on whoever is there, go=@... goes there, toward=@... looks closer.)";
+                }
                 still(&img, text)
             }
             What::Above {
@@ -1079,7 +1156,7 @@ mod tests {
         let a = m
             .picture(json!({"size": "small", "toward": format!("#{id}")}))
             .unwrap();
-        assert_eq!(size(&a), (640, 360));
+        assert_eq!(size(&a), (800, 450));
         assert!(a.text.starts_with("From your eyes, looking "), "{}", a.text);
         // Looked at, it is in the middle.
         let at = format!("#{id} ");
@@ -1094,13 +1171,18 @@ mod tests {
         let (x, y) = spot.split_once(',').unwrap();
         let y: String = y.chars().take_while(char::is_ascii_digit).collect();
         let (x, y): (i32, i32) = (x.parse().unwrap(), y.parse().unwrap());
-        assert!((x - 320).abs() < 40 && (y - 180).abs() < 60, "{}", a.text);
+        assert!((x - 400).abs() < 50 && (y - 225).abs() < 75, "{}", a.text);
         assert!(a.links[0].1.ends_with(".png"));
-        let a = m
-            .picture(json!({"size": "small", "view": "around"}))
-            .unwrap();
-        assert_eq!(size(&a), (1024, 288));
-        assert!(a.text.contains("360 degrees"), "{}", a.text);
+        for (fov, wide, about) in [
+            (360, (1024, 480), "All the way round"),
+            (200, (1024, 480), "All the way round"),
+            (120, (1024, 400), ", 120 degrees wide"),
+            (3, (800, 450), ", 10 degrees wide"),
+        ] {
+            let a = m.picture(json!({"size": "small", "fov": fov})).unwrap();
+            assert_eq!(size(&a), wide, "{fov}");
+            assert!(a.text.contains(about), "{}", a.text);
+        }
         let a = m
             .picture(json!({"size": "small", "view": "above", "toward": "B1", "radius": 30}))
             .unwrap();
@@ -1181,7 +1263,7 @@ mod tests {
         assert!(a.text.contains(&eyes), "{}", a.text);
         let up = m.p.w.people.values().find(|p| p.alive).unwrap().id;
         let a = m
-            .picture(json!({"size": "small", "of": format!("#{up}")}))
+            .picture(json!({"size": "small", "fov": 90, "of": format!("#{up}")}))
             .unwrap();
         let eyes = format!("From the eyes of #{up} ");
         assert!(a.text.starts_with(&eyes), "{}", a.text);

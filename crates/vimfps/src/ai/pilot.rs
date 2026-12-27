@@ -8,6 +8,7 @@ use super::body::{
     Aim, Hands, Walker, Way, hands, hip_range, keys, look_at, obstacles, throw_at, turn,
 };
 use super::field::{bearing, bearing_of, heading, point, yaw_of};
+use super::sight::{Point, Sight};
 use super::world::{Kind, Person, Sound, Stage, World};
 use vimfps_core::map::PickupKind;
 use vimfps_core::math::{Vec3, wrap_angle};
@@ -111,7 +112,10 @@ pub enum Move {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Look {
     At(ClientId),
+    /// Somebody who stands there, if anybody does.
     Point(Vec3),
+    /// Exactly there: what it has pointed at in a picture.
+    Spot(Vec3),
     Bearing(f32),
     /// Degrees to the right of where it looked.
     Turn(f32),
@@ -148,21 +152,12 @@ pub struct Step {
     pub act: Option<Act>,
 }
 
-/// A number written over somebody in a picture is good for so long (s): an
-/// AI takes its time. After one that was in none, it names nobody for a
-/// moment, so that looking is quicker than going through them all.
-const SHOWN: f64 = 30.0;
-const UNSURE: f64 = 3.0;
-
-/// What somebody it has not noticed is called in its pictures. It is made up
-/// for these: nobody can name them who has not looked.
-struct Mark {
-    number: u32,
-    id: ClientId,
-    /// When a picture had them last, and where.
-    at: f64,
-    pos: Vec3,
-}
+/// Whom it has seen lately, and its last picture, count for so long (s): an AI
+/// takes its time to think.
+const LATELY: f64 = 30.0;
+/// Pointing at nobody costs so much time (s), each time more: to look well is
+/// quicker than to try every point.
+const MISS: f64 = 2.0;
 
 /// Aimed at in place of a person: a spot.
 const SPOT: ClientId = ClientId::MAX;
@@ -181,10 +176,11 @@ pub struct Pilot {
     pub w: World,
     pub orders: Orders,
     pub hands: Hands,
-    marks: Vec<Mark>,
-    /// It names nobody by a number before then.
-    unsure: std::cell::Cell<f64>,
-    /// How it fought before it named somebody, and when it did.
+    /// The last picture it has been given, to point at something in it; and
+    /// when it has pointed at nobody.
+    pub sight: Option<Sight>,
+    misses: std::cell::RefCell<Vec<f64>>,
+    /// How it fought before it picked somebody out, and when it did.
     before: Fight,
     named_at: f64,
     /// What it is doing, in words.
@@ -241,8 +237,8 @@ impl Pilot {
             w,
             orders: Orders::default(),
             hands: hands(level),
-            marks: Vec::new(),
-            unsure: std::cell::Cell::new(f64::MIN),
+            sight: None,
+            misses: Default::default(),
             before: Fight::Free,
             named_at: f64::MIN,
             doing: String::new(),
@@ -347,8 +343,7 @@ impl Pilot {
         self.name();
     }
 
-    /// Whom its orders and steps are about, it knows of wherever it sees
-    /// them.
+    /// Whom its orders and steps are about it knows of wherever it sees them.
     fn name(&mut self) {
         let fight = match self.orders.fight {
             Fight::Only(id) => Some(id),
@@ -365,111 +360,92 @@ impl Pilot {
         let named: Vec<ClientId> = [fight, go, step].into_iter().flatten().collect();
         for id in &named {
             if !self.w.named.contains(id) {
-                let shown = self.marks.iter().find(|m| m.id == *id);
-                self.w.meet(*id, shown.map(|m| (m.at, m.pos)));
+                let s = self.sight.as_ref();
+                let shown = s.and_then(|s| Some((s.taken, s.whereabouts(*id)?)));
+                self.w.meet(*id, shown);
             }
         }
         self.w.named = named;
     }
 
-    /// Before a picture: everybody in sight whom it has not noticed gets a
-    /// number to be named by.
-    pub fn number(&mut self) {
-        if self.w.sees_all() || self.w.me.watching {
-            return;
-        }
-        let here = self.w.here();
-        let mut far: Vec<(f32, ClientId)> = self
-            .w
-            .people
-            .values()
-            .filter(|p| p.alive && p.visible && !p.seen)
-            .map(|p| (self.w.whereabouts(p).distance(here), p.id))
-            .collect();
-        far.sort_by(|a, b| a.0.total_cmp(&b.0));
-        for (_, id) in far.into_iter().take(40) {
-            let (at, pos) = (self.w.now, self.w.whereabouts(&self.w.people[&id]));
-            if let Some(m) = self.marks.iter_mut().find(|m| m.id == id) {
-                (m.at, m.pos) = (at, pos);
-                continue;
-            }
-            // (Digits that are not easily taken for one another, and not a
-            // number somebody has.)
-            const DIGITS: [u32; 6] = [2, 3, 4, 6, 7, 9];
-            for n in 0..200 {
-                let digits = if n < 100 { 3 } else { 4 };
-                let number = (0..digits).fold(0, |v, _| v * 10 + DIGITS[self.rng.below(6)]);
-                if !self.w.people.contains_key(&number)
-                    && number != self.w.id
-                    && self.marks.iter().all(|m| m.number != number)
-                {
-                    self.marks.push(Mark {
-                        number,
-                        id,
-                        at,
-                        pos,
-                    });
-                    break;
-                }
-            }
-        }
-    }
-
-    /// What somebody it has not noticed is called in a picture (0: nothing).
-    pub fn mark_of(&self, id: ClientId) -> u32 {
-        self.marks
-            .iter()
-            .find(|m| m.id == id)
-            .map_or(0, |m| m.number)
-    }
-
-    /// Whom it may mean by a number, to fight, follow or look at them: those
-    /// it has noticed lately, and those it has found in a picture.
-    pub fn named(&self, n: u32) -> Result<ClientId, String> {
+    /// Whom it means by a number, to fight, follow or look at them: those it
+    /// has been told of lately, or has picked out.
+    pub fn named(&self, id: ClientId) -> Result<ClientId, String> {
         let w = &self.w;
-        let lately = |t: Option<f64>| t.is_some_and(|t| w.now - t < SHOWN);
-        let there = w.people.get(&n);
-        let none = || Err(format!("there is no player #{n} here"));
-        if w.sees_all() || w.me.watching {
-            return there.map_or_else(none, |p| Ok(p.id));
+        let there = w.people.get(&id);
+        let known = |p: &Person| {
+            w.sees_all()
+                || w.me.watching
+                || w.named.contains(&id)
+                || p.last_seen.is_some_and(|t| w.now - t < LATELY)
+        };
+        match there {
+            None => Err(format!("there is no player #{id} here")),
+            Some(p) if known(p) => Ok(id),
+            Some(_) => Err(format!(
+                "you do not know where #{id} is: hints reach {:.0} m on this host. Farther off, find people in a picture, and point at them there (fight=@412,230)",
+                w.range
+            )),
         }
-        if there.is_some_and(|p| w.named.contains(&n) || lately(p.last_seen)) {
-            return Ok(n);
-        }
-        if there.is_some() {
-            return Err(format!(
-                "you have not noticed #{n}, so you do not know where they are. Farther off you name people by the number of three digits written over them in a picture (view=around)"
-            ));
-        }
-        if w.now < self.unsure.get() {
-            return Err(format!(
-                "#{n}: a moment ago you gave a number that was in none of your pictures. Look at the latest one, and try again in a few seconds"
-            ));
-        }
-        if let Some(m) = self.marks.iter().find(|m| m.number == n) {
-            return Ok(m.id);
-        }
-        self.unsure.set(w.now + UNSURE);
-        Err(format!(
-            "none of your pictures of the last {SHOWN:.0} s has a #{n}: look again at the numbers over the red marks"
-        ))
     }
 
-    /// Where it does not notice everybody: once whom it named is down, or
-    /// gone for a while, it fights as it did before.
-    fn let_go(&mut self) {
+    /// Whom it points at in its last picture.
+    pub fn pointed(&self, at: Point) -> Result<ClientId, String> {
         let now = self.w.now;
-        let named = std::mem::take(&mut self.w.named);
-        self.marks.retain_mut(|m| {
-            if named.contains(&m.id) {
-                m.at = now;
+        let sight = self.last_sight()?;
+        let mut misses = self.misses.borrow_mut();
+        misses.retain(|t| now - t < LATELY);
+        // (Every try sooner than it may is no try.)
+        if let Some(last) = misses.last() {
+            let wait = last + MISS * misses.len() as f64 - now;
+            if wait > 0.0 {
+                return Err(format!(
+                    "a moment ago you pointed at nobody: in {wait:.0} s you can point at somebody again. Look well meanwhile (toward=@... fov=20 shows it nearer)"
+                ));
             }
-            now - m.at < SHOWN && self.w.people.get(&m.id).is_some_and(|p| p.alive)
-        });
-        self.w.named = named;
+        }
+        if let Some(id) = sight.who(at)? {
+            let alive = self.w.people.get(&id).is_some_and(|p| p.alive);
+            return if alive {
+                Ok(id)
+            } else {
+                Err(format!("whoever was at {at} is down by now"))
+            };
+        }
+        misses.push(now);
+        Err(format!("there is nobody at {at} in your last picture"))
+    }
+
+    /// What is at a point of its last picture: to go there.
+    pub fn spotted(&self, at: Point) -> Result<Vec3, String> {
+        self.last_sight()?.place(&self.w.field, at)
+    }
+
+    /// The same, to look or to aim there.
+    pub fn seen_at(&self, at: Point) -> Result<Vec3, String> {
+        self.last_sight()?.there(&self.w.field, at)
+    }
+
+    fn last_sight(&self) -> Result<&Sight, String> {
+        let Some(s) = &self.sight else {
+            return Err("you have no picture yet to point at: picture gives you one".into());
+        };
+        let old = self.w.now - s.taken;
+        if old > LATELY {
+            return Err(format!(
+                "your last picture is {old:.0} s old: take a new one to point at"
+            ));
+        }
+        Ok(s)
+    }
+
+    /// Where there are not hints of everybody: once whom it picked out is
+    /// down, or gone for a while, it fights as it did before.
+    fn let_go(&mut self) {
         let Fight::Only(id) = self.orders.fight else {
             return;
         };
+        let now = self.w.now;
         let lately = |t: f64| now - t < 12.0;
         let there =
             |p: &Person| p.alive && (lately(self.named_at) || p.last_seen.is_some_and(lately));
@@ -478,9 +454,9 @@ impl Pilot {
         }
         self.orders.fight = self.before;
         let next = match self.before {
-            Fight::Free if self.w.range > 0.0 => "you fight whom you notice, as before",
+            Fight::Free if self.w.range > 0.0 => "you fight whoever comes near, as before",
             Fight::Return if self.w.range > 0.0 => "you only shoot back, as before",
-            _ => "you fight nobody until you name the next one",
+            _ => "you fight nobody until you point at the next one",
         };
         self.w
             .tell(Kind::Clear, format!("#{id} is down or gone: {next}"));
@@ -588,7 +564,7 @@ impl Pilot {
             return;
         }
         self.tend();
-        // Shot at by somebody it has not noticed: out of their sight. Who
+        // Shot at by somebody it does not know of: out of their sight. Who
         // that is, its player has to find out.
         if !matches!(self.orders.style, Style::Push | Style::Stand)
             && self.w.struck.is_some_and(|(t, _)| self.w.now - t < 3.0)
@@ -638,8 +614,8 @@ impl Pilot {
 
     /// Whether the orders let it shoot at someone.
     fn may_shoot(&self, p: &Person) -> bool {
-        // (Whom it has named it takes on besides those who come near, where
-        // it does not notice everybody.)
+        // (Whom it has picked out it takes on besides those who come near,
+        // where there are not hints of everybody.)
         let too = matches!(self.orders.fight, Fight::Only(_)) && !self.w.sees_all();
         self.lets(self.orders.fight, p) || (too && self.lets(self.before, p))
     }
@@ -662,7 +638,7 @@ impl Pilot {
         wrap_angle(yaw - p.yaw).abs() < 0.35
     }
 
-    /// How far off someone in sight is, whether it has noticed them or not.
+    /// How far off someone in sight is.
     pub fn how_far(&self, id: ClientId) -> Option<f32> {
         let p = self.w.people.get(&id).filter(|p| p.visible)?;
         Some(self.w.whereabouts(p).distance(self.w.here()))
@@ -959,8 +935,8 @@ impl Pilot {
                 at + Vec3::new(0.0, up, 0.0)
             })
             .collect();
-        // Whoever hit it from farther off than it notices people is over
-        // there somewhere.
+        // Whoever hit it from farther off than there are hints is over there
+        // somewhere.
         if let Some((t, way)) = self.w.struck
             && now - t <= within
         {
@@ -2045,6 +2021,7 @@ impl Pilot {
                 let to = *p + Vec3::new(0.0, 1.3, 0.0);
                 on = self.look_to(to, quick);
             }
+            Some(Look::Spot(p)) => on = self.look_to(*p, quick),
             Some(Look::Bearing(deg)) => {
                 self.yaw = turn(self.yaw, yaw_of(*deg), quick);
                 on = wrap_angle(yaw_of(*deg) - self.yaw).abs() < 0.01;
@@ -2157,6 +2134,7 @@ impl Pilot {
         let spot = |p: Vec3| look_at(eye, p + Vec3::new(0.0, 1.3, 0.0));
         let (yaw, pitch) = match &s.look {
             Some(Look::Point(p)) => spot(*p),
+            Some(Look::Spot(p)) => look_at(eye, *p),
             Some(Look::Bearing(deg)) => (yaw_of(*deg), self.step_pitch),
             Some(Look::Turn(deg)) => (self.step_yaw - deg.to_radians(), self.step_pitch),
             Some(Look::At(id)) => match self.w.people.get(id) {
@@ -2208,7 +2186,7 @@ impl Pilot {
                             p.last_at
                         }
                     }),
-                    Some(Look::Point(p)) => Some(*p),
+                    Some(Look::Point(p) | Look::Spot(p)) => Some(*p),
                     _ => None,
                 };
                 let eye = self.w.eye();

@@ -267,8 +267,9 @@ impl Pilot {
         Some(s)
     }
 
-    /// The situation as text. `full`: also what lies around.
-    pub fn text(&self, news: &[News], full: bool) -> String {
+    /// The situation as text. `full`: also what lies around. Without `words`:
+    /// not a word of who and what is where, which is for a picture to show.
+    pub fn text(&self, news: &[News], full: bool, words: bool) -> String {
         let w = &self.w;
         let mut s = String::new();
         let score = {
@@ -320,7 +321,7 @@ impl Pilot {
                     s,
                     "WATCHING{out}, {} left. {}",
                     clock(w.left),
-                    self.watch_text()
+                    self.watch_text(words)
                 );
             }
             Stage::Live if !w.me.alive => {
@@ -331,19 +332,24 @@ impl Pilot {
                     w.me.respawn
                 );
             }
-            Stage::Live => self.live_text(&mut s, &score, full),
+            Stage::Live => self.live_text(&mut s, &score, full, words),
         }
         if !news.is_empty() {
             let from = news.first().map_or(0.0, |n| w.now - n.at);
             let _ = writeln!(s, "NEWS of the last {from:.0} s (seconds ago)");
             for n in brief(news, 14) {
-                let _ = writeln!(s, "  -{:.1} {}", w.now - n.at, n.text);
+                let text = if words {
+                    n.text.clone()
+                } else {
+                    seen_not_said(n)
+                };
+                let _ = writeln!(s, "  -{:.1} {text}", w.now - n.at);
             }
         }
         s
     }
 
-    fn live_text(&self, s: &mut String, score: &str, full: bool) {
+    fn live_text(&self, s: &mut String, score: &str, full: bool, words: bool) {
         let w = &self.w;
         let me = &w.me;
         let here = w.here();
@@ -406,23 +412,36 @@ impl Pilot {
         if let Some(r) = self.ring_text() {
             let _ = writeln!(s, "RING {r}");
         }
+        if !words {
+            if !w.sees_all() && w.range > 0.0 {
+                let _ = writeln!(
+                    s,
+                    "HINTS reach {:.0} m: whoever is nearer is marked",
+                    w.range
+                );
+            }
+            let _ = writeln!(s, "ORDERS {}", self.orders_text());
+            let _ = writeln!(s, "DOING {}", without_metres(&self.doing));
+            return;
+        }
         let views = self.views();
-        if views.is_empty() {
-            let _ = writeln!(s, "IN SIGHT nobody");
+        let within = if w.sees_all() {
+            String::new()
+        } else if w.range > 0.0 {
+            format!("within {:.0} m: ", w.range)
         } else {
-            let _ = writeln!(s, "IN SIGHT {}", views.len());
+            "of those you picked out: ".into()
+        };
+        if views.is_empty() {
+            let _ = writeln!(s, "IN SIGHT {within}nobody");
+        } else {
+            let _ = writeln!(s, "IN SIGHT {within}{}", views.len());
             for v in views.iter().take(10) {
                 let _ = writeln!(s, "  {}", v.text());
             }
             if views.len() > 10 {
                 let _ = writeln!(s, "  and {} more, farther away", views.len() - 10);
             }
-        }
-        if w.strangers() {
-            let _ = writeln!(
-                s,
-                "FARTHER OFF somebody is in sight whom you have not noticed. Find the red marks in the picture (view=around), and name one by the number over it"
-            );
         }
         let gone = self.memories();
         if !gone.is_empty() {
@@ -513,7 +532,7 @@ impl Pilot {
     }
 
     /// Everyone on the field, for a spectator.
-    fn watch_text(&self) -> String {
+    fn watch_text(&self, words: bool) -> String {
         let mut v: Vec<&Person> = self.w.people.values().filter(|p| !p.spectator).collect();
         v.sort_by(|a, b| b.kills.cmp(&a.kills).then(a.deaths.cmp(&b.deaths)));
         let list: Vec<String> = v
@@ -526,7 +545,7 @@ impl Pilot {
                 let gun = p.gun.map_or("", |g| g.stats().name);
                 // (Where the players are to look for each other, those who
                 // watch are not told either: the pictures show it.)
-                let at = if self.w.sees_all() {
+                let at = if self.w.sees_all() && words {
                     format!(" at {}", xy(self.w.whereabouts(p)))
                 } else {
                     String::new()
@@ -659,8 +678,7 @@ impl Pilot {
                 "inside_by": r1(r.r - (here.x - r.x).hypot(here.z - r.z)),
             })),
             "in_sight": people, "out_of_sight": gone, "heard": heard,
-            "notices_within": (!w.sees_all()).then_some(w.range),
-            "farther_off": w.strangers(),
+            "hints_within": (!w.sees_all()).then_some(w.range),
             "grenades": w.grenades.iter().map(|g| {
                 let at = Vec3::new(g.x, g.y, g.z);
                 json!({"pos": pos(at), "distance": r1((at - here).length()), "bearing": r1(bearing(at - here))})
@@ -876,6 +894,44 @@ impl View<'_> {
     }
 }
 
+/// Takes the distances out of a sentence: "aiming at #7, 31 m".
+fn without_metres(s: &str) -> String {
+    let words: Vec<&str> = s.split(' ').collect();
+    let number = |w: &str| !w.is_empty() && w.chars().all(|c| c.is_ascii_digit() || c == '.');
+    let mut out: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let unit = words
+            .get(i + 1)
+            .map(|w| w.trim_end_matches([',', ';', '.']));
+        if number(words[i]) && unit == Some("m") {
+            i += 2;
+        } else {
+            out.push(words[i]);
+            i += 1;
+        }
+    }
+    let s = out.join(" ");
+    let s = s.trim_end_matches([',', ' ']);
+    s.strip_suffix(" at").unwrap_or(s).to_string()
+}
+
+/// A piece of news for those who are to see for themselves who is where.
+fn seen_not_said(n: &News) -> String {
+    match n.kind {
+        Kind::Enemy => {
+            let who = n.text.split(" came into sight").next().unwrap_or("");
+            format!("{who} came near")
+        }
+        Kind::Hurt | Kind::Hit => {
+            let what = n.text.split(", from ").next().unwrap_or("");
+            without_metres(what)
+        }
+        // (What players say is theirs, and what is over is no hint.)
+        _ => n.text.clone(),
+    }
+}
+
 /// The news worth reading, when there is a lot: others' business goes first.
 fn brief(news: &[News], most: usize) -> Vec<&News> {
     let mut keep: Vec<&News> = news.iter().collect();
@@ -984,16 +1040,16 @@ pub fn rules_text(p: &Pilot) -> String {
             sp.ring_radii, sp.ring_dps
         );
     }
-    let (from, notice) = if w.sees_all() {
+    let (from, more) = if w.sees_all() {
         ("with their place, as on the map".to_string(), "")
     } else {
         let far = w.range;
         let near = format!("from which way; from where only within {far:.0} m");
-        (near, "; whom of them you notice, the host says (below)")
+        (near, "; how far off there are hints of it, see below")
     };
     let _ = writeln!(
         s,
-        "HEARING shots anywhere on the field ({from}), running steps within {STEPS} m. SIGHT {} m in a clear line, all round{notice}.",
+        "HEARING shots anywhere on the field ({from}), running steps within {STEPS} m. SIGHT {} m in a clear line, all round{more}.",
         super::world::SIGHT
     );
     s.push_str(COORDS);

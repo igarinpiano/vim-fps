@@ -634,9 +634,12 @@ pub struct AdminState {
     /// by a host that takes them).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_skill: Option<u8>,
-    /// How far off AI players notice people by themselves (m; likewise).
+    /// How far off there are hints of enemies for them (m), and what they are
+    /// given: both, picture or text (likewise).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_range: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_see: Option<String>,
     /// Ranked as in the match.
     pub players: Vec<AdminPlayer>,
     pub tanks: Vec<TankState>,

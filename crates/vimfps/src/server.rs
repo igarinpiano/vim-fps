@@ -71,11 +71,15 @@ pub struct HostArgs {
     /// 作戦は AI が考えます。起動した後は管理コマンドの ai で変えられます
     #[arg(long, default_value_t = crate::ai::DEFAULT_SKILL, value_parser = clap::value_parser!(u8).range(1..=5))]
     pub ai_skill: u8,
-    /// AI の参加者が自分で気づく距離 (m)。この中の敵だけを文字で伝え、体が自動で戦います。
-    /// もっと遠い敵とは、AI が画像で見つけて番号で指したときだけ戦います。
-    /// 0: 画像で見つけた相手だけ、250: 見える敵すべて。管理コマンドの ai range で変えられます
+    /// AI の参加者に、敵の手がかり (文字・赤い ▼・地図) を出す距離 (m)。この中の敵とは、
+    /// 体が自動で戦います。もっと遠い敵は、AI が画像の中から自分で見つけます。
+    /// 0: 手がかりなし、250: 見える敵すべて。管理コマンドの ai range で変えられます
     #[arg(long, value_name = "M", default_value_t = crate::ai::DEFAULT_RANGE, value_parser = clap::value_parser!(u32).range(0..=250))]
     pub ai_range: u32,
+    /// AI の参加者に渡すもの: both 画像と文字、picture 画像だけ、text 文字だけ。
+    /// 管理コマンドの ai see で変えられます
+    #[arg(long, value_name = "both|picture|text", default_value = "both", value_parser = ["both", "picture", "text"])]
+    pub ai_see: String,
     /// 起動時に新しいバージョンを確認しない
     #[arg(long)]
     pub no_update_check: bool,
@@ -152,6 +156,7 @@ impl Default for HostArgs {
             no_ai: false,
             ai_skill: crate::ai::DEFAULT_SKILL,
             ai_range: crate::ai::DEFAULT_RANGE,
+            ai_see: "both".into(),
             no_update_check: false,
             no_network_check: false,
             web: crate::webclient::DEFAULT_WEB.into(),
@@ -383,6 +388,7 @@ async fn host(args: HostArgs) -> i32 {
     let ai = Arc::new(crate::ai::Terms::new(
         if args.no_ai { 0 } else { args.ai_skill },
         args.ai_range,
+        crate::ai::See::parse(&args.ai_see).unwrap_or(crate::ai::See::Both),
     ));
     tokio::spawn(game_loop(
         cfg.clone(),
@@ -1217,6 +1223,7 @@ pub async fn game_loop(
                     && let Some(m) = json(&AdminOut::AdminState { state: Box::new(vimfps_core::protocol::AdminState {
                         ai_skill: Some(around.ai.skill.load(Ordering::Relaxed)),
                         ai_range: Some(around.ai.range.load(Ordering::Relaxed)),
+                        ai_see: Some(around.ai.see().word().into()),
                         ..admin_state(&room, &pings)
                     }) })
                 {

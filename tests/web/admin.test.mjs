@@ -204,12 +204,13 @@ test('what an AI is told to join', () => {
   assert.doesNotMatch(secret, /pw=/);
 });
 
-test('ai: on, off, how good its hands are, or how far off it notices people', () => {
+test('ai: on, off, how good its hands are, how far off there are hints, and what it is given', () => {
   const words = (line) => candidates(line).cands.map(([w]) => w);
-  assert.deepEqual(words('ai '), ['on', 'off', '1', '2', '3', '4', '5', 'range']);
+  assert.deepEqual(words('ai '), ['on', 'off', '1', '2', '3', '4', '5', 'range', 'see']);
   assert.deepEqual(words('ai r'), ['range']);
-  assert.deepEqual(words('ai range '), ['0', '15', '25', '50', '250']);
-  assert.deepEqual(candidates('ai range 2'), { head: 'ai range ', cands: [['25', '近くの敵だけ (初期値)'], ['250', '見える敵すべて']] });
+  assert.deepEqual(words('ai range '), ['0', '10', '25', '50', '250']);
+  assert.deepEqual(candidates('ai range 2'), { head: 'ai range ', cands: [['25', '近くの敵'], ['250', '見える敵すべて']] });
+  assert.deepEqual(candidates('ai see p'), { head: 'ai see ', cands: [['picture', '画像のみ']] });
   assert.equal(candidates('ai range 2 '), null);
   assert.deepEqual(words('ai o'), ['on', 'off']);
   assert.ok(HOST_COMMANDS.some(([c]) => c === 'ai'));

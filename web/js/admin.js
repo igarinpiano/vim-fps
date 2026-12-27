@@ -16,7 +16,7 @@ import { OPTIONS } from './settings.js';
 import { THEMES, DEFAULT_THEME, findTheme } from './themes.js';
 import { VERSION } from './version.js';
 import { SHARED, candidates, fullName, inviteAi, optionOf } from './admincmd.js';
-import { rows, paintChips } from './adminform.js';
+import { Row, rows, paintChips } from './adminform.js';
 import { letter, meantKey } from './adminkeys.js';
 import { $, S, SKILLS, own, keep, bots, byName, clamp, emit, esc, fmtTime, gunName, hpClass, label, nameOf, on, person, phase, pingClass, players, setText, urlPieces, waiting, watchers } from './adminstate.js';
 import { CAM, MAP, birdsEye, layoutTiles, setCam, startWatch, takeMap, toggleSolo, updateTiles, watchKey, watchMessage, watchState, watchTitle, wearTheme } from './adminwatch.js';
@@ -243,10 +243,9 @@ function renderAll() {
   if (!S.state) return;
   renderMatch();
   for (const r of made) r.render();
-  // (An older host takes no AI players, or does not say how far off they
-  // notice people.)
+  // (An older host takes no AI players, or knows no terms for them.)
   for (const el of document.querySelectorAll('[data-row="ai"], #join-ai')) el.hidden = el.id ? !aiSkill() : aiSkill() == null;
-  for (const el of document.querySelectorAll('[data-row="airange"]')) el.hidden = aiRange() == null;
+  for (const el of document.querySelectorAll('[data-row="aimore"]')) el.hidden = aiRange() == null;
   renderCaptions();
   renderPeople();
   renderHints();
@@ -311,6 +310,7 @@ const setup = () => ({
   order: order(),
   ai: aiSkill(),
   airange: aiRange(),
+  aisee: aiSee(),
 });
 
 function putBack(names, all) {
@@ -323,6 +323,7 @@ function putBack(names, all) {
     else if (kind === 'auto') putAuto(all[name]);
     else if (kind === 'ai') putAi(all[name]);
     else if (kind === 'airange') putAiRange(all[name]);
+    else if (kind === 'aisee') putAiSee(all[name]);
     else putOrder(all[name]);
   }
   if (Object.keys(rules).length) putRules(rules);
@@ -415,13 +416,21 @@ function putAi(v) {
   soon('ai', () => command(`ai ${aiSkill() || 'off'}`, { quiet: true, of: ['ai'] }));
 }
 
-/// How far off they notice people by themselves (m). Null: likewise.
+/// How far off there are hints of enemies for them (m), and what they are
+/// given: both, picture or text. Null: likewise.
 const aiRange = () => current('airange', S.state && S.state.ai_range != null ? S.state.ai_range : null);
+const aiSee = () => current('aisee', (S.state && S.state.ai_see) || null);
 
 function putAiRange(v) {
   if (v == null) return;
   expect('airange', v);
   soon('airange', () => command(`ai range ${aiRange()}`, { quiet: true, of: ['airange'] }));
+}
+
+function putAiSee(v) {
+  if (v == null) return;
+  expect('aisee', v);
+  soon('aisee', () => command(`ai see ${aiSee()}`, { quiet: true, of: ['aisee'] }));
 }
 
 // What everyone's screen has from the host: words of :set (settings.js).
@@ -464,9 +473,6 @@ const rulesDefs = [
 ];
 
 const ORDERS = [['strong', '強い順'], ['weak', '弱い順'], ['random', 'ばらばら']];
-/// As far as anybody is seen: an AI notices everyone (ai::ALL_IN_SIGHT).
-const AI_FAR = 250;
-
 const botDefs = [
   // Strongest first, as the numbers are usually thought of.
   ...[5, 4, 3, 2, 1].map((level) => ({ id: `bot${level}`, label: SKILLS[level - 1], kind: 'number', unit: '体', min: 0, max: 500, get: () => mix()[level - 1], set: (n) => setSkill(level, n) })),
@@ -497,21 +503,52 @@ const botDefs = [
     },
   },
   {
+    id: 'aimore',
+    label: 'AI の詳細設定',
+    title: 'AI の参加者に、敵の手がかりを何メートルまで出すか。画像とテキストのどちらを渡すか',
+    kind: 'button',
+    text: () => '開く…',
+    run: () => openAiTerms(),
+  },
+];
+
+/// As far as anybody is seen: there are hints of everyone (ai::ALL_IN_SIGHT).
+/// And what goes unless the host says otherwise (ai::DEFAULT_RANGE).
+const AI_FAR = 250;
+const AI_USUAL = 10;
+const AI_SEE = [['both', '両方'], ['picture', '画像のみ'], ['text', 'テキストのみ']];
+
+/// What is not for every day: in a window of its own (openAiTerms). `about`:
+/// what it does, written under it.
+const aiDefs = [
+  {
     id: 'airange',
-    label: 'AI が気づく距離',
-    title: `AI の参加者が、自分で敵に気づく距離。この中の敵は文字で伝わり、体が自動で戦います。もっと遠い敵は、AI が画像で見つけて番号で指したときだけ戦います。0: 画像で見つけた相手だけ、${AI_FAR}: 見える敵すべて`,
+    label: '手がかりの距離',
     kind: 'number',
     unit: 'm',
     min: 0,
     max: AI_FAR,
-    by: 5,
     get: () => aiRange() ?? AI_FAR,
     set: (v) => {
       const was = aiRange();
-      const text = v >= AI_FAR ? 'AI は、見える敵すべてに気づきます' : v ? `AI は、${v} m までの敵に気づきます。もっと遠い敵は画像で探します` : 'AI は、画像で見つけた相手とだけ戦います';
+      const text = v >= AI_FAR ? 'AI に、見える敵すべての手がかりを出します' : v ? `AI には、${v} m までの敵の手がかりを出します` : 'AI に、敵の手がかりを出しません';
       putAiRange(v);
       remember('airange', text, () => putAiRange(v), () => putAiRange(was));
     },
+    about: () => `この距離の中の敵だけ、AI に教えます (文字・赤い ▼・地図)。体も自動で戦います。もっと遠い敵は、AI が画像の中から自分で見つけます。\n短いほど、AI の実力が順位に出ます。初期値は ${AI_USUAL} m。${AI_FAR} m で、見える敵すべてを教えます。`,
+  },
+  {
+    id: 'aisee',
+    label: 'AI に渡すもの',
+    kind: 'choice',
+    options: AI_SEE,
+    get: () => aiSee() || 'both',
+    set: (v) => {
+      const was = aiSee();
+      putAiSee(v);
+      remember('aisee', `AI に渡すもの: ${AI_SEE.find(([o]) => o === v)[1]}`, () => putAiSee(v), () => putAiSee(was));
+    },
+    about: () => '試合のようすを、画像で渡すか、テキストで渡すか。禁止したほうを AI が頼むと、そのことを答えます。\n見る力を比べるなら、画像のみ。',
   },
 ];
 
@@ -628,8 +665,9 @@ const matchDefs = [
   },
 ];
 
-/// Every row of the page.
+/// Every row of the page, and those in the window for the AI players' terms.
 let made = [];
+let aiRows = [];
 
 function makeRows() {
   made = [
@@ -638,6 +676,8 @@ function makeRows() {
     ...rows($('look-rows'), lookDefs),
     ...rows($('match-rows'), matchDefs),
   ];
+  aiRows = aiDefs.map((d) => new Row(d));
+  made.push(...aiRows);
 }
 
 /// The words over the groups.
@@ -1154,6 +1194,39 @@ function dialog({ title, text = '', body = null, buttons, esc: leave = '', cls =
   (seen(all[0].btn) ? all[0].btn : el).focus();
 }
 
+/// The terms for AI players: rows as on the page, worked by the same keys.
+function openAiTerms() {
+  if (aiRange() == null) return note('このホストの版では、AI の詳細は決められません (vimfps update で更新できます)');
+  const box = document.createElement('div');
+  box.className = 'settings';
+  for (const r of aiRows) {
+    const p = document.createElement('p');
+    p.className = 'aside';
+    p.textContent = r.def.about();
+    box.append(r.el, p);
+  }
+  dialog({ title: 'AI の詳細設定', body: box, buttons: [{ label: '閉じる', key: 'Escape' }] });
+  const els = aiRows.map((r) => r.el);
+  const close = $('dialog-btns').querySelector('button');
+  // (NORMAL, and INSERT where a number is typed.)
+  over.mode = '';
+  showMode();
+  over.keys = (k, n, given) => {
+    const at = els.indexOf(document.activeElement);
+    const row = at < 0 ? null : aiRows[at];
+    if (k === 'Escape' || k === 'q') return closeOver();
+    if (k === 'u') return undo();
+    if (k === 'j' || k === 'ArrowDown') return (els[at < 0 ? els.length : at + n] || close).focus();
+    if (k === 'k' || k === 'ArrowUp') return els[at < 0 ? els.length - 1 : Math.max(0, at - n)].focus();
+    if (!row) return k === 'Enter' ? closeOver() : undefined;
+    const by = { h: -1, l: 1, H: -5, L: 5, '-': -1, '+': 1, ArrowLeft: -1, ArrowRight: 1 }[k];
+    if (by) row.step(by * n);
+    else if (k === 'Enter' || k === ' ' || k === 'c') row.enter(given);
+    return undefined;
+  };
+  return els[0].focus();
+}
+
 /// Text to read, as it comes from the host.
 function tell(title, text) {
   const pre = document.createElement('pre');
@@ -1396,7 +1469,7 @@ const typing = () => {
 const CAM_KEYS = { k: 'fwd', j: 'back', h: 'turnl', l: 'turnr', H: 'left', L: 'right', K: 'up', J: 'down', u: 'tiltu', d: 'tiltd', ArrowUp: 'fwd', ArrowDown: 'back', ArrowLeft: 'turnl', ArrowRight: 'turnr' };
 let camera = false;
 
-const mode = () => (over ? over.mode : !$('cmd').hidden ? 'COMMAND' : camera ? 'CAMERA' : typing() ? 'INSERT' : 'NORMAL');
+const mode = () => (over && over.mode ? over.mode : !$('cmd').hidden ? 'COMMAND' : camera ? 'CAMERA' : typing() ? 'INSERT' : 'NORMAL');
 
 function showMode() {
   const m = mode();
@@ -1719,17 +1792,17 @@ document.addEventListener('keydown', (e) => {
   if ($('desk').hidden || e.isComposing) return;
   const k = meantKey(e, !!e.getModifierState && e.getModifierState('CapsLock'));
   if (over) {
-    if (k === 'Tab' || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (k === 'Tab' || e.ctrlKey || e.metaKey || e.altKey || typing()) return;
     // A button that has the focus is pressed by the browser.
     if ((k === 'Enter' || k === ' ') && document.activeElement.closest('#dialog button')) return;
     if (/^[0-9]$/.test(k)) {
       count = `${count}${k}`.slice(-3);
       return;
     }
-    const n = Math.max(1, Number(count) || 1);
+    const given = Number(count) || 0;
     count = '';
     e.preventDefault();
-    over.keys(k, n);
+    over.keys(k, Math.max(1, given), given);
     return;
   }
   if (!$('cmd').hidden) return;
@@ -1931,6 +2004,8 @@ function runCommand(text) {
       return ['', 'auto', 'off'].includes(arg) ? setCam(arg || 'auto') : note(':cam auto か free か off です', true);
     case 'full':
       return setMax(!S.max);
+    case 'detail':
+      return openAiTerms();
     case 'undo':
       return undo();
     case 'redo':

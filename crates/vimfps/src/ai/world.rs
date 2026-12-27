@@ -30,11 +30,6 @@ pub const HEARD: f64 = 8.0;
 /// sight all the time.
 const NEW_AGAIN: f64 = 4.0;
 const NEW_NEAR: f32 = 100.0;
-/// Somebody not noticed is worth a look when nearer than this (m), or so
-/// little farther off than one notices people: hardly anybody takes on
-/// anybody beyond.
-const STRANGERS: f32 = 120.0;
-const BEYOND: f32 = 40.0;
 /// News kept for the next report.
 const NEWS: usize = 80;
 
@@ -109,11 +104,10 @@ pub struct Person {
     pub tank: Option<u32>,
     /// Told only to those watching.
     pub hp: Option<f32>,
-    /// In a clear line of sight now, noticed or not: a picture shows it.
+    /// In a clear line of sight now, however far off: a picture shows it.
     pub visible: bool,
-    last_visible: Option<f64>,
-    /// In sight now (its head or its body) and noticed (see `World::range`),
-    /// and only the head of it.
+    /// In sight now (its head or its body), and near enough to be told of (see
+    /// `World::range`) or picked out; and only the head of it.
     pub seen: bool,
     pub head_only: bool,
     /// When it came into sight, and was last in sight.
@@ -129,10 +123,8 @@ pub struct Person {
     pub fired_at: f64,
     /// (For someone never met.)
     fresh: bool,
-    /// That it came into sight has been told; and that somebody did, who was
-    /// too far off to be noticed.
+    /// That it came into sight has been told.
     told: bool,
-    told_far: bool,
 }
 
 impl Person {
@@ -158,7 +150,6 @@ impl Person {
             tank: None,
             hp: None,
             visible: false,
-            last_visible: None,
             seen: false,
             head_only: false,
             since: 0.0,
@@ -170,7 +161,6 @@ impl Person {
             fired_at: f64::MIN,
             fresh: true,
             told: false,
-            told_far: false,
         }
     }
 
@@ -274,9 +264,7 @@ pub struct News {
     pub text: String,
     /// Hits in quick succession are one piece of news: whose, how many, how
     /// much altogether, and whether the head was hit.
-    hits: Option<(ClientId, u32, f32, bool)>,
-    /// Somebody to be found in a picture: worth a look at once.
-    pub far: bool,
+    pub hits: Option<(ClientId, u32, f32, bool)>,
 }
 
 /// Someone went down.
@@ -299,13 +287,14 @@ pub struct World {
     pub specs: Specs,
     /// It came only to watch.
     pub spectator: bool,
-    /// How far off it notices people by itself (m), which is the host's to
-    /// say. Farther off it knows only of whom it has named: who they are and
-    /// where is for its pictures to show.
+    /// How far off there are hints (m), which is the host's to say, the same
+    /// for every AI player: whoever is nearer it is told of, in words, by marks
+    /// in its pictures and on its maps, and its body fights them by itself.
+    /// Farther off there are none: people are there to be seen in its
+    /// pictures, and it knows only of whom it has picked out itself.
     pub range: f32,
     pub named: Vec<ClientId>,
-    far_at: f64,
-    /// When somebody it has not noticed hit it last, and from which way.
+    /// When somebody it does not know of hit it last, and from which way.
     pub struck: Option<(f64, Vec3)>,
     /// Seconds since this player joined.
     pub now: f64,
@@ -375,7 +364,6 @@ impl World {
             spectator,
             range: SIGHT,
             named: Vec::new(),
-            far_at: f64::MIN,
             struck: None,
             now: 0.0,
             stage: Stage::Lobby,
@@ -456,7 +444,7 @@ impl World {
         p.at + p.vel * self.age()
     }
 
-    /// Whether it notices everybody in sight by itself.
+    /// Whether there are hints of everybody in sight.
     pub fn sees_all(&self) -> bool {
         self.range >= SIGHT
     }
@@ -467,13 +455,13 @@ impl World {
         self.sees_all() || (!self.me.watching && at.distance(self.here()) <= self.range)
     }
 
-    /// Whether it would notice someone there.
+    /// Whether it would know of someone there.
     pub fn knows(&self, id: ClientId, at: Vec3) -> bool {
         self.tells(at) || (!self.me.watching && self.named.contains(&id))
     }
 
-    /// Whom it has just named it knows of at once; or, out of sight by now,
-    /// from where a picture had them (when, and where).
+    /// Whom it has just picked out it knows of at once; or, out of sight by
+    /// now, from where a picture had them (when, and where).
     pub fn meet(&mut self, id: ClientId, shown: Option<(f64, Vec3)>) {
         let now = self.now;
         let Some(p) = self.people.get_mut(&id).filter(|p| !p.seen) else {
@@ -496,23 +484,6 @@ impl World {
     pub fn knows_tank(&self, t: &TankState) -> bool {
         t.driver
             .is_none_or(|id| id == self.id || self.knows(id, Vec3::new(t.x, t.y, t.z)))
-    }
-
-    /// How far off somebody it has not noticed is still worth looking for.
-    fn worth(&self) -> f32 {
-        STRANGERS.max(self.range + BEYOND)
-    }
-
-    /// Whether somebody is in sight whom it has not noticed.
-    pub fn strangers(&self) -> bool {
-        let (here, worth) = (self.here(), self.worth());
-        let stranger = |p: &Person| p.alive && p.visible && !p.seen;
-        self.me.alive
-            && !self.me.watching
-            && self
-                .people
-                .values()
-                .any(|p| stranger(p) && p.at.distance(here) < worth)
     }
 
     /// Everyone in sight.
@@ -562,7 +533,6 @@ impl World {
             kind,
             text,
             hits: None,
-            far: false,
         });
         if self.news.len() > NEWS {
             self.news.pop_front();
@@ -797,7 +767,6 @@ impl World {
         let all = self.me.watching;
         let blind = !all && !self.me.alive;
         let mut met = Vec::new();
-        let (mut strangers, worth) = (false, self.worth());
         for p in players {
             if p.id == self.id {
                 continue;
@@ -825,7 +794,6 @@ impl World {
                 e.seen = false;
                 e.visible = false;
                 e.told = false;
-                e.told_far = false;
                 e.at = at;
             }
             let step = if e.fresh { Vec3::ZERO } else { at - e.at };
@@ -843,7 +811,7 @@ impl World {
             e.hp = p.hp;
             let visible = head || body;
             let dist = at.distance(eye);
-            // (Once noticed, one is not lost again for a step too far.)
+            // (Once told of, one is not lost again for a step too far.)
             let range = if e.seen && self.range > 0.0 {
                 self.range * 1.15 + 2.0
             } else {
@@ -853,16 +821,7 @@ impl World {
             if seen && !e.seen {
                 e.since = now;
             }
-            if visible && !seen && !e.told_far && dist < worth {
-                e.told_far = true;
-                strangers = true;
-            } else if !visible && e.last_visible.is_none_or(|t| now - t > NEW_AGAIN) {
-                e.told_far = false;
-            }
             e.visible = visible;
-            if visible {
-                e.last_visible = Some(now);
-            }
             if seen && !all && !e.told && at.distance(eye) < NEW_NEAR {
                 e.told = true;
                 met.push(p.id);
@@ -888,13 +847,6 @@ impl World {
                 super::field::point(bearing(d))
             );
             self.tell(Kind::Enemy, text);
-        }
-        if strangers && self.now - self.far_at > 3.0 {
-            self.far_at = self.now;
-            self.tell(Kind::Enemy, "somebody you have not noticed came into sight");
-            if let Some(n) = self.news.back_mut() {
-                n.far = true;
-            }
         }
     }
 
