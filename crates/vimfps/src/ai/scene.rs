@@ -1010,6 +1010,9 @@ fn write_names(
         let mark = [[x - r, y - r * 1.5], [x + r, y - r * 1.5], [x, y]];
         img.shape(&mark, RED, 1.0);
         let mut text = who(f.id, names);
+        if f.tank.is_some() {
+            text += " in a tank";
+        }
         if let Some(hp) = f.hp {
             text = format!("{text} HP {hp:.0}");
         }
@@ -1616,6 +1619,10 @@ mod tests {
         };
         let (_, tags) = eyes(&f, &m, &shot, &nobody);
         assert_eq!((tags[0].x, tags[0].y), (160, 90));
+        // One in a tank is no easy prey: that is said.
+        m.people[0].tank = Some(0);
+        let (_, tags) = eyes(&f, &m, &shot, &nobody);
+        assert_eq!(tags[0].text, "#7 in a tank 22 m");
     }
 
     /// Pictures to look at: SKETCHES=folder cargo test --release -p vimfps
