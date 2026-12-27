@@ -427,10 +427,12 @@ impl Pilot {
         let views = self.views();
         let within = if w.sees_all() {
             String::new()
-        } else if w.range > 0.0 {
-            format!("within {:.0} m: ", w.range)
-        } else {
+        } else if w.range <= 0.0 {
             "of those you picked out: ".into()
+        } else if views.iter().any(|v| v.dist > w.range) {
+            format!("within {:.0} m, or picked out by you: ", w.range)
+        } else {
+            format!("within {:.0} m: ", w.range)
         };
         if views.is_empty() {
             let _ = writeln!(s, "IN SIGHT {within}nobody");

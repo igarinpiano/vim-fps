@@ -857,6 +857,14 @@ fn without_hints_it_fights_whom_it_points_at() {
                         fight: Fight::Only(who),
                         ..p.orders.clone()
                     });
+                    // Words tell of them from now on, and why.
+                    if p.w.whereabouts(&p.w.people[&who]).distance(p.w.here()) > 10.0 {
+                        assert!(p.text(&[], false, true).contains("you picked out: 1"));
+                        p.w.range = 10.0;
+                        let text = p.text(&[], false, true);
+                        assert!(text.contains("10 m, or picked out by you: 1"), "{text}");
+                        p.w.range = 0.0;
+                    }
                 }
             }
         }
