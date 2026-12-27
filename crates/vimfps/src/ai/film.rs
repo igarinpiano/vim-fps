@@ -153,7 +153,9 @@ impl Reel {
                 gun: q.gun,
                 tank: q.tank,
                 hp: q.hp,
-                seen: q.seen,
+                seen: q.visible,
+                known: q.seen && (w.sees_all() || !w.me.watching),
+                mark: (!q.seen).then(|| p.mark_of(q.id)),
             })
             .collect();
         let alive = w.me.alive && !w.me.watching;
@@ -171,6 +173,8 @@ impl Reel {
                 tank: w.me.tank,
                 hp: Some(w.me.hp),
                 seen: false,
+                known: true,
+                mark: None,
             });
         }
         let status = (!w.me.watching).then(|| Status {
@@ -484,7 +488,9 @@ fn aim(to: Toward, eye: Vec3, size: (usize, usize)) -> (Option<(f32, f32)>, f32)
 /// Whom and what one knows of, for the picture from above.
 fn pins(p: &Pilot) -> Vec<Pin> {
     let mut out: Vec<Pin> = Vec::new();
-    for (what, at, _, ago) in p.sounds().into_iter().take(6) {
+    // (What is too far off to notice is heard, but not from where.)
+    let heard = p.sounds().into_iter().filter(|s| p.w.tells(s.1));
+    for (what, at, _, ago) in heard.take(6) {
         out.push(Pin {
             at,
             text: format!("{} {ago:.0}s ago", what.trim_start_matches("a ")),
@@ -618,19 +624,35 @@ fn stamp(t: f64) -> String {
     }
 }
 
-/// "#7 bot-3 31 m at 412,230; ..."
-fn list(tags: &[Tag]) -> String {
-    if tags.is_empty() {
-        return "Nothing in it has a name.".into();
-    }
+/// "#7 bot-3 31 m at 412,230; ..." (Of whoever has not been noticed: that
+/// they are there, and no more. The rest is for the eye.)
+fn list(tags: &[Tag], watching: bool) -> String {
     let all: Vec<String> = tags
         .iter()
+        .filter(|t| t.known)
         .map(|t| format!("{} at {},{}", t.text, t.x, t.y))
         .collect();
-    format!(
-        "In it, by points from the left and from the top: {}.",
-        all.join("; ")
-    )
+    let mut out: Vec<String> = Vec::new();
+    if !all.is_empty() {
+        out.push(format!(
+            "In it, by points from the left and from the top: {}.",
+            all.join("; ")
+        ));
+    }
+    if tags.iter().any(|t| !t.known) {
+        out.push(
+            if watching {
+                "Who is in it, and where, is for you to see."
+            } else {
+                "In it, too, is somebody you have not noticed yourself. Find the red marks with a number of three digits over them: by that number you can name them (fight, go)."
+            }
+            .into(),
+        );
+    }
+    if out.is_empty() {
+        out.push("Nothing in it has a name.".into());
+    }
+    out.join(" ")
 }
 
 impl Again {
@@ -760,6 +782,7 @@ impl Plan {
                 ..Answer::ok(text)
             }
         };
+        let watching = of.is_some();
         let eyes = of.map_or("your eyes".to_string(), |(_, n)| format!("the eyes of {n}"));
         match what {
             What::Eyes {
@@ -788,7 +811,7 @@ impl Plan {
                     point(deg),
                     img.w,
                     img.h,
-                    list(&tags)
+                    list(&tags, watching)
                 );
                 still(&img, text)
             }
@@ -798,7 +821,7 @@ impl Plan {
                 let text = format!(
                     "All the way round from {eyes}, 360 degrees in {w} x {h} points: ahead is the middle ({} {deg:.0}), behind are both ends. {}",
                     point(deg),
-                    list(&tags)
+                    list(&tags, watching)
                 );
                 still(&img, text)
             }

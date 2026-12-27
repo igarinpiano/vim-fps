@@ -2785,6 +2785,7 @@ impl Room {
             bot_order: self.bot_order,
             shared: self.cfg.shared.clone(),
             ai_skill: None,
+            ai_range: None,
             players,
             tanks: self.tank_states(),
             grenades: self.grenade_states(),

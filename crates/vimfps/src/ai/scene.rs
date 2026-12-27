@@ -337,6 +337,11 @@ pub struct Figure {
     pub hp: Option<f32>,
     /// In sight: only then is anything written over them.
     pub seen: bool,
+    /// Whether words tell of them, too.
+    pub known: bool,
+    /// Somebody the player has not noticed: what is written over them in
+    /// place of who they are (0: nothing to call them by).
+    pub mark: Option<u32>,
 }
 
 /// What is written at the edge of a picture.
@@ -388,6 +393,8 @@ pub struct Tag {
     pub text: String,
     pub x: i32,
     pub y: i32,
+    /// Whether words tell of it, too.
+    pub known: bool,
 }
 
 // ------------------------------------------------------------ the eye
@@ -979,11 +986,12 @@ fn write_names(
     let tall = labels.tall;
     let far = |at: Vec3| (at - m.eye).length_xz().round();
     let up = |at: Vec3, y: f32| at + Vec3::new(0.0, y, 0.0);
-    let mut tag = |text: String, s: [f32; 2]| {
+    let mut tag = |text: String, s: [f32; 2], known: bool| {
         tags.push(Tag {
             text,
             x: s[0].round() as i32,
             y: s[1].round() as i32,
+            known,
         });
     };
     let mut seen: Vec<&Figure> = m
@@ -1009,7 +1017,11 @@ fn write_names(
         let (x, y, r) = (s[0], s[1] - tall * 0.2, tall * 0.55);
         let mark = [[x - r, y - r * 1.5], [x + r, y - r * 1.5], [x, y]];
         img.shape(&mark, RED, 1.0);
-        let mut text = who(f.id, names);
+        let mut text = match f.mark {
+            None => who(f.id, names),
+            Some(0) => "?".into(),
+            Some(n) => format!("#{n}"),
+        };
         if f.tank.is_some() {
             text += " in a tank";
         }
@@ -1023,7 +1035,7 @@ fn write_names(
             &format!("{text} {}m", far(f.at)),
             WHITE,
         );
-        tag(format!("{text} {} m", far(f.at)), c);
+        tag(format!("{text} {} m", far(f.at)), c, f.known);
     }
     for t in &m.tanks {
         let at = Vec3::new(t.x, t.y, t.z);
@@ -1037,7 +1049,16 @@ fn write_names(
             let text = format!("T{} {driven}{}m", t.id + 1, far(at));
             labels.over(img, s[0], s[1], &text, ORANGE);
             let c = place(up(at, 1.4)).map_or(s, |c| c.0);
-            tag(format!("T{} ({driven}tank) {} m", t.id + 1, far(at)), c);
+            // (With somebody in it: as that one.)
+            let known = t
+                .driver
+                .and_then(|id| m.people.iter().find(|f| f.id == id))
+                .is_none_or(|f| f.known);
+            tag(
+                format!("T{} ({driven}tank) {} m", t.id + 1, far(at)),
+                c,
+                known,
+            );
         }
     }
     if !things {
@@ -1056,7 +1077,7 @@ fn write_names(
         {
             let text = format!("{} {}m", item_word(k.kind), far(at));
             labels.over(img, s[0], s[1] - tall * 1.4, &text, hex(0xa8e6ff));
-            tag(format!("{} {} m", item_word(k.kind), far(at)), s);
+            tag(format!("{} {} m", item_word(k.kind), far(at)), s, true);
         }
     }
     for b in field.places().iter().filter(|b| far(b.pos) < 130.0) {
@@ -1066,7 +1087,7 @@ fn write_names(
             && clear(s, z - b.size.map_or(0.0, |(w, d)| w.max(d) / 2.0))
         {
             labels.over(img, s[0], s[1], &b.name, hex(0xffe9a0));
-            tag(format!("{} {} m", b.name, far(b.pos)), s);
+            tag(format!("{} {} m", b.name, far(b.pos)), s, true);
         }
     }
 }
@@ -1118,14 +1139,17 @@ pub fn around(
     h: usize,
     names: &dyn Fn(ClientId) -> String,
 ) -> (Image, Vec<Tag>) {
-    // The four sides, each a picture 90 degrees wide, then bent into one.
+    // Eight sides, each a picture 45 degrees wide, then bent into one. (With
+    // four most of what is painted would be in corners nobody sees.)
+    const SIDES: usize = 8;
+    let step = TAU / SIDES as f32;
     let per = w as f32 / TAU;
-    let f = per * 1.2;
-    let side = (f * 2.0).ceil() as usize;
-    let tall_side = (h as f32 * 1.2 * std::f32::consts::SQRT_2).ceil() as usize + 4;
-    let four: Vec<(Eye, Raster, Image)> = (0..4)
+    let f = per * 1.1;
+    let side = (f * 2.0 * (step / 2.0).tan()).ceil() as usize + 2;
+    let tall_side = (h as f32 * 1.1 / (step / 2.0).cos()).ceil() as usize + 4;
+    let sides: Vec<(Eye, Raster, Image)> = (0..SIDES)
         .map(|k| {
-            let yaw = m.yaw - k as f32 * FRAC_PI_2;
+            let yaw = m.yaw - k as f32 * step;
             let eye = Eye::new(m.eye, yaw, 0.0, f * 2.0, side * 2, tall_side * 2);
             let mut p = Painter {
                 eye,
@@ -1140,9 +1164,9 @@ pub fn around(
     let mut img = Image::new(w, h, SKY);
     for x in 0..w {
         let a = (x as f32 + 0.5 - wf / 2.0) / per;
-        let k = (a / FRAC_PI_2).round();
-        let off = a - k * FRAC_PI_2;
-        let (_, _, from) = &four[k.rem_euclid(4.0) as usize % 4];
+        let k = (a / step).round();
+        let off = a - k * step;
+        let (_, _, from) = &sides[k.rem_euclid(SIDES as f32) as usize % SIDES];
         let sx = side as f32 / 2.0 + off.tan() * f;
         for y in 0..h {
             let t = (hf / 2.0 - y as f32 - 0.5) / per;
@@ -1164,9 +1188,9 @@ pub fn around(
     };
     let clear = |s: [f32; 2], far: f32| {
         let a = (s[0] - wf / 2.0) / per;
-        let k = (a / FRAC_PI_2).round();
-        let off = a - k * FRAC_PI_2;
-        let (eye, r, _) = &four[k.rem_euclid(4.0) as usize % 4];
+        let k = (a / step).round();
+        let off = a - k * step;
+        let (eye, r, _) = &sides[k.rem_euclid(SIDES as f32) as usize % SIDES];
         let z = far * off.cos();
         let x = eye.w / 2.0 + off.tan() * eye.f;
         let y = eye.h / 2.0 - (hf / 2.0 - s[1]) / per / off.cos() * eye.f;
@@ -1510,6 +1534,8 @@ mod tests {
             tank: None,
             hp: None,
             seen: true,
+            known: true,
+            mark: None,
         }
     }
 
@@ -1623,6 +1649,25 @@ mod tests {
         m.people[0].tank = Some(0);
         let (_, tags) = eyes(&f, &m, &shot, &nobody);
         assert_eq!(tags[0].text, "#7 in a tank 22 m");
+        // Somebody not noticed: a number for this picture, not who they are,
+        // and no word of them; nor of the tank they are in.
+        m.people[0].known = false;
+        m.people[0].mark = Some(742);
+        m.tanks = vec![TankState {
+            id: 0,
+            driver: Some(7),
+            x: at.x,
+            y: at.y,
+            z: at.z,
+            yaw: 0.0,
+            aim: 0.0,
+            pitch: 0.0,
+            hp: 500.0,
+            reload: -1.0,
+        }];
+        let (_, tags) = eyes(&f, &m, &shot, &nobody);
+        assert_eq!(tags[0].text, "#742 in a tank 22 m");
+        assert!(tags.len() == 2 && tags.iter().all(|t| !t.known), "{tags:?}");
     }
 
     /// Pictures to look at: SKETCHES=folder cargo test --release -p vimfps

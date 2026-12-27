@@ -14,7 +14,7 @@ use axum::routing::get;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use vimfps_core::protocol::{AdminMsg, AdminOut, JoinUrl, Reach, Specs};
@@ -71,6 +71,11 @@ pub struct HostArgs {
     /// 作戦は AI が考えます。起動した後は管理コマンドの ai で変えられます
     #[arg(long, default_value_t = crate::ai::DEFAULT_SKILL, value_parser = clap::value_parser!(u8).range(1..=5))]
     pub ai_skill: u8,
+    /// AI の参加者が自分で気づく距離 (m)。この中の敵だけを文字で伝え、体が自動で戦います。
+    /// もっと遠い敵とは、AI が画像で見つけて番号で指したときだけ戦います。
+    /// 0: 画像で見つけた相手だけ、250: 見える敵すべて。管理コマンドの ai range で変えられます
+    #[arg(long, value_name = "M", default_value_t = crate::ai::DEFAULT_RANGE, value_parser = clap::value_parser!(u32).range(0..=250))]
+    pub ai_range: u32,
     /// 起動時に新しいバージョンを確認しない
     #[arg(long)]
     pub no_update_check: bool,
@@ -146,6 +151,7 @@ impl Default for HostArgs {
             no_tanks: false,
             no_ai: false,
             ai_skill: crate::ai::DEFAULT_SKILL,
+            ai_range: crate::ai::DEFAULT_RANGE,
             no_update_check: false,
             no_network_check: false,
             web: crate::webclient::DEFAULT_WEB.into(),
@@ -374,7 +380,10 @@ async fn host(args: HostArgs) -> i32 {
     };
     let server_name = args.name.clone();
     let join = Join::default();
-    let ai_skill = Arc::new(AtomicU8::new(if args.no_ai { 0 } else { args.ai_skill }));
+    let ai = Arc::new(crate::ai::Terms::new(
+        if args.no_ai { 0 } else { args.ai_skill },
+        args.ai_range,
+    ));
     tokio::spawn(game_loop(
         cfg.clone(),
         ev_rx,
@@ -382,10 +391,10 @@ async fn host(args: HostArgs) -> i32 {
         status,
         web,
         join.clone(),
-        ai_skill.clone(),
+        ai.clone(),
     ));
     let door = crate::ai::mcp::Door {
-        hub: Arc::new(crate::ai::Hub::new(ev_tx.clone(), ai_skill)),
+        hub: Arc::new(crate::ai::Hub::new(ev_tx.clone(), ai)),
         join: join.clone(),
     };
     let mcp = Router::new()
@@ -1013,8 +1022,8 @@ fn kick(
 /// What admin commands may need besides the room.
 struct Around {
     web: crate::webclient::Shared,
-    /// How good AI players' hands are (0: none are let in).
-    ai_skill: Arc<AtomicU8>,
+    /// What goes for AI players.
+    ai: Arc<crate::ai::Terms>,
     join: Join,
 }
 
@@ -1036,7 +1045,7 @@ fn run_line(
                 .map(|(a, _)| a.iter().filter_map(|j| mcp_url(&j.url)).collect())
                 .unwrap_or_default();
             let word = line.trim().trim_start_matches("ai").trim();
-            return crate::admin::ai(room, &around.ai_skill, &urls, word);
+            return crate::admin::ai(room, &around.ai, &urls, word);
         }
         Some(set @ ("set" | "se")) => {
             let words = line.trim_start().trim_start_matches(set);
@@ -1064,11 +1073,11 @@ pub async fn game_loop(
     status: Status,
     web: crate::webclient::Shared,
     join: Join,
-    ai_skill: Arc<AtomicU8>,
+    ai: Arc<crate::ai::Terms>,
 ) {
     let around = Around {
         web,
-        ai_skill,
+        ai,
         join: join.clone(),
     };
     let mut room = Room::new(cfg);
@@ -1206,7 +1215,8 @@ pub async fn game_loop(
                 // Admins: the whole state 20 times a second.
                 if !admins.is_empty() && ticks.is_multiple_of(3)
                     && let Some(m) = json(&AdminOut::AdminState { state: Box::new(vimfps_core::protocol::AdminState {
-                        ai_skill: Some(around.ai_skill.load(Ordering::Relaxed)),
+                        ai_skill: Some(around.ai.skill.load(Ordering::Relaxed)),
+                        ai_range: Some(around.ai.range.load(Ordering::Relaxed)),
                         ..admin_state(&room, &pings)
                     }) })
                 {

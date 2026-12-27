@@ -243,8 +243,10 @@ function renderAll() {
   if (!S.state) return;
   renderMatch();
   for (const r of made) r.render();
-  // (An older host takes no AI players.)
+  // (An older host takes no AI players, or does not say how far off they
+  // notice people.)
   for (const el of document.querySelectorAll('[data-row="ai"], #join-ai')) el.hidden = el.id ? !aiSkill() : aiSkill() == null;
+  for (const el of document.querySelectorAll('[data-row="airange"]')) el.hidden = aiRange() == null;
   renderCaptions();
   renderPeople();
   renderHints();
@@ -308,6 +310,7 @@ const setup = () => ({
   auto: auto(),
   order: order(),
   ai: aiSkill(),
+  airange: aiRange(),
 });
 
 function putBack(names, all) {
@@ -319,6 +322,7 @@ function putBack(names, all) {
     else if (kind === 'mix') putMix(JSON.parse(all[name]));
     else if (kind === 'auto') putAuto(all[name]);
     else if (kind === 'ai') putAi(all[name]);
+    else if (kind === 'airange') putAiRange(all[name]);
     else putOrder(all[name]);
   }
   if (Object.keys(rules).length) putRules(rules);
@@ -411,6 +415,15 @@ function putAi(v) {
   soon('ai', () => command(`ai ${aiSkill() || 'off'}`, { quiet: true, of: ['ai'] }));
 }
 
+/// How far off they notice people by themselves (m). Null: likewise.
+const aiRange = () => current('airange', S.state && S.state.ai_range != null ? S.state.ai_range : null);
+
+function putAiRange(v) {
+  if (v == null) return;
+  expect('airange', v);
+  soon('airange', () => command(`ai range ${aiRange()}`, { quiet: true, of: ['airange'] }));
+}
+
 // What everyone's screen has from the host: words of :set (settings.js).
 
 const sharedWord = (k) => current(`shared.${k}`, ((S.state && S.state.shared) || []).find((w) => optionOf(w) === k) || null);
@@ -451,6 +464,9 @@ const rulesDefs = [
 ];
 
 const ORDERS = [['strong', '強い順'], ['weak', '弱い順'], ['random', 'ばらばら']];
+/// As far as anybody is seen: an AI notices everyone (ai::ALL_IN_SIGHT).
+const AI_FAR = 250;
+
 const botDefs = [
   // Strongest first, as the numbers are usually thought of.
   ...[5, 4, 3, 2, 1].map((level) => ({ id: `bot${level}`, label: SKILLS[level - 1], kind: 'number', unit: '体', min: 0, max: 500, get: () => mix()[level - 1], set: (n) => setSkill(level, n) })),
@@ -478,6 +494,23 @@ const botDefs = [
       const was = aiSkill();
       putAi(v);
       remember('ai', v ? `AI の腕前を ${v} (${SKILLS[v - 1]}) にしました` : 'AI は新しく参加できないようにしました', () => putAi(v), () => putAi(was));
+    },
+  },
+  {
+    id: 'airange',
+    label: 'AI が気づく距離',
+    title: `AI の参加者が、自分で敵に気づく距離。この中の敵は文字で伝わり、体が自動で戦います。もっと遠い敵は、AI が画像で見つけて番号で指したときだけ戦います。0: 画像で見つけた相手だけ、${AI_FAR}: 見える敵すべて`,
+    kind: 'number',
+    unit: 'm',
+    min: 0,
+    max: AI_FAR,
+    by: 5,
+    get: () => aiRange() ?? AI_FAR,
+    set: (v) => {
+      const was = aiRange();
+      const text = v >= AI_FAR ? 'AI は、見える敵すべてに気づきます' : v ? `AI は、${v} m までの敵に気づきます。もっと遠い敵は画像で探します` : 'AI は、画像で見つけた相手とだけ戦います';
+      putAiRange(v);
+      remember('airange', text, () => putAiRange(v), () => putAiRange(was));
     },
   },
 ];

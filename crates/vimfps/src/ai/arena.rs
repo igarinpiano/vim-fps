@@ -3,9 +3,10 @@
 
 use super::field::Field;
 use super::pilot::{Fight, Go, Orders, Pilot, Step, Style};
-use super::world::{Kind, World};
+use super::world::{Kind, News, Person, SIGHT, Stage, World};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use vimfps_core::math::Vec3;
 use vimfps_core::{ClientId, Config, PROTOCOL, Room, ServerMsg, Target};
 
 pub fn join(r: &mut Room, level: u8, seed: u64) -> (ClientId, Pilot) {
@@ -55,6 +56,21 @@ pub struct Score {
 }
 
 pub fn play(bots: u32, skill: u8, level: u8, secs: f32, seed: u64, orders: Orders) -> Score {
+    play_at(SIGHT, None, (bots, skill), level, secs, seed, orders)
+}
+
+/// `range`: how far off it notices people by itself. `think`: farther off,
+/// somebody looks at its pictures and names the nearest one there, after
+/// thinking for so long (s).
+pub fn play_at(
+    range: f32,
+    think: Option<f32>,
+    (bots, skill): (u32, u8),
+    level: u8,
+    secs: f32,
+    seed: u64,
+    orders: Orders,
+) -> Score {
     let mut r = Room::new(Config {
         seed,
         bots,
@@ -64,11 +80,31 @@ pub fn play(bots: u32, skill: u8, level: u8, secs: f32, seed: u64, orders: Order
         ..Default::default()
     });
     let (id, mut p) = join(&mut r, level, seed);
+    p.w.range = range;
     p.order(orders);
     let mut s = Score::default();
     let mut doing = String::new();
+    let mut found: Option<(f64, u32)> = None;
     for _ in 0..(secs * 60.0) as usize - 30 {
         turn(&mut r, id, &mut p);
+        if let Some(think) = think {
+            match found {
+                Some((at, number)) if p.w.now > at + think as f64 => {
+                    if let Ok(id) = p.named(number) {
+                        p.order(Orders {
+                            fight: Fight::Only(id),
+                            ..p.orders.clone()
+                        });
+                    }
+                    found = None;
+                }
+                None if !matches!(p.orders.fight, Fight::Only(_)) => {
+                    p.number();
+                    found = nearest_mark(&p).map(|n| (p.w.now, n));
+                }
+                _ => {}
+            }
+        }
         for n in p.w.news.drain(..) {
             if n.kind == Kind::Death {
                 let words: Vec<&str> = doing
@@ -98,6 +134,17 @@ pub fn play(bots: u32, skill: u8, level: u8, secs: f32, seed: u64, orders: Order
         (s.kills, s.deaths, s.place) = (p.w.kills, p.w.deaths, p.w.rank.0);
     }
     s
+}
+
+/// The number over the nearest one it has not noticed, as its pictures have
+/// it.
+fn nearest_mark(p: &Pilot) -> Option<u32> {
+    let far = |q: &Person| p.w.whereabouts(q).distance(p.w.here());
+    p.w.people
+        .values()
+        .filter(|q| q.alive && q.visible && !q.seen && p.mark_of(q.id) > 0)
+        .min_by(|a, b| far(a).total_cmp(&far(b)))
+        .map(|q| p.mark_of(q.id))
 }
 
 fn one(v: &str, d: u32) -> u32 {
@@ -469,7 +516,7 @@ fn hidden_people_are_not_told_of() {
             let free = [0.3f32, 0.8, 1.2, 1.67, 2.2].iter().any(|h| {
                 p.w.field
                     .map
-                    .line_of_sight(eye, at + vimfps_core::math::Vec3::new(0.0, *h, 0.0))
+                    .line_of_sight(eye, at + Vec3::new(0.0, *h, 0.0))
             });
             if q.seen {
                 met += 1;
@@ -484,12 +531,188 @@ fn hidden_people_are_not_told_of() {
     assert!(met > 10, "{met}");
 }
 
+/// "31 m NE": 31.
+fn metres(s: &str) -> Vec<f32> {
+    let words: Vec<&str> = s.split_whitespace().collect();
+    words
+        .windows(2)
+        .filter(|w| w[1].trim_end_matches([',', ';', ':', '.', ')']) == "m")
+        .filter_map(|w| w[0].trim_start_matches('(').parse().ok())
+        .collect()
+}
+
+/// Of whoever is farther off than the host says, words tell only that they
+/// are there: in the report, the data, on the map; and to those who watch
+/// (who might be playing, too) of nobody where they are.
+#[test]
+fn words_tell_of_nobody_farther_off() {
+    for (range, watch) in [(0.0, false), (40.0, false), (40.0, true)] {
+        // (A short match: the ring brings them together soon.)
+        let mut r = Room::new(Config {
+            seed: 5,
+            bots: 12,
+            bot_skill: 4,
+            time_limit: 60.0,
+            ..Default::default()
+        });
+        let (id, mut p) = enter(&mut r, 3, 7, watch);
+        p.w.range = range;
+        // (Once noticed, somebody is not lost again for a step too far.)
+        let most = if range > 0.0 {
+            range * 1.15 + 3.0
+        } else {
+            -1.0
+        };
+        let (mut near, mut far) = (0, 0);
+        for t in 0..60 * 60 {
+            turn(&mut r, id, &mut p);
+            if t % 20 != 0 || p.w.stage != Stage::Live {
+                continue;
+            }
+            let news: Vec<News> = p.w.news.drain(..).collect();
+            let text = p.text(&news, true);
+            let data = p.json(&news);
+            // (The chart takes a while to work out.)
+            let map = (t % 300 == 0).then(|| p.map_text(Vec3::ZERO, 200.0));
+            let list = |k: &str| data[k].as_array().unwrap().clone();
+            let off = |v: &serde_json::Value| v["distance"].as_f64().map(|d| d as f32);
+            for n in &news {
+                let to_me = matches!(n.kind, Kind::Enemy | Kind::Hurt);
+                for d in metres(&n.text).into_iter().filter(|_| to_me) {
+                    assert!(d <= most, "{}", n.text);
+                }
+            }
+            let driven = list("tanks").into_iter().filter(|t| {
+                t["driven"] == serde_json::json!(true) && t["yours"] != serde_json::json!(true)
+            });
+            if watch {
+                let who = text.split("Players (").nth(1).unwrap_or("");
+                let who = who.lines().next().unwrap_or("");
+                assert!(!who.contains(" at "), "{who}");
+                assert!(map.is_none_or(|m| !m.contains("in sight)") && !m.contains(" ago)")));
+                assert!(list("in_sight").iter().all(|v| v["pos"].is_null()));
+                assert!(list("heard").iter().all(|v| v["pos"].is_null()));
+                assert_eq!(driven.count(), 0);
+                near += list("in_sight").len();
+                continue;
+            }
+            for line in text.lines().filter(|l| l.starts_with("  #")) {
+                assert!(metres(line).iter().all(|d| *d <= most), "{text}");
+            }
+            let heard = text.lines().find(|l| l.starts_with("HEARD"));
+            for d in heard.map_or(vec![], metres) {
+                assert!(d <= range + 1.0, "{text}");
+            }
+            for v in list("in_sight").iter().chain(&driven.collect::<Vec<_>>()) {
+                assert!(off(v).is_some_and(|d| d <= most), "{v}");
+            }
+            for v in list("heard") {
+                assert!(off(&v).is_none_or(|d| d <= range + 0.2), "{v}");
+                assert_eq!(v["pos"].is_null(), off(&v).is_none());
+            }
+            near += p.views().len();
+            let marked = map.map(|m| m.matches("(in sight)").count());
+            assert!(marked.is_none_or(|n| n == p.views().len().min(9)));
+            let there = text.contains("FARTHER OFF");
+            assert_eq!(there, p.w.strangers());
+            far += there as usize;
+        }
+        assert_eq!(near > 0, range > 0.0, "{near} near");
+        assert!(watch || far > 20, "{far} far");
+    }
+}
+
+/// With its own eyes only it fights nobody but whom it names; and names
+/// nobody without looking.
+#[test]
+fn with_its_own_eyes_it_fights_whom_it_names() {
+    let mut r = Room::new(Config {
+        seed: 5,
+        bots: 16,
+        bot_skill: 2,
+        ring: false,
+        ..Default::default()
+    });
+    let (id, mut p) = join(&mut r, 5, 7);
+    p.w.range = 0.0;
+    let mut hid = 0;
+    for fight in [Fight::Free, Fight::Return, Fight::Hold] {
+        p.order(Orders {
+            fight,
+            ..Default::default()
+        });
+        for _ in 0..60 * 30 {
+            turn(&mut r, id, &mut p);
+            let struck = p.w.struck.is_some_and(|(t, _)| p.w.now - t < 1.0);
+            hid += (struck && p.doing.contains("cover")) as u32;
+        }
+    }
+    assert_eq!((p.w.me.shots, p.w.kills), (0, 0));
+    // Shot at, it has got out of the way.
+    assert!(hid > 30, "{hid}");
+    let mut left = 0;
+    while nearest_mark(&p).is_none() {
+        turn(&mut r, id, &mut p);
+        p.number();
+        left += 1;
+        assert!(left < 60 * 60);
+    }
+    // By their own number nobody can be named, and a guess costs time.
+    let mark = nearest_mark(&p).unwrap();
+    let who = p.w.people.values().find(|q| p.mark_of(q.id) == mark);
+    let who = who.unwrap().id;
+    assert!(p.named(who).unwrap_err().contains("have not noticed"));
+    assert_eq!(p.named(mark), Ok(who));
+    assert!(p.named(mark + 1000).unwrap_err().contains("none of your"));
+    assert!(p.named(mark).unwrap_err().contains("a moment ago"));
+    // Sent after them it knows where they are at once; or, when they are out
+    // of sight by now, where they were in the picture.
+    let there = p.w.whereabouts(&p.w.people[&who]);
+    let hunt = Orders {
+        go: Go::Hunt(who),
+        fight: Fight::Hold,
+        ..Default::default()
+    };
+    for hidden in [true, false] {
+        p.order(Orders::default());
+        let q = p.w.people.get_mut(&who).unwrap();
+        (q.seen, q.last_seen, q.visible) = (false, None, !hidden);
+        p.order(hunt.clone());
+        let q = &p.w.people[&who];
+        assert!(q.seen != hidden && q.last_at.distance(there) < 1.0);
+        p.tick(1.0 / 60.0);
+        assert_eq!(p.orders.go, Go::Hunt(who), "{}", p.doing);
+    }
+    // Whom it names it shoots at; that one down, nobody again.
+    p.order(Orders::default());
+    let (mut kills, mut shots) = (0, p.w.me.shots);
+    for _ in 0..60 * 240 {
+        turn(&mut r, id, &mut p);
+        if let Fight::Only(_) = p.orders.fight {
+            shots = p.w.me.shots;
+        } else {
+            assert!(p.w.me.shots <= shots + 1, "it fires at nobody it named");
+            p.number();
+            if let Some(Ok(who)) = nearest_mark(&p).map(|n| p.named(n)) {
+                p.order(Orders {
+                    fight: Fight::Only(who),
+                    ..p.orders.clone()
+                });
+            }
+        }
+        for n in p.w.news.drain(..) {
+            kills += (n.kind == Kind::Kill) as u32;
+        }
+        if kills > 1 {
+            return;
+        }
+    }
+    panic!("{kills} kills in four minutes");
+}
+
 /// Rounds that land on the dummy 50 m away, of those a player fires at it
 /// in three minutes, told `how` again and again. (How many, how many land.)
-fn at_the_range(
-    level: u8,
-    how: impl Fn(ClientId, vimfps_core::math::Vec3) -> Vec<Step>,
-) -> [u32; 2] {
+fn at_the_range(level: u8, how: impl Fn(ClientId, Vec3) -> Vec<Step>) -> [u32; 2] {
     let (mut r, id, mut p) = range();
     p.hands = super::body::hands(level);
     let far = |q: &&super::world::Person| (q.last_at.z - 150.0).abs() < 1.0 && q.last_at.x < 0.0;
@@ -543,7 +766,7 @@ fn ways_to_aim() {
     }
 }
 
-type How = fn(ClientId, vimfps_core::math::Vec3) -> Vec<Step>;
+type How = fn(ClientId, Vec3) -> Vec<Step>;
 
 /// Ways a program may have it shoot at somebody.
 fn ways() -> [(&'static str, How); 4] {
@@ -594,6 +817,51 @@ fn nobody_aims_better_than_the_host_says() {
                 got < fair + 0.08,
                 "skill {level}, {name}: {got:.2}, and {fair:.2} at a person"
             );
+        }
+    }
+}
+
+/// What a body gets by how far off it notices people: with nobody giving it a
+/// thought, and with somebody who looks at its pictures (THINK, so many
+/// seconds each). `RANGES=0,30,250 cargo test --release -p vimfps ai_range --
+/// --ignored --nocapture`.
+#[test]
+#[ignore = "prints numbers"]
+fn ai_range() {
+    let list = |v: &str, d: &str| -> Vec<f32> {
+        let s = std::env::var(v).unwrap_or(d.into());
+        s.split(',').filter_map(|r| r.parse().ok()).collect()
+    };
+    let (seeds, secs, level) = (one("SEEDS", 12), one("SECS", 120), one("LEVEL", 3) as u8);
+    let seeds: Vec<u64> = (0..seeds as u64).map(|s| 100 + s * 7).collect();
+    for skill in many("SKILLS", "3") {
+        for range in list("RANGES", "0,15,25,40,250") {
+            for think in list("THINK", "0,4") {
+                let think = (think > 0.0).then_some(think);
+                let mut all: Vec<Score> = Vec::new();
+                for part in seeds.chunks(4) {
+                    let hs: Vec<_> = part
+                        .iter()
+                        .map(|s| {
+                            let (s, o) = (*s, Orders::default());
+                            std::thread::spawn(move || {
+                                play_at(range, think, (8, skill), level, secs as f32, s, o)
+                            })
+                        })
+                        .collect();
+                    all.extend(hs.into_iter().map(|h| h.join().unwrap()));
+                }
+                let (k, d) = all
+                    .iter()
+                    .fold((0, 0), |a, s| (a.0 + s.kills, a.1 + s.deaths));
+                let place: usize = all.iter().map(|s| s.place).sum();
+                println!(
+                    "range bots {skill}: {range:>4} m, {}: {k:>4} kills {d:>4} deaths  K/D {:.2}  place {:.1} of 9",
+                    think.map_or("nobody looks".into(), |t| format!("a look in {t:.0} s")),
+                    k as f32 / d.max(1) as f32,
+                    place as f32 / all.len() as f32
+                );
+            }
         }
     }
 }

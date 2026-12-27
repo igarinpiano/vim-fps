@@ -1744,8 +1744,8 @@ function hostLines() {
     ...(lines.length ? lines.map((l) => `  ${l}`) : ['  (なし)']),
     '',
     '  書ける項目: port bind tunnel password bots bot-skill max-players time-limit frag-limit seed name',
-    '              no-respawn no-ring no-tanks ai-skill no-ai no-update-check no-network-check web skin',
-    '              admin admin-port admin-bind admin-tunnel autostart',
+    '              no-respawn no-ring no-tanks ai-skill ai-range no-ai no-update-check no-network-check web',
+    '              skin admin admin-port admin-bind admin-tunnel autostart',
     '  全員の設定をそろえる: host set theme=95 fov=90 nocompass (:set と同じ書き方)',
     `  くわしくは ${DOC_URL}`,
   ];

@@ -12,7 +12,7 @@ use super::world::{Kind, Person, Sound, Stage, World};
 use vimfps_core::map::PickupKind;
 use vimfps_core::math::{Vec3, wrap_angle};
 use vimfps_core::rng::Rng;
-use vimfps_core::sim::{GRAVITY, RUN_SPEED, SHELL_SPEED, TANK_ENTER, TANK_EYE};
+use vimfps_core::sim::{GRAVITY, RUN_SPEED, SHELL_SPEED, TANK_ENTER, TANK_EYE, TANK_PITCH};
 use vimfps_core::weapons::{Gun, MAX_GRENADES, MAX_GUNS, MAX_MEDKITS, Slot};
 use vimfps_core::{ClientId, ClientMsg, ServerMsg};
 
@@ -148,6 +148,22 @@ pub struct Step {
     pub act: Option<Act>,
 }
 
+/// A number written over somebody in a picture is good for so long (s): an
+/// AI takes its time. After one that was in none, it names nobody for a
+/// moment, so that looking is quicker than going through them all.
+const SHOWN: f64 = 30.0;
+const UNSURE: f64 = 3.0;
+
+/// What somebody it has not noticed is called in its pictures. It is made up
+/// for these: nobody can name them who has not looked.
+struct Mark {
+    number: u32,
+    id: ClientId,
+    /// When a picture had them last, and where.
+    at: f64,
+    pos: Vec3,
+}
+
 /// Aimed at in place of a person: a spot.
 const SPOT: ClientId = ClientId::MAX;
 
@@ -165,6 +181,12 @@ pub struct Pilot {
     pub w: World,
     pub orders: Orders,
     pub hands: Hands,
+    marks: Vec<Mark>,
+    /// It names nobody by a number before then.
+    unsure: std::cell::Cell<f64>,
+    /// How it fought before it named somebody, and when it did.
+    before: Fight,
+    named_at: f64,
     /// What it is doing, in words.
     pub doing: String,
     /// Metres of the way left, when it is on one.
@@ -219,6 +241,10 @@ impl Pilot {
             w,
             orders: Orders::default(),
             hands: hands(level),
+            marks: Vec::new(),
+            unsure: std::cell::Cell::new(f64::MIN),
+            before: Fight::Free,
+            named_at: f64::MIN,
             doing: String::new(),
             way_left: None,
             steps: Default::default(),
@@ -312,7 +338,152 @@ impl Pilot {
             self.cover = None;
             self.tries = (0.0, f32::MAX);
         }
+        if !matches!(o.fight, Fight::Only(_)) {
+            self.before = o.fight;
+        } else if o.fight != self.orders.fight {
+            self.named_at = self.w.now;
+        }
         self.orders = o;
+        self.name();
+    }
+
+    /// Whom its orders and steps are about, it knows of wherever it sees
+    /// them.
+    fn name(&mut self) {
+        let fight = match self.orders.fight {
+            Fight::Only(id) => Some(id),
+            _ => None,
+        };
+        let go = match self.orders.go {
+            Go::Hunt(id) | Go::Flank(id) => Some(id),
+            _ => None,
+        };
+        let step = match self.steps.front().and_then(|s| s.look.as_ref()) {
+            Some(Look::At(id)) => Some(*id),
+            _ => None,
+        };
+        let named: Vec<ClientId> = [fight, go, step].into_iter().flatten().collect();
+        for id in &named {
+            if !self.w.named.contains(id) {
+                let shown = self.marks.iter().find(|m| m.id == *id);
+                self.w.meet(*id, shown.map(|m| (m.at, m.pos)));
+            }
+        }
+        self.w.named = named;
+    }
+
+    /// Before a picture: everybody in sight whom it has not noticed gets a
+    /// number to be named by.
+    pub fn number(&mut self) {
+        if self.w.sees_all() || self.w.me.watching {
+            return;
+        }
+        let here = self.w.here();
+        let mut far: Vec<(f32, ClientId)> = self
+            .w
+            .people
+            .values()
+            .filter(|p| p.alive && p.visible && !p.seen)
+            .map(|p| (self.w.whereabouts(p).distance(here), p.id))
+            .collect();
+        far.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, id) in far.into_iter().take(40) {
+            let (at, pos) = (self.w.now, self.w.whereabouts(&self.w.people[&id]));
+            if let Some(m) = self.marks.iter_mut().find(|m| m.id == id) {
+                (m.at, m.pos) = (at, pos);
+                continue;
+            }
+            // (Digits that are not easily taken for one another, and not a
+            // number somebody has.)
+            const DIGITS: [u32; 6] = [2, 3, 4, 6, 7, 9];
+            for n in 0..200 {
+                let digits = if n < 100 { 3 } else { 4 };
+                let number = (0..digits).fold(0, |v, _| v * 10 + DIGITS[self.rng.below(6)]);
+                if !self.w.people.contains_key(&number)
+                    && number != self.w.id
+                    && self.marks.iter().all(|m| m.number != number)
+                {
+                    self.marks.push(Mark {
+                        number,
+                        id,
+                        at,
+                        pos,
+                    });
+                    break;
+                }
+            }
+        }
+    }
+
+    /// What somebody it has not noticed is called in a picture (0: nothing).
+    pub fn mark_of(&self, id: ClientId) -> u32 {
+        self.marks
+            .iter()
+            .find(|m| m.id == id)
+            .map_or(0, |m| m.number)
+    }
+
+    /// Whom it may mean by a number, to fight, follow or look at them: those
+    /// it has noticed lately, and those it has found in a picture.
+    pub fn named(&self, n: u32) -> Result<ClientId, String> {
+        let w = &self.w;
+        let lately = |t: Option<f64>| t.is_some_and(|t| w.now - t < SHOWN);
+        let there = w.people.get(&n);
+        let none = || Err(format!("there is no player #{n} here"));
+        if w.sees_all() || w.me.watching {
+            return there.map_or_else(none, |p| Ok(p.id));
+        }
+        if there.is_some_and(|p| w.named.contains(&n) || lately(p.last_seen)) {
+            return Ok(n);
+        }
+        if there.is_some() {
+            return Err(format!(
+                "you have not noticed #{n}, so you do not know where they are. Farther off you name people by the number of three digits written over them in a picture (view=around)"
+            ));
+        }
+        if w.now < self.unsure.get() {
+            return Err(format!(
+                "#{n}: a moment ago you gave a number that was in none of your pictures. Look at the latest one, and try again in a few seconds"
+            ));
+        }
+        if let Some(m) = self.marks.iter().find(|m| m.number == n) {
+            return Ok(m.id);
+        }
+        self.unsure.set(w.now + UNSURE);
+        Err(format!(
+            "none of your pictures of the last {SHOWN:.0} s has a #{n}: look again at the numbers over the red marks"
+        ))
+    }
+
+    /// Where it does not notice everybody: once whom it named is down, or
+    /// gone for a while, it fights as it did before.
+    fn let_go(&mut self) {
+        let now = self.w.now;
+        let named = std::mem::take(&mut self.w.named);
+        self.marks.retain_mut(|m| {
+            if named.contains(&m.id) {
+                m.at = now;
+            }
+            now - m.at < SHOWN && self.w.people.get(&m.id).is_some_and(|p| p.alive)
+        });
+        self.w.named = named;
+        let Fight::Only(id) = self.orders.fight else {
+            return;
+        };
+        let lately = |t: f64| now - t < 12.0;
+        let there =
+            |p: &Person| p.alive && (lately(self.named_at) || p.last_seen.is_some_and(lately));
+        if self.w.sees_all() || self.w.people.get(&id).is_some_and(there) {
+            return;
+        }
+        self.orders.fight = self.before;
+        let next = match self.before {
+            Fight::Free if self.w.range > 0.0 => "you fight whom you notice, as before",
+            Fight::Return if self.w.range > 0.0 => "you only shoot back, as before",
+            _ => "you fight nobody until you name the next one",
+        };
+        self.w
+            .tell(Kind::Clear, format!("#{id} is down or gone: {next}"));
     }
 
     pub fn run_steps(&mut self, steps: Vec<Step>) {
@@ -330,6 +501,8 @@ impl Pilot {
         self.way_left = None;
         let mut k = Keys::default();
         let on = self.w.stage == Stage::Live && self.w.me.alive && !self.w.me.watching;
+        self.let_go();
+        self.name();
         if on {
             if self.steps.is_empty() {
                 self.auto(dt, &mut k);
@@ -415,6 +588,14 @@ impl Pilot {
             return;
         }
         self.tend();
+        // Shot at by somebody it has not noticed: out of their sight. Who
+        // that is, its player has to find out.
+        if !matches!(self.orders.style, Style::Push | Style::Stand)
+            && self.w.struck.is_some_and(|(t, _)| self.w.now - t < 3.0)
+        {
+            self.shy = self.shy.max(1.0);
+            self.hide(dt);
+        }
         if let Some((goal, dist)) = self.ring_calls() {
             self.doing = format!("back into the ring, {dist:.0} m");
             self.toward(goal, 1.0, dt, k);
@@ -457,7 +638,14 @@ impl Pilot {
 
     /// Whether the orders let it shoot at someone.
     fn may_shoot(&self, p: &Person) -> bool {
-        match self.orders.fight {
+        // (Whom it has named it takes on besides those who come near, where
+        // it does not notice everybody.)
+        let too = matches!(self.orders.fight, Fight::Only(_)) && !self.w.sees_all();
+        self.lets(self.orders.fight, p) || (too && self.lets(self.before, p))
+    }
+
+    fn lets(&self, how: Fight, p: &Person) -> bool {
+        match how {
             Fight::Free => true,
             Fight::Hold => false,
             Fight::Return => {
@@ -474,8 +662,14 @@ impl Pilot {
         wrap_angle(yaw - p.yaw).abs() < 0.35
     }
 
+    /// How far off someone in sight is, whether it has noticed them or not.
+    pub fn how_far(&self, id: ClientId) -> Option<f32> {
+        let p = self.w.people.get(&id).filter(|p| p.visible)?;
+        Some(self.w.whereabouts(p).distance(self.w.here()))
+    }
+
     /// How far its best gun is of use (m).
-    fn reach(&self) -> f32 {
+    pub fn reach(&self) -> f32 {
         self.w
             .me
             .inv
@@ -519,6 +713,9 @@ impl Pilot {
                 s += p.dealt * 0.5;
                 if self.aim.on == Some(p.id) {
                     s += 25.0;
+                }
+                if self.orders.fight == Fight::Only(p.id) {
+                    s += 60.0;
                 }
                 if p.tank.is_some() && !driving {
                     s -= 80.0;
@@ -762,6 +959,14 @@ impl Pilot {
                 at + Vec3::new(0.0, up, 0.0)
             })
             .collect();
+        // Whoever hit it from farther off than it notices people is over
+        // there somewhere.
+        if let Some((t, way)) = self.w.struck
+            && now - t <= within
+        {
+            let at = here + way * 40.0;
+            v.push(self.w.field.ground(at.x, at.z) + Vec3::new(0.0, 1.6, 0.0));
+        }
         v.sort_by(|a, b| a.distance(here).total_cmp(&b.distance(here)));
         v.truncate(5);
         v
@@ -1686,7 +1891,8 @@ impl Pilot {
             let (yaw, pitch) = (yaw + off.0, pitch + off.1 * 0.5);
             let step = self.hands.turn * dt;
             self.yaw = turn(self.yaw, yaw, step);
-            self.pitch = (self.pitch + (pitch - self.pitch).clamp(-step, step)).clamp(-0.17, 0.5);
+            self.pitch = (self.pitch + (pitch - self.pitch).clamp(-step, step))
+                .clamp(TANK_PITCH.0, TANK_PITCH.1);
             let on = wrap_angle(yaw - self.yaw).abs() < (1.2 / dist).max(0.01)
                 && (pitch - self.pitch).abs() < 0.03;
             // Its own blast hurts the tank.
@@ -1696,7 +1902,15 @@ impl Pilot {
             if dist < 11.0 && p.tank.is_none() {
                 ram = Some(at);
             }
-            self.doing = format!("in the tank, firing at {}, {dist:.0} m", self.w.name_of(id));
+            let name = self.w.name_of(id);
+            self.doing = format!("in the tank, firing at {name}, {dist:.0} m");
+            // (From a hill the gun does not go down to those at its foot:
+            // down to them.)
+            if pitch < TANK_PITCH.0 - 0.03 && self.orders.style != Style::Stand {
+                ram = Some(at);
+                self.doing =
+                    format!("in the tank, coming down: the gun does not reach {name}, {dist:.0} m");
+            }
         } else {
             self.aim.rest();
         }

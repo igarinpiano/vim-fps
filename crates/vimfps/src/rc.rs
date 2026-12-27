@@ -34,6 +34,7 @@ const VALUE_KEYS: &[&str] = &[
     "admin-port",
     "admin-bind",
     "ai-skill",
+    "ai-range",
     "set",
 ];
 /// `host` keys that are switches (`tunnel`, or `tunnel=on` / `tunnel=off`).
@@ -451,6 +452,13 @@ mod tests {
             ]
         );
         assert_eq!(h.count, 7);
+        assert!(h.warnings.is_empty(), "{:?}", h.warnings);
+    }
+
+    #[test]
+    fn terms_for_ai_players() {
+        let h = host_lines("host ai-skill=4 ai_range=25\nhost no-ai\n", Path::new("."));
+        assert_eq!(h.args, ["--ai-skill", "4", "--ai-range", "25", "--no-ai"]);
         assert!(h.warnings.is_empty(), "{:?}", h.warnings);
     }
 

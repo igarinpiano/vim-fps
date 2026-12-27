@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::net::IpAddr;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use vimfps_core::protocol::{AdminMsg, AdminState, BotOrder, MatchSettings, Phase};
 use vimfps_core::sim::{BOT_SKILL_NAMES, MAX_BOTS, MAX_TIME_LIMIT};
@@ -223,16 +223,29 @@ pub const HELP: &str = "\
   ai                  AI の参加者 (MCP) の一覧と、つなぐための URL
   ai on|off           AI を参加させるか
   ai 1〜5             AI の腕前 (反応・照準) をすぐ変える
+  ai range 距離       AI が自分で気づく距離 (m、0〜250)。この中の敵とだけ体が自動で
+                      戦う。もっと遠い敵は、AI が画像で見つけて指す (0: 画像だけ)
   kick 名前|番号      退出させる
   watch 名前|番号     観戦に回す
   say テキスト        全員にメッセージ
   admins              管理ページの URL (鍵つき)
   help                この説明";
 
-/// `ai`: whether AI players are let in, and how good their hands are
-/// (`skill`; 0: none are let in). `urls`: where they connect.
-pub fn ai(room: &Room, skill: &AtomicU8, urls: &[String], word: &str) -> Result<String, String> {
+/// `ai`: whether AI players are let in, how good their hands are, and how far
+/// off they notice people. `urls`: where they connect.
+pub fn ai(
+    room: &Room,
+    terms: &crate::ai::Terms,
+    urls: &[String],
+    word: &str,
+) -> Result<String, String> {
+    let (skill, range) = (&terms.skill, &terms.range);
     let now = skill.load(Ordering::Relaxed);
+    let far = || match range.load(Ordering::Relaxed) {
+        0 => "自分では気づかない (画像で見つけて指した相手とだけ戦う)".to_string(),
+        r if r >= crate::ai::ALL_IN_SIGHT => "見える敵すべて".into(),
+        r => format!("{r} m (もっと遠い敵は、画像で見つけて指す)"),
+    };
     let name = |l: u8| BOT_SKILL_NAMES[l.clamp(1, 5) as usize - 1];
     match word {
         "" | "?" => {
@@ -246,7 +259,11 @@ pub fn ai(room: &Room, skill: &AtomicU8, urls: &[String], word: &str) -> Result<
             let mut out = if now == 0 {
                 "AI は参加できません (ai on で参加できるようになります)".to_string()
             } else {
-                format!("AI は参加できます (腕前 {now} {})", name(now))
+                format!(
+                    "AI は参加できます (腕前 {now} {})\n  気づく距離: {}",
+                    name(now),
+                    far()
+                )
             };
             if !who.is_empty() {
                 out.push_str(&format!("\n  いまいる AI: {}", who.join(", ")));
@@ -267,13 +284,37 @@ pub fn ai(room: &Room, skill: &AtomicU8, urls: &[String], word: &str) -> Result<
             let l = skill.load(Ordering::Relaxed);
             Ok(format!("AI が参加できます (腕前 {l} {})", name(l)))
         }
-        _ => match word.parse::<u8>() {
-            Ok(l @ 1..=5) => {
-                skill.store(l, Ordering::Relaxed);
-                Ok(format!("AI の腕前: {l} ({})", name(l)))
+        _ => {
+            if let Some(to) = word.strip_prefix("range") {
+                let to = to
+                    .trim_start_matches([' ', '='])
+                    .trim_end_matches('m')
+                    .trim();
+                if to.is_empty() {
+                    return Ok(format!("AI が気づく距離: {}", far()));
+                }
+                let to = to.parse::<u32>().ok();
+                return match to.filter(|r| *r <= crate::ai::ALL_IN_SIGHT) {
+                    Some(r) => {
+                        range.store(r, Ordering::Relaxed);
+                        Ok(format!("AI が気づく距離: {}", far()))
+                    }
+                    None => Err(
+                        "ai range 0〜250 (m) で指定してください。0: 画像だけ、250: 見える敵すべて"
+                            .into(),
+                    ),
+                };
             }
-            _ => Err("ai on、ai off か ai 1〜5 で指定してください".into()),
-        },
+            match word.parse::<u8>() {
+                Ok(l @ 1..=5) => {
+                    skill.store(l, Ordering::Relaxed);
+                    Ok(format!("AI の腕前: {l} ({})", name(l)))
+                }
+                _ => {
+                    Err("ai on、ai off、ai 1〜5、ai range 0〜250 のどれかで指定してください".into())
+                }
+            }
+        }
     }
 }
 
@@ -604,6 +645,36 @@ mod tests {
         assert!(parse_admins(&["a:short".into()]).is_err());
         assert!(parse_admins(&["x:samesame1".into(), "y:samesame1".into()]).is_err());
         assert_ne!(new_key(), new_key());
+    }
+
+    #[test]
+    fn terms_for_ai_players() {
+        let room = Room::new(Config::default());
+        let terms = crate::ai::Terms::new(3, 25);
+        let say = |w: &str| ai(&room, &terms, &["http://x/mcp".into()], w);
+        let now = || {
+            let [skill, range] = [terms.skill.load(Ordering::Relaxed) as u32, {
+                terms.range.load(Ordering::Relaxed)
+            }];
+            (skill, range)
+        };
+        let all = say("").unwrap();
+        assert!(all.contains("腕前 3") && all.contains("25 m") && all.contains("http://x/mcp"));
+        assert!(say("range 0").unwrap().contains("画像で見つけて"));
+        assert_eq!(now(), (3, 0));
+        assert!(say("range=250").unwrap().contains("見える敵すべて"));
+        assert!(say("range 40m").unwrap().contains("40 m"));
+        assert!(say("range").unwrap().contains("40 m"));
+        assert_eq!(now(), (3, 40));
+        for wrong in ["range 251", "range -5", "range x", "ranger", "6", "0"] {
+            assert!(say(wrong).is_err(), "{wrong}");
+        }
+        assert_eq!(now(), (3, 40));
+        say("off").unwrap();
+        assert_eq!(now(), (0, 40));
+        say("on").unwrap();
+        say("5").unwrap();
+        assert_eq!(now(), (5, 40));
     }
 
     #[test]

@@ -13,8 +13,8 @@ import { clamp, emit, setText } from './adminstate.js';
 ///   kind: 'number' | 'choice' | 'list' | 'button'
 ///   get(): the value now; set(v): changes it
 ///   off(): why it cannot be changed now ('' when it can)
-///   number: min, max, unit; none: what no value (null) is called; from:
-///     where no value starts counting
+///   number: min, max, unit; by: how much one step is; none: what no value
+///     (null) is called; from: where no value starts counting
 ///   choice: options, [[value, label], ...]
 ///   list: text(): what is picked, chips(): its colours; open(row)
 ///   button: text(), run()
@@ -169,7 +169,7 @@ export class Row {
   step(n) {
     const { def } = this;
     const v = def.get();
-    if (def.kind === 'number') this.put(v == null ? def.from : v + n);
+    if (def.kind === 'number') this.put(v == null ? def.from : v + n * (def.by || 1));
     else if (def.kind === 'choice') {
       const at = def.options.findIndex(([o]) => o === v);
       const len = def.options.length;

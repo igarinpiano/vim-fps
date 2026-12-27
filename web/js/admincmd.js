@@ -18,7 +18,7 @@ export const HOST_COMMANDS = [
   ['bots', '数 / 強さ:数 …', 'bot の数 (5:5 4:2 なら強さ 5 を 5 体、4 を 2 体)'],
   ['order', '並べ方', 'bot の番号の振り方'],
   ['level', '名前 1〜5', 'bot の強さ (all で全員)'],
-  ['ai', 'on / off / 1〜5', 'AI の参加者 (MCP) を入れるか、その腕前'],
+  ['ai', 'on / off / 1〜5 / range 距離', 'AI の参加者 (MCP) を入れるか、その腕前と、敵に気づく距離'],
   ['kick', '名前', '退出させる'],
   ['watch', '名前', '観戦に回す'],
   ['say', 'ことば', '全員にメッセージを送る'],
@@ -53,6 +53,15 @@ const RULES = [
   ['tanks=', '戦車 on / off'],
 ];
 const SWITCHES = ['respawn', 'ring', 'tanks'];
+
+/// How far off AI players may notice people (m).
+const AI_RANGES = [
+  ['0', '画像で見つけた相手とだけ戦う'],
+  ['15', 'すぐそばだけ'],
+  ['25', '近くの敵だけ (初期値)'],
+  ['50', '中くらいの距離まで'],
+  ['250', '見える敵すべて'],
+];
 
 /// The options of :set that a host may set for everyone.
 export const SHARED = Object.keys(OPTIONS).filter((k) => !OPTIONS[k].own);
@@ -123,9 +132,14 @@ export function candidates(line, { names = [], bots = [], now = [] } = {}) {
     case 'auto':
       cands = oneOf([['on', '自動で次の試合へ'], ['off', '管理者が開始するまで待機']]);
       break;
-    case 'ai':
-      cands = oneOf([['on', 'AI の参加者を入れる'], ['off', '新しく入れない'], ...['とても弱い', '弱い', '普通', '強い', 'とても強い'].map((t, i) => [String(i + 1), `腕前: ${t}`])]);
+    case 'ai': {
+      const far = rest.match(/^range\s+(\S*)$/);
+      if (far) {
+        head += rest.slice(0, rest.length - far[1].length);
+        cands = AI_RANGES.filter(([m]) => m.startsWith(far[1]));
+      } else cands = oneOf([['on', 'AI の参加者を入れる'], ['off', '新しく入れない'], ...['とても弱い', '弱い', '普通', '強い', 'とても強い'].map((t, i) => [String(i + 1), `腕前: ${t}`]), ['range', '敵に気づく距離 (m)']]);
       break;
+    }
     case 'order':
       cands = oneOf([['strong', '強い順'], ['weak', '弱い順'], ['random', 'ランダム']]);
       break;

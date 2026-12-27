@@ -167,7 +167,7 @@ impl Pilot {
             out.push((what, p.pos, d));
         }
         for t in &self.w.tanks {
-            if Some(t.id) == self.w.me.tank {
+            if Some(t.id) == self.w.me.tank || !self.w.knows_tank(t) {
                 continue;
             }
             let at = Vec3::new(t.x, t.y, t.z);
@@ -418,6 +418,12 @@ impl Pilot {
                 let _ = writeln!(s, "  and {} more, farther away", views.len() - 10);
             }
         }
+        if w.strangers() {
+            let _ = writeln!(
+                s,
+                "FARTHER OFF somebody is in sight whom you have not noticed. Find the red marks in the picture (view=around), and name one by the number over it"
+            );
+        }
         let gone = self.memories();
         if !gone.is_empty() {
             let _ = writeln!(s, "OUT OF SIGHT NOW");
@@ -453,11 +459,13 @@ impl Pilot {
                     } else {
                         String::new()
                     };
-                    format!(
-                        "{what}{times} {:.0} m {}{ago}",
-                        (*at - here).length(),
-                        point(bearing(*at - here))
-                    )
+                    let d = *at - here;
+                    let far = if w.tells(*at) {
+                        format!(" {:.0} m", d.length())
+                    } else {
+                        String::new()
+                    };
+                    format!("{what}{times}{far} {}{ago}", point(bearing(d)))
                 })
                 .collect();
             let _ = writeln!(s, "HEARD {}", list.join("; "));
@@ -516,13 +524,19 @@ impl Pilot {
                     return format!("{} {}/{} down", self.w.name_of(p.id), p.kills, p.deaths);
                 }
                 let gun = p.gun.map_or("", |g| g.stats().name);
+                // (Where the players are to look for each other, those who
+                // watch are not told either: the pictures show it.)
+                let at = if self.w.sees_all() {
+                    format!(" at {}", xy(self.w.whereabouts(p)))
+                } else {
+                    String::new()
+                };
                 format!(
-                    "{} {}/{} {:.0} health at {} {gun}{}",
+                    "{} {}/{} {:.0} health{at} {gun}{}",
                     self.w.name_of(p.id),
                     p.kills,
                     p.deaths,
                     p.hp.unwrap_or(100.0),
-                    xy(self.w.whereabouts(p)),
                     if p.tank.is_some() { " in a tank" } else { "" }
                 )
             })
@@ -546,10 +560,19 @@ impl Pilot {
             Stage::Countdown(t) | Stage::Results(t) => t,
             _ => w.left,
         };
+        // (As little as the text tells: see `live_text` and `watch_text`.)
+        let hidden = w.me.watching && !w.sees_all();
         let people: Vec<Value> = self
             .views()
             .iter()
             .map(|v| {
+                if hidden {
+                    return json!({
+                        "id": v.p.id, "name": v.p.name, "kind": v.kind(),
+                        "gun": v.p.gun, "health": v.p.hp,
+                        "kills": v.p.kills, "deaths": v.p.deaths,
+                    });
+                }
                 json!({
                     "id": v.p.id, "name": v.p.name, "kind": v.kind(),
                     "pos": pos(v.at), "distance": r1(v.dist), "bearing": r1(v.deg),
@@ -579,6 +602,10 @@ impl Pilot {
             .sounds()
             .iter()
             .map(|(what, at, n, ago)| {
+                if !w.tells(*at) {
+                    return json!({"what": what, "from": point(bearing(*at - here)),
+                        "times": n, "seconds_ago": r1(*ago as f32)});
+                }
                 json!({"what": what, "pos": pos(*at), "distance": r1((*at - here).length()),
                     "bearing": r1(bearing(*at - here)), "times": n, "seconds_ago": r1(*ago as f32)})
             })
@@ -586,6 +613,7 @@ impl Pilot {
         let tanks: Vec<Value> = w
             .tanks
             .iter()
+            .filter(|t| w.knows_tank(t))
             .map(|t| {
                 let at = Vec3::new(t.x, t.y, t.z);
                 json!({"name": format!("T{}", t.id + 1), "pos": pos(at),
@@ -631,6 +659,8 @@ impl Pilot {
                 "inside_by": r1(r.r - (here.x - r.x).hypot(here.z - r.z)),
             })),
             "in_sight": people, "out_of_sight": gone, "heard": heard,
+            "notices_within": (!w.sees_all()).then_some(w.range),
+            "farther_off": w.strangers(),
             "grenades": w.grenades.iter().map(|g| {
                 let at = Vec3::new(g.x, g.y, g.z);
                 json!({"pos": pos(at), "distance": r1((at - here).length()), "bearing": r1(bearing(at - here))})
@@ -668,7 +698,7 @@ impl Pilot {
                 sign,
             });
         }
-        for t in &w.tanks {
+        for t in w.tanks.iter().filter(|t| w.knows_tank(t)) {
             marks.push(Mark {
                 pos: Vec3::new(t.x, t.y, t.z),
                 sign: 'T',
@@ -684,7 +714,9 @@ impl Pilot {
                 key.push(format!("{sign} {text}"));
             }
         };
-        for v in self.views() {
+        // (Not for those who watch where words do not tell it.)
+        let hidden = w.me.watching && !w.sees_all();
+        for v in self.views().into_iter().filter(|_| !hidden) {
             put(v.at, format!("{} (in sight)", v.name), &mut marks, &mut key);
         }
         for (v, ago) in self.memories() {
@@ -695,7 +727,8 @@ impl Pilot {
                 &mut key,
             );
         }
-        for (what, at, _, ago) in self.sounds().into_iter().take(4) {
+        let heard = self.sounds().into_iter().filter(|s| w.tells(s.1));
+        for (what, at, _, ago) in heard.take(4) {
             put(at, format!("{what} ({ago:.0} s ago)"), &mut marks, &mut key);
         }
         if !w.me.watching {
@@ -951,9 +984,16 @@ pub fn rules_text(p: &Pilot) -> String {
             sp.ring_radii, sp.ring_dps
         );
     }
+    let (from, notice) = if w.sees_all() {
+        ("with their place, as on the map".to_string(), "")
+    } else {
+        let far = w.range;
+        let near = format!("from which way; from where only within {far:.0} m");
+        (near, "; whom of them you notice, the host says (below)")
+    };
     let _ = writeln!(
         s,
-        "HEARING shots anywhere on the field (with their place, as on the map), running steps within {STEPS} m. SIGHT {} m in a clear line, all round.",
+        "HEARING shots anywhere on the field ({from}), running steps within {STEPS} m. SIGHT {} m in a clear line, all round{notice}.",
         super::world::SIGHT
     );
     s.push_str(COORDS);
