@@ -11,20 +11,27 @@
 //!   body.rs    hands (aiming) and feet (the way round)
 //!   world.rs   what the player knows
 //!   field.rs   the ground, its places and its cover
+//!   film.rs    pictures of the moment, and the last seconds again
+//!   scene.rs   the match as shapes, seen from an eye or from above
+//!   canvas.rs  points, lines and letters; PNG and GIF
 
 #[cfg(test)]
 mod arena;
 pub mod body;
+pub mod canvas;
 pub mod field;
+pub mod film;
 pub mod mcp;
 pub mod pilot;
 pub mod report;
+pub mod scene;
 pub mod stdio;
 pub mod tools;
 pub mod world;
 
 use crate::server::Event;
 use field::Field;
+use film::{Plan, Reel, Shelf};
 use pilot::Pilot;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -43,6 +50,8 @@ pub const DEFAULT_SKILL: u8 = 3;
 const JOINS: usize = 20;
 /// Calls one player may make in a second.
 const CALLS: f32 = 30.0;
+/// A picture is work: it counts as so many.
+const PICTURE: f32 = 8.0;
 
 /// What a tool call comes to.
 #[derive(Debug, Clone, PartialEq)]
@@ -50,7 +59,24 @@ pub struct Answer {
     pub text: String,
     /// The same as data, when it was asked for.
     pub data: Option<Value>,
+    pub pictures: Vec<Picture>,
+    /// Files kept on the host for people to open: what they are, and the
+    /// names. (Whoever carries the answer knows the address: see mcp.rs.)
+    pub links: Vec<(String, String)>,
     pub error: bool,
+}
+
+/// An image, in base64 as MCP has it.
+#[derive(Clone, PartialEq)]
+pub struct Picture {
+    pub mime: String,
+    pub data: String,
+}
+
+impl std::fmt::Debug for Picture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({} characters)", self.mime, self.data.len())
+    }
 }
 
 impl Answer {
@@ -58,15 +84,16 @@ impl Answer {
         Answer {
             text: text.into(),
             data: None,
+            pictures: Vec::new(),
+            links: Vec::new(),
             error: false,
         }
     }
 
     pub fn err(text: impl Into<String>) -> Answer {
         Answer {
-            text: text.into(),
-            data: None,
             error: true,
+            ..Answer::ok(text)
         }
     }
 }
@@ -96,6 +123,8 @@ pub struct Hub {
     /// How good their hands are, 0: none are let in.
     skill: Arc<AtomicU8>,
     joins: Mutex<Vec<Instant>>,
+    /// The pictures taken last, for people to open.
+    pub shelf: Arc<Shelf>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -110,6 +139,7 @@ impl Hub {
             field: Mutex::new(None),
             skill,
             joins: Mutex::new(Vec::new()),
+            shelf: Arc::default(),
         }
     }
 
@@ -139,10 +169,17 @@ impl Hub {
             let now = Instant::now();
             s.tokens = (s.tokens + now.duration_since(s.at).as_secs_f32() * CALLS).min(CALLS);
             s.at = now;
-            if s.tokens < 1.0 {
-                return Answer::err("too many calls: at most 30 a second");
+            let cost = if matches!(tool, "picture" | "replay")
+                || tools::wants_picture(&args) == Ok(true)
+            {
+                PICTURE
+            } else {
+                1.0
+            };
+            if s.tokens < cost {
+                return Answer::err("too many calls: at most 30 a second, or 3 pictures");
             }
-            s.tokens -= 1.0;
+            s.tokens -= cost;
             s.asks.clone()
         };
         let (reply, answer) = oneshot::channel();
@@ -281,6 +318,9 @@ impl Hub {
             asked: 0.0,
             idle: false,
             pinged: 0.0,
+            reel: Reel::default(),
+            shelf: self.shelf.clone(),
+            drawing: Arc::default(),
         };
         let mut ready = Some(ready);
         let mut tick = tokio::time::interval(Duration::from_millis(16));
@@ -361,6 +401,8 @@ struct Waiting {
     /// It waits for its steps to be done.
     steps: bool,
     json: bool,
+    /// With an image of what is in front of it then.
+    picture: bool,
     reply: oneshot::Sender<Answer>,
 }
 
@@ -372,7 +414,15 @@ struct Desk {
     asked: f64,
     idle: bool,
     pinged: f64,
+    /// The last seconds, to be seen again.
+    reel: Reel,
+    shelf: Arc<Shelf>,
+    /// Held by every picture still to be drawn for this player.
+    drawing: Arc<()>,
 }
+
+/// Pictures one player may be waiting for.
+const DRAWING: usize = 3;
 
 impl Desk {
     /// The first report, with the rules.
@@ -389,12 +439,56 @@ impl Desk {
         if json {
             let data = self.pilot.json(&news);
             return Answer {
-                text: data.to_string(),
-                data: Some(data),
-                error: false,
+                data: Some(data.clone()),
+                ..Answer::ok(data.to_string())
             };
         }
         Answer::ok(self.pilot.text(&news, full).trim_end())
+    }
+
+    /// Has a picture drawn, and then answers: with it alone, or with what
+    /// there was to say anyway.
+    fn draw(
+        &self,
+        plan: Result<Plan, String>,
+        said: Option<Answer>,
+        reply: oneshot::Sender<Answer>,
+    ) {
+        let plan = plan.and_then(|p| {
+            if Arc::strong_count(&self.drawing) > DRAWING {
+                return Err("your last pictures are still being drawn".into());
+            }
+            Ok(p)
+        });
+        let (plan, said) = match (plan, said) {
+            (Ok(p), said) => (p, said),
+            (Err(e), None) => {
+                let _ = reply.send(Answer::err(e));
+                return;
+            }
+            (Err(e), Some(mut a)) => {
+                a.text = format!("{}\n(No picture: {e}.)", a.text);
+                let _ = reply.send(a);
+                return;
+            }
+        };
+        let shelf = self.shelf.clone();
+        let drawing = self.drawing.clone();
+        tokio::spawn(async move {
+            let mut a = shelf.develop(plan).await;
+            drop(drawing);
+            if let Some(s) = said {
+                a.text = format!("{}\n\nTHE PICTURE\n{}", s.text, a.text);
+                a.data = s.data;
+                a.error = s.error;
+            }
+            let _ = reply.send(a);
+        });
+    }
+
+    /// What is in front of it now.
+    fn snapshot(&mut self) -> Result<Plan, String> {
+        film::picture(&film::Order::default(), &self.pilot, &mut self.reel)
     }
 
     /// Takes a call. What to say to everyone, and whether to leave.
@@ -404,10 +498,35 @@ impl Desk {
         self.idle = false;
         let Ask { tool, args, reply } = ask;
         let json = tools::wants_json(&args);
+        let picture = match tools::wants_picture(&args) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = reply.send(Answer::err(e));
+                return (None, false);
+            }
+        };
         let mut say = None;
         let answer =
             match tool.as_str() {
+                "look" if picture => {
+                    let said = self.report(json, true);
+                    let plan = self.snapshot();
+                    self.draw(plan, Some(said), reply);
+                    return (None, false);
+                }
                 "look" => Some(self.report(json, true)),
+                "picture" => {
+                    let plan = tools::parse_picture(&args, &self.pilot)
+                        .and_then(|o| film::picture(&o, &self.pilot, &mut self.reel));
+                    self.draw(plan, None, reply);
+                    return (None, false);
+                }
+                "replay" => {
+                    let plan = tools::parse_replay(&args, &self.pilot)
+                        .and_then(|o| film::again(&o, &self.pilot, &self.reel));
+                    self.draw(plan, None, reply);
+                    return (None, false);
+                }
                 "map" => Some(match tools::parse_map(&args, &self.pilot) {
                     Ok((at, r)) => Answer::ok(self.pilot.map_text(at, r)),
                     Err(e) => Answer::err(e),
@@ -443,7 +562,12 @@ impl Desk {
                             self.pilot.w.news.iter().any(|n| {
                                 matches!(n.kind, Kind::Death | Kind::Respawn | Kind::Phase)
                             });
-                        if stale || secs <= 0.0 {
+                        if (stale || secs <= 0.0) && picture {
+                            let said = self.report(json, false);
+                            let plan = self.snapshot();
+                            self.draw(plan, Some(said), reply);
+                            return (say, false);
+                        } else if stale || secs <= 0.0 {
                             Some(self.report(json, false))
                         } else {
                             self.start(Waiting {
@@ -453,6 +577,7 @@ impl Desk {
                                 woken: None,
                                 steps: false,
                                 json,
+                                picture,
                                 reply,
                             });
                             return (say, false);
@@ -469,6 +594,7 @@ impl Desk {
                             woken: None,
                             steps: true,
                             json,
+                            picture,
                             reply,
                         });
                         return (None, false);
@@ -516,6 +642,7 @@ impl Desk {
 
     fn tick(&mut self, dt: f32) -> Vec<ClientMsg> {
         let mut out = self.pilot.tick(dt);
+        self.reel.roll(&self.pilot);
         let now = self.pilot.w.now;
         // Nobody has called for a while: it stays out of trouble.
         if !self.idle && self.wait.is_none() && now - self.asked > tools::IDLE {
@@ -566,7 +693,12 @@ impl Desk {
             || (w.steps && self.pilot.steps.is_empty());
         if done && let Some(w) = self.wait.take() {
             let a = self.report(w.json, false);
-            let _ = w.reply.send(a);
+            if w.picture {
+                let plan = self.snapshot();
+                self.draw(plan, Some(a), w.reply);
+            } else {
+                let _ = w.reply.send(a);
+            }
         }
         out
     }
@@ -690,6 +822,89 @@ mod tests {
         assert!(a.text.starts_with("you left"), "{}", a.text);
         assert!(call("look", json!({})).await.error);
         assert!(hub.call("look", json!({}), None).await.error, "no key");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ai_is_shown_pictures() {
+        let (hub, _) = host(quiet(), 3);
+        let key = enter(&hub, json!({"name": "Claude"})).await;
+        let call = async |tool: &str, mut args: Value| {
+            args["player"] = json!(key);
+            hub.call(tool, args, None).await
+        };
+        // With a report, now or after a while: the words first.
+        for (tool, args) in [
+            ("look", json!({"picture": true})),
+            ("act", json!({"wait": 0.6, "until": [], "picture": true})),
+            (
+                "control",
+                json!({"steps": [{"turn": 90}], "picture": "true"}),
+            ),
+        ] {
+            let a = call(tool, args).await;
+            assert!(!a.error && a.text.contains("YOU 100 health"), "{}", a.text);
+            let (_, about) = a.text.split_once("THE PICTURE\n").expect(tool);
+            assert!(about.starts_with("From your eyes, looking"), "{about}");
+            assert_eq!(a.pictures.len(), 1);
+            let (mime, png) = hub.shelf.fetch(&a.links[0].1).await.unwrap();
+            assert_eq!((mime, &png[1..4]), ("image/png", &b"PNG"[..]));
+            assert_eq!(canvas::base64(&png), a.pictures[0].data);
+        }
+        // As data, too.
+        let a = call("look", json!({"picture": true, "format": "json"})).await;
+        assert!(a.data.is_some() && a.pictures.len() == 1);
+        // By itself, and the last seconds.
+        let a = call("picture", json!({"view": "above", "size": "small"})).await;
+        assert!(!a.error && a.pictures.len() == 1, "{}", a.text);
+        let a = call("replay", json!({"seconds": 1})).await;
+        assert!(a.text.starts_with("The last "), "{}", a.text);
+        assert!(a.links[0].1.ends_with(".gif") && a.pictures.len() == 1);
+        // Without: only words.
+        let a = call("look", json!({})).await;
+        assert!(a.pictures.is_empty() && a.links.is_empty());
+        for (tool, args) in [
+            ("look", json!({"picture": "maybe"})),
+            ("picture", json!({"view": "inside"})),
+            ("replay", json!({"moment": "kill"})),
+        ] {
+            let a = call(tool, args.clone()).await;
+            assert!(
+                a.error && a.pictures.is_empty(),
+                "{tool} {args}: {}",
+                a.text
+            );
+        }
+        // Not without end: so many a second, and so many at a time.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let many = (0..8).map(|_| call("picture", json!({"size": "small"})));
+        let done = futures_all(many).await;
+        let said =
+            |a: &Answer| a.error && (a.text.contains("too many") || a.text.contains("still"));
+        assert!(done.iter().any(said), "nobody was turned away");
+        assert!(done.iter().any(|a| !a.error));
+        assert!(done.iter().all(|a| !a.error || said(a)));
+    }
+
+    /// All of them at once.
+    async fn futures_all<F: Future<Output = Answer>>(list: impl Iterator<Item = F>) -> Vec<Answer> {
+        let mut list: Vec<_> = list.map(Box::pin).collect();
+        let mut out: Vec<Option<Answer>> = list.iter().map(|_| None).collect();
+        std::future::poll_fn(|cx| {
+            for (f, o) in list.iter_mut().zip(&mut out) {
+                if o.is_none()
+                    && let std::task::Poll::Ready(a) = f.as_mut().poll(cx)
+                {
+                    *o = Some(a);
+                }
+            }
+            if out.iter().all(Option::is_some) {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+        out.into_iter().flatten().collect()
     }
 
     #[tokio::test(flavor = "multi_thread")]

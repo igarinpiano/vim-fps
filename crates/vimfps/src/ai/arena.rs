@@ -9,7 +9,12 @@ use std::sync::Arc;
 use vimfps_core::{ClientId, Config, PROTOCOL, Room, ServerMsg, Target};
 
 pub fn join(r: &mut Room, level: u8, seed: u64) -> (ClientId, Pilot) {
-    let id = r.join_as("pilot", None, PROTOCOL, false, true).unwrap();
+    enter(r, level, seed, false)
+}
+
+/// `watch`: only to watch.
+pub fn enter(r: &mut Room, level: u8, seed: u64, watch: bool) -> (ClientId, Pilot) {
+    let id = r.join_as("pilot", None, PROTOCOL, watch, true).unwrap();
     let mut pilot = None;
     for (to, m) in r.drain() {
         if to != Target::All && to != Target::One(id) {

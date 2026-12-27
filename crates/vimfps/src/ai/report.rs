@@ -20,10 +20,11 @@ fn r1(v: f32) -> f64 {
 
 /// "12,-40"
 pub fn xy(p: Vec3) -> String {
-    format!("{:.0},{:.0}", p.x, -p.z).replace("-0,", "0,")
+    // (Whole numbers have no -0.)
+    format!("{},{}", p.x.round() as i32, -p.z.round() as i32)
 }
 
-fn clock(secs: f32) -> String {
+pub fn clock(secs: f32) -> String {
     let s = secs.max(0.0).round() as u32;
     format!("{}:{:02}", s / 60, s % 60)
 }
@@ -40,10 +41,10 @@ fn slot_name(p: &Pilot) -> &'static str {
 }
 
 /// Everything about someone, seen from here.
-struct View<'a> {
-    p: &'a Person,
+pub struct View<'a> {
+    pub p: &'a Person,
     name: String,
-    at: Vec3,
+    pub at: Vec3,
     dist: f32,
     deg: f32,
     /// Degrees to the right of where one looks (left: negative).
@@ -70,7 +71,7 @@ impl Pilot {
     }
 
     /// Everyone in sight, the nearest first.
-    fn views(&self) -> Vec<View<'_>> {
+    pub fn views(&self) -> Vec<View<'_>> {
         let mut v: Vec<View> = self
             .w
             .in_sight()
@@ -81,7 +82,7 @@ impl Pilot {
     }
 
     /// Those it has lost sight of, the latest first: (view, seconds ago).
-    fn memories(&self) -> Vec<(View<'_>, f64)> {
+    pub fn memories(&self) -> Vec<(View<'_>, f64)> {
         let mut v: Vec<(View, f64)> = self
             .w
             .people
@@ -97,7 +98,7 @@ impl Pilot {
 
     /// What was heard of those out of sight: shots by where they came from
     /// (what, where, how many, seconds ago), and running steps.
-    fn sounds(&self) -> Vec<(String, Vec3, u32, f64)> {
+    pub fn sounds(&self) -> Vec<(String, Vec3, u32, f64)> {
         let mut out: Vec<(String, Vec3, u32, f64)> = Vec::new();
         for n in self.w.noises.iter().rev() {
             let what = match n.sound {

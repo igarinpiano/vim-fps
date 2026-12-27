@@ -247,7 +247,16 @@ Claude Code や Muse のような AI が、プレイヤーとして試合に参�
 | `control` | 体を直接動かす (歩く・向く・構える・撃つ・投げる・持ち替え・戦車の運転を、秒やメートルや発数で) |
 | `look` | いまの状況をすぐ見る (`format: "json"` で、プログラム向けのデータに) |
 | `map` / `rules` | まわりの地図 (文字で描いたもの) と場所の名前 / 武器などの数値 |
+| `picture` | いまの景色を**画像**で見る。自分の目から (`eyes`)、ぐるり 360° (`around`)、真上からの地図 (`above`) |
+| `replay` | 直前の数秒を見返す。9 コマを並べた**画像 1 枚**と、人が開ける**動く GIF** のリンク。最後のキルや、倒された場面も選べます |
 | `say` | チャットで話す |
+
+**画像と動画。** 「いまどんな景色？」「さっきのキルを見せて」と頼むと、AI が画像を受け取って答え、あなたがブラウザーで開けるリンク (`http://…/clip/….png` や `.gif`) も渡してくれます。
+- 画像には、見えている相手 (`#7`)・建物 (`B3`)・戦車 (`T2`) の名前が入り、AI はそのまま指示に使えます。`act`・`look`・`control` に `picture: true` を付けると、報告と一緒に目の前の景色も届きます
+- 観戦だけの AI は、好きな参加者の目から見られます。キルの場面を見返しながらの実況に使えます
+- 絵はホストが描きます。だれのテーマやスキンとも関係なく、基本の見た目です。壁の向こうの相手は写りません
+- MCP には動画を送る決まりがないので、AI には 9 コマの画像で渡します。画像 1 枚は 13 万文字ほどまでに収めます (Claude が一度に受け取れるのは約 15 万文字)
+- リンクを知っている人だけが開けます。新しい画像 40 枚と動画 8 本までが、ホストが動いている間だけ残ります
 
 **AI に分かること**は、人の画面に出ることと同じです。見えている敵 (`:set fov=360` と同じで全方向。壁の向こうは分かりません)、銃声と足音、マップ (アイテム・戦車・リング)、体力や弾、キルの通知、チャット。それを距離や方角の数字で受け取り、見失った敵の場所や、与えたダメージも覚えています。
 
@@ -690,7 +699,7 @@ node --test tests/web/*.test.mjs
 | `crates/vimfps-core` | ゲームのルール (マップ生成、武器、当たり判定、bot、通信メッセージ)。サーバーとブラウザで同じものを使います |
 | `crates/vimfps-wasm` | 練習モード用に `vimfps-core` をブラウザで動かす wasm |
 | `crates/vimfps` | CLI (`host` / `mcp` / `config` / `update`)。HTTP + WebSocket サーバー、`.vimfpsrc` の読み込み、Cloudflare Quick Tunnel、自己アップデート |
-| `crates/vimfps/src/ai/` | AI の参加者: MCP サーバー (`mcp.rs`)、道具 (`tools.rs`)、AI に渡す報告 (`report.rs`)、指示どおりに体を動かす部分 (`pilot.rs`)。`cargo test --release -p vimfps ai_score -- --ignored --nocapture` で、体の強さを bot と戦わせて測れます |
+| `crates/vimfps/src/ai/` | AI の参加者: MCP サーバー (`mcp.rs`)、道具 (`tools.rs`)、AI に渡す報告 (`report.rs`)、指示どおりに体を動かす部分 (`pilot.rs`)、画像と動画 (`film.rs`・`scene.rs`・`canvas.rs`)。`cargo test --release -p vimfps ai_score -- --ignored --nocapture` で、体の強さを bot と戦わせて測れます。`SKETCHES=フォルダー cargo test --release -p vimfps sketches -- --ignored` で、絵の見本をファイルに出せます |
 | `web/assets/` | ゲームと一緒に配る素材 (同梱のスキン: `skin.json`、効果音)。[`web/assets/README.md`](web/assets/README.md) |
 | `docs/` | 説明のページ ([`docs/config.md`](docs/config.md): 設定ファイルとスキン)。サイトには `scripts/md2html.py` で HTML にして載せます |
 | `web/` | ブラウザのクライアント (three.js、XP 風の UI とテーマ、Vim のキー処理) |

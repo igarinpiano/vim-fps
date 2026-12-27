@@ -248,6 +248,16 @@ impl Pilot {
         }
     }
 
+    /// Where it looks, in the game's own angles.
+    pub fn angles(&self) -> (f32, f32) {
+        (self.yaw, self.pitch)
+    }
+
+    /// Whether it aims down the sights.
+    pub fn aims(&self) -> bool {
+        self.sent.as_ref().is_some_and(|s| s.0.ads)
+    }
+
     /// Where it looks: a compass bearing, and degrees up.
     pub fn facing(&self) -> (f32, f32) {
         (bearing_of(self.yaw), self.pitch.to_degrees())

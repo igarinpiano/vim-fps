@@ -396,6 +396,7 @@ async fn host(args: HostArgs) -> i32 {
                 .options(crate::ai::mcp::options)
                 .fallback(crate::ai::mcp::no_method),
         )
+        .route("/clip/{name}", get(crate::ai::mcp::clip))
         .layer(axum::extract::DefaultBodyLimit::max(
             crate::ai::mcp::MAX_BODY,
         ))

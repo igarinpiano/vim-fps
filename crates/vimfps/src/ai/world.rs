@@ -6,6 +6,7 @@
 //! behind a wall is. The screen does not show it, so it is left out.)
 
 use super::field::{Field, bearing};
+use super::scene::Streak;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use vimfps_core::math::{Aabb, Vec3};
@@ -95,6 +96,7 @@ pub struct Person {
     at: Vec3,
     pub vel: Vec3,
     pub yaw: f32,
+    pub pitch: f32,
     pub sneak: bool,
     pub ads: bool,
     pub running: bool,
@@ -137,6 +139,7 @@ impl Person {
             at: Vec3::ZERO,
             vel: Vec3::ZERO,
             yaw: 0.0,
+            pitch: 0.0,
             sneak: false,
             ads: false,
             running: false,
@@ -260,6 +263,18 @@ pub struct News {
     hits: Option<(ClientId, u32, f32, bool)>,
 }
 
+/// Someone went down.
+#[derive(Debug, Clone)]
+pub struct Fall {
+    pub at: f64,
+    pub killer: ClientId,
+    pub victim: ClientId,
+    pub text: String,
+}
+
+/// Lines and falls kept to be written over the last seconds (film.rs).
+const LOG: usize = 200;
+
 pub struct World {
     pub field: Arc<Field>,
     pub id: ClientId,
@@ -288,6 +303,12 @@ pub struct World {
     pub ring: Option<RingState>,
     pub noises: VecDeque<Noise>,
     pub news: VecDeque<News>,
+    /// Shots and explosions of the last moments, to be drawn.
+    pub streaks: VecDeque<Streak>,
+    pub blasts: VecDeque<(f64, Vec3)>,
+    /// Hits, kills and deaths, as they were told.
+    pub log: VecDeque<(f64, String)>,
+    pub falls: VecDeque<Fall>,
     /// The ranking of the last match.
     pub result: Option<Vec<RosterEntry>>,
     snap_at: f64,
@@ -360,6 +381,10 @@ impl World {
             ring: None,
             noises: VecDeque::new(),
             news: VecDeque::new(),
+            streaks: VecDeque::new(),
+            blasts: VecDeque::new(),
+            log: VecDeque::new(),
+            falls: VecDeque::new(),
             result: None,
             snap_at: 0.0,
             snaps: 0,
@@ -370,6 +395,12 @@ impl World {
         self.now += dt as f64;
         while self.noises.front().is_some_and(|n| self.now - n.at > HEARD) {
             self.noises.pop_front();
+        }
+        while self.streaks.front().is_some_and(|s| self.now - s.at > 1.0) {
+            self.streaks.pop_front();
+        }
+        while self.blasts.front().is_some_and(|b| self.now - b.0 > 1.0) {
+            self.blasts.pop_front();
         }
     }
 
@@ -420,6 +451,9 @@ impl World {
 
     pub fn tell(&mut self, kind: Kind, text: impl Into<String>) {
         let text = text.into();
+        if matches!(kind, Kind::Hit | Kind::Hurt | Kind::Kill | Kind::Death) {
+            self.note(&text);
+        }
         // The same said twice (by the host, and as an order fulfilled) is
         // one piece of news.
         let now = self.now;
@@ -444,6 +478,14 @@ impl World {
         });
         if self.news.len() > NEWS {
             self.news.pop_front();
+        }
+    }
+
+    /// Keeps a line to be written over the last seconds.
+    fn note(&mut self, text: &str) {
+        self.log.push_back((self.now, text.into()));
+        if self.log.len() > LOG {
+            self.log.pop_front();
         }
     }
 
@@ -480,6 +522,9 @@ impl World {
             )
         };
         let hits = Some((id, n, sum, any_head));
+        if n > 1 {
+            self.note(&text);
+        }
         // (Looked up again: the text above needed all of `self`.)
         if n > 1
             && let Some(m) = self
@@ -541,7 +586,10 @@ impl World {
                 id, from, to, gun, ..
             } => self.fired(id, from, to, Sound::Shot(gun)),
             ServerMsg::Shell { id, from, to, .. } => self.fired(id, from, to, Sound::Cannon),
-            ServerMsg::Explode { pos } => self.noise(pos, Sound::Blast),
+            ServerMsg::Explode { pos } => {
+                self.blasts.push_back((self.now, pos));
+                self.noise(pos, Sound::Blast);
+            }
             ServerMsg::Hit {
                 attacker,
                 victim,
@@ -693,6 +741,7 @@ impl World {
             e.at = at;
             e.alive = p.alive;
             e.yaw = p.yaw;
+            e.pitch = p.pitch;
             e.sneak = p.sneak;
             e.ads = p.ads;
             e.running = p.mv && !p.sneak;
@@ -819,6 +868,12 @@ impl World {
     /// A shot: this player's own, one seen, or one only heard (the map
     /// shows where that came from).
     fn fired(&mut self, id: ClientId, from: Vec3, to: Vec3, sound: Sound) {
+        self.streaks.push_back(Streak {
+            at: self.now,
+            by: id,
+            from,
+            to,
+        });
         if id == self.id {
             self.me.fired_at = self.now;
             self.me.shots += 1;
@@ -895,6 +950,7 @@ impl World {
             String::new()
         };
         let part = if head { ", head" } else { "" };
+        let text;
         if victim == self.id {
             let by = if *cause == Cause::Ring {
                 "the ring killed you".to_string()
@@ -904,12 +960,13 @@ impl World {
                 format!("{} killed you with {with}{far}{part}", self.name_of(killer))
             };
             self.me.alive = false;
+            text = by.clone();
             self.tell(Kind::Death, by);
         } else if killer == self.id {
-            let text = format!("you killed {} with {with}{far}{part}", self.name_of(victim));
-            self.tell(Kind::Kill, text);
+            text = format!("you killed {} with {with}{far}{part}", self.name_of(victim));
+            self.tell(Kind::Kill, text.clone());
         } else {
-            let text = if killer == victim {
+            text = if killer == victim {
                 format!("{} died ({with})", self.name_of(victim))
             } else {
                 format!(
@@ -918,7 +975,19 @@ impl World {
                     self.name_of(victim)
                 )
             };
-            self.tell(Kind::Feed, text);
+            if self.me.watching {
+                self.note(&text);
+            }
+            self.tell(Kind::Feed, text.clone());
+        }
+        self.falls.push_back(Fall {
+            at: self.now,
+            killer,
+            victim,
+            text,
+        });
+        if self.falls.len() > LOG {
+            self.falls.pop_front();
         }
         if let Some(p) = self.people.get_mut(&victim) {
             p.alive = false;
