@@ -1208,8 +1208,9 @@ function openAiTerms() {
   dialog({ title: 'AI の詳細設定', body: box, buttons: [{ label: '閉じる', key: 'Escape' }] });
   const els = aiRows.map((r) => r.el);
   const close = $('dialog-btns').querySelector('button');
-  // (NORMAL, and INSERT where a number is typed.)
+  // (NORMAL, and INSERT where a number is typed; `u` and Ctrl-r work.)
   over.mode = '';
+  over.undoes = true;
   showMode();
   over.keys = (k, n, given) => {
     const at = els.indexOf(document.activeElement);
@@ -1792,6 +1793,11 @@ document.addEventListener('keydown', (e) => {
   if ($('desk').hidden || e.isComposing) return;
   const k = meantKey(e, !!e.getModifierState && e.getModifierState('CapsLock'));
   if (over) {
+    if (over.undoes && e.ctrlKey && k === 'r' && !typing()) {
+      e.preventDefault();
+      redo();
+      return;
+    }
     if (k === 'Tab' || e.ctrlKey || e.metaKey || e.altKey || typing()) return;
     // A button that has the focus is pressed by the browser.
     if ((k === 'Enter' || k === ' ') && document.activeElement.closest('#dialog button')) return;
