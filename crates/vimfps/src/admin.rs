@@ -223,7 +223,7 @@ pub const HELP: &str = "\
   ai                  AI の参加者 (MCP) の一覧と、つなぐための URL
   ai on|off           AI を参加させるか
   ai 1〜5             AI の腕前 (反応・照準) をすぐ変える
-  ai range 距離       AI に敵の手がかり (文字・▼・地図) を出す距離 (m、0〜250)。
+  ai range 距離       AI に敵の手がかり (文字・▼・地図・銃声) を出す距離 (m、0〜250)。
                       もっと遠い敵は、AI が画像の中から自分で見つける
   ai see picture      AI に渡すもの: picture 画像のみ / text テキストのみ / both 両方
   kick 名前|番号      退出させる

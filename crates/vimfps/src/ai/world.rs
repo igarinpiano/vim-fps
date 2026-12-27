@@ -289,9 +289,10 @@ pub struct World {
     pub spectator: bool,
     /// How far off there are hints (m), which is the host's to say, the same
     /// for every AI player: whoever is nearer it is told of, in words, by marks
-    /// in its pictures and on its maps, and its body fights them by itself.
-    /// Farther off there are none: people are there to be seen in its
-    /// pictures, and it knows only of whom it has picked out itself.
+    /// in its pictures and on its maps, and its body fights them by itself; and
+    /// so it hears shots and steps. Farther off there are none: people are
+    /// there to be seen in its pictures, and it knows only of whom it has
+    /// picked out itself.
     pub range: f32,
     pub named: Vec<ClientId>,
     /// When somebody it does not know of hit it last, and from which way.
@@ -412,9 +413,7 @@ impl World {
         while self.noises.front().is_some_and(|n| self.now - n.at > HEARD) {
             self.noises.pop_front();
         }
-        while self.streaks.front().is_some_and(|s| self.now - s.at > 1.0) {
-            self.streaks.pop_front();
-        }
+        self.streaks.retain(|s| s.flying(self.now));
         while self.blasts.front().is_some_and(|b| self.now - b.0 > 1.0) {
             self.blasts.pop_front();
         }
@@ -453,6 +452,12 @@ impl World {
     /// are told as little as those who play: they might be one.)
     pub fn tells(&self, at: Vec3) -> bool {
         self.sees_all() || (!self.me.watching && at.distance(self.here()) <= self.range)
+    }
+
+    /// What was heard, as near as there are hints: of what is farther off
+    /// neither words nor marks tell, nor does its body go by it.
+    pub fn heard(&self) -> impl DoubleEndedIterator<Item = &Noise> {
+        self.noises.iter().filter(|n| self.tells(n.pos))
     }
 
     /// Whether it would know of someone there.
@@ -643,9 +648,15 @@ impl World {
             ServerMsg::Roster { players } => self.roster(players),
             ServerMsg::Pickups { list } => self.pickups = list,
             ServerMsg::Shot {
-                id, from, to, gun, ..
-            } => self.fired(id, from, to, Sound::Shot(gun)),
-            ServerMsg::Shell { id, from, to, .. } => self.fired(id, from, to, Sound::Cannon),
+                id,
+                from,
+                to,
+                vel,
+                gun,
+            } => self.fired(id, [from, to, vel], Sound::Shot(gun)),
+            ServerMsg::Shell { id, from, to, vel } => {
+                self.fired(id, [from, to, vel], Sound::Cannon);
+            }
             ServerMsg::Explode { pos } => {
                 self.blasts.push_back((self.now, pos));
                 self.noise(pos, Sound::Blast);
@@ -937,12 +948,14 @@ impl World {
 
     /// A shot: this player's own, one seen, or one only heard (the map
     /// shows where that came from).
-    fn fired(&mut self, id: ClientId, from: Vec3, to: Vec3, sound: Sound) {
+    fn fired(&mut self, id: ClientId, [from, to, vel]: [Vec3; 3], sound: Sound) {
         self.streaks.push_back(Streak {
             at: self.now,
             by: id,
             from,
             to,
+            vel,
+            shell: sound == Sound::Cannon,
         });
         if id == self.id {
             self.me.fired_at = self.now;
@@ -986,12 +999,14 @@ impl World {
                 }
             }
             let d = from - self.here();
-            let way = super::field::point(bearing(d));
             let more = if known {
+                let way = super::field::point(bearing(d));
                 format!(", from {way} {:.0} m", d.length())
             } else {
+                // (Its body gets out of the way. From where it was hit its
+                // player has to see.)
                 self.struck = Some((now, Vec3::new(d.x, 0.0, d.z).normalize()));
-                format!(", from {way}")
+                String::new()
             };
             self.tell_hit(Kind::Hurt, attacker, dmg, head, &more);
         } else if attacker == self.id {

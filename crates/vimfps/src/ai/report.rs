@@ -96,11 +96,12 @@ impl Pilot {
         v
     }
 
-    /// What was heard of those out of sight: shots by where they came from
-    /// (what, where, how many, seconds ago), and running steps.
+    /// What was heard of those out of sight, as near as there are hints: shots
+    /// by where they came from (what, where, how many, seconds ago), and
+    /// running steps.
     pub fn sounds(&self) -> Vec<(String, Vec3, u32, f64)> {
         let mut out: Vec<(String, Vec3, u32, f64)> = Vec::new();
-        for n in self.w.noises.iter().rev() {
+        for n in self.w.heard().rev() {
             let what = match n.sound {
                 Sound::Shot(g) => format!("{} fire", g.stats().name),
                 Sound::Cannon => "a tank's gun".into(),
@@ -118,7 +119,8 @@ impl Pilot {
         let here = self.w.here();
         for p in self.w.people.values() {
             let at = self.w.whereabouts(p);
-            if p.alive && !p.seen && p.running && (at - here).length() < STEPS {
+            let near = (at - here).length() < STEPS && self.w.tells(at);
+            if p.alive && !p.seen && p.running && near {
                 out.push(("running steps".into(), at, 1, 0.0));
             }
         }
@@ -481,12 +483,8 @@ impl Pilot {
                         String::new()
                     };
                     let d = *at - here;
-                    let far = if w.tells(*at) {
-                        format!(" {:.0} m", d.length())
-                    } else {
-                        String::new()
-                    };
-                    format!("{what}{times}{far} {}{ago}", point(bearing(d)))
+                    let way = point(bearing(d));
+                    format!("{what}{times} {:.0} m {way}{ago}", d.length())
                 })
                 .collect();
             let _ = writeln!(s, "HEARD {}", list.join("; "));
@@ -494,7 +492,7 @@ impl Pilot {
         for g in &w.grenades {
             let at = Vec3::new(g.x, g.y, g.z);
             let d = (at - here).length();
-            if d < 14.0 {
+            if d < 14.0 && w.tells(at) {
                 let _ = writeln!(s, "GRENADE {d:.0} m {}", way_text(at - here));
             }
         }
@@ -623,10 +621,6 @@ impl Pilot {
             .sounds()
             .iter()
             .map(|(what, at, n, ago)| {
-                if !w.tells(*at) {
-                    return json!({"what": what, "from": point(bearing(*at - here)),
-                        "times": n, "seconds_ago": r1(*ago as f32)});
-                }
                 json!({"what": what, "pos": pos(*at), "distance": r1((*at - here).length()),
                     "bearing": r1(bearing(*at - here)), "times": n, "seconds_ago": r1(*ago as f32)})
             })
@@ -644,6 +638,14 @@ impl Pilot {
                     "hull": r1(super::field::bearing_of(t.yaw)),
                     "gun_points": r1(super::field::bearing_of(t.aim)),
                     "loaded": t.reload < 0.0})
+            })
+            .collect();
+        let live = w.grenades.iter().map(|g| Vec3::new(g.x, g.y, g.z));
+        let grenades: Vec<Value> = live
+            .filter(|at| w.tells(*at))
+            .map(|at| {
+                json!({"pos": pos(at), "distance": r1((at - here).length()),
+                    "bearing": r1(bearing(at - here))})
             })
             .collect();
         let items: Vec<Value> = w
@@ -681,10 +683,7 @@ impl Pilot {
             })),
             "in_sight": people, "out_of_sight": gone, "heard": heard,
             "hints_within": (!w.sees_all()).then_some(w.range),
-            "grenades": w.grenades.iter().map(|g| {
-                let at = Vec3::new(g.x, g.y, g.z);
-                json!({"pos": pos(at), "distance": r1((at - here).length()), "bearing": r1(bearing(at - here))})
-            }).collect::<Vec<_>>(),
+            "grenades": grenades,
             "tanks": tanks, "items": items,
             "open_ground": w.field.open_ground(here, 30.0),
             "orders": self.orders_text(), "doing": self.doing,
@@ -747,8 +746,7 @@ impl Pilot {
                 &mut key,
             );
         }
-        let heard = self.sounds().into_iter().filter(|s| w.tells(s.1));
-        for (what, at, _, ago) in heard.take(4) {
+        for (what, at, _, ago) in self.sounds().into_iter().take(4) {
             put(at, format!("{what} ({ago:.0} s ago)"), &mut marks, &mut key);
         }
         if !w.me.watching {
@@ -1042,18 +1040,18 @@ pub fn rules_text(p: &Pilot) -> String {
             sp.ring_radii, sp.ring_dps
         );
     }
-    let (from, more) = if w.sees_all() {
-        ("with their place, as on the map".to_string(), "")
+    let far = super::world::SIGHT;
+    let _ = if w.sees_all() {
+        writeln!(
+            s,
+            "HEARING shots anywhere on the field (with their place, as on the map), running steps within {STEPS} m. SIGHT {far} m in a clear line, all round."
+        )
     } else {
-        let far = w.range;
-        let near = format!("from which way; from where only within {far:.0} m");
-        (near, "; how far off there are hints of it, see below")
+        writeln!(
+            s,
+            "HEARING shots and steps as near as hints reach (see below). SIGHT {far} m in a clear line."
+        )
     };
-    let _ = writeln!(
-        s,
-        "HEARING shots anywhere on the field ({from}), running steps within {STEPS} m. SIGHT {} m in a clear line, all round{more}.",
-        super::world::SIGHT
-    );
     s.push_str(COORDS);
     s.push('\n');
     s

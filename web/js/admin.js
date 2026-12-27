@@ -535,7 +535,7 @@ const aiDefs = [
       putAiRange(v);
       remember('airange', text, () => putAiRange(v), () => putAiRange(was));
     },
-    about: () => `この距離の中の敵だけ、AI に教えます (文字・赤い ▼・地図)。体も自動で戦います。もっと遠い敵は、AI が画像の中から自分で見つけます。\n短いほど、AI の実力が順位に出ます。初期値は ${AI_USUAL} m。${AI_FAR} m で、見える敵すべてを教えます。`,
+    about: () => `この距離の中の敵だけ、AI に教えます (文字・赤い ▼・地図・銃声の方角)。体も自動で戦います。もっと遠い敵は、AI が画像の中から自分で見つけます。\n短いほど、AI の実力が順位に出ます。初期値は ${AI_USUAL} m。${AI_FAR} m で、見える敵すべてを教えます。`,
   },
   {
     id: 'aisee',

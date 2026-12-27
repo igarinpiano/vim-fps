@@ -155,8 +155,8 @@ pub struct Step {
 /// Whom it has seen lately, and its last picture, count for so long (s): an AI
 /// takes its time to think.
 const LATELY: f64 = 30.0;
-/// Pointing at nobody costs so much time (s), each time more: to look well is
-/// quicker than to try every point.
+/// Pointing at nobody costs so much time (s), each time more, but for the
+/// first: to look well is quicker than to try every point.
 const MISS: f64 = 2.0;
 
 /// Aimed at in place of a person: a spot.
@@ -397,23 +397,29 @@ impl Pilot {
         misses.retain(|t| now - t < LATELY);
         // (Every try sooner than it may is no try.)
         if let Some(last) = misses.last() {
-            let wait = last + MISS * misses.len() as f64 - now;
+            let wait = last + MISS * (misses.len() - 1) as f64 - now;
             if wait > 0.0 {
                 return Err(format!(
-                    "a moment ago you pointed at nobody: in {wait:.0} s you can point at somebody again. Look well meanwhile (toward=@... fov=20 shows it nearer)"
+                    "you have pointed at nobody {} times: in {wait:.0} s you can point at somebody again. Look well meanwhile (toward=@... fov=20 shows it nearer)",
+                    misses.len()
                 ));
             }
         }
-        if let Some(id) = sight.who(at)? {
-            let alive = self.w.people.get(&id).is_some_and(|p| p.alive);
-            return if alive {
+        if let Some(id) = sight.who(&self.w.field, at)? {
+            // (Back on the field since then they are somewhere else.)
+            let fell = |f: &super::world::Fall| f.victim == id && f.at > sight.taken;
+            let up = self.w.people.get(&id).is_some_and(|p| p.alive);
+            return if up && !self.w.falls.iter().any(fell) {
                 Ok(id)
             } else {
                 Err(format!("whoever was at {at} is down by now"))
             };
         }
         misses.push(now);
-        Err(format!("there is nobody at {at} in your last picture"))
+        Err(format!(
+            "there is nobody at {at} in your last picture ({})",
+            sight.which(now)
+        ))
     }
 
     /// What is at a point of its last picture: to go there.
@@ -772,7 +778,8 @@ impl Pilot {
         way
     }
 
-    /// Looks to where someone was seen or heard a moment ago.
+    /// Looks to where someone was seen or heard a moment ago (not farther off
+    /// than there are hints: its pictures look where it does).
     fn face_danger(&mut self, dt: f32) -> bool {
         let here = self.w.here();
         let now = self.w.now;
@@ -787,8 +794,7 @@ impl Pilot {
             .map(|(p, _)| p);
         let at = seen.or_else(|| {
             self.w
-                .noises
-                .iter()
+                .heard()
                 .rev()
                 .find(|n| {
                     now - n.at < 2.0 && n.sound != Sound::Blast && (n.pos - here).length() < 45.0
@@ -1387,14 +1393,7 @@ impl Pilot {
                         let mut eyes = self.eyes(20.0);
                         if eyes.is_empty() {
                             let up = Vec3::new(0.0, 1.6, 0.0);
-                            eyes = self
-                                .w
-                                .noises
-                                .iter()
-                                .rev()
-                                .take(3)
-                                .map(|n| n.pos + up)
-                                .collect();
+                            eyes = self.w.heard().rev().take(3).map(|n| n.pos + up).collect();
                         }
                         if eyes.is_empty() {
                             // Nobody known: from the middle of the field.
@@ -1788,8 +1787,7 @@ impl Pilot {
         if self.orders.fight != Fight::Hold {
             let shot = self
                 .w
-                .noises
-                .iter()
+                .heard()
                 .rev()
                 .find(|n| now - n.at < 5.0 && (15.0..150.0).contains(&(n.pos - here).length()));
             if let Some(n) = shot {

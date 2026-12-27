@@ -71,8 +71,8 @@ pub struct HostArgs {
     /// 作戦は AI が考えます。起動した後は管理コマンドの ai で変えられます
     #[arg(long, default_value_t = crate::ai::DEFAULT_SKILL, value_parser = clap::value_parser!(u8).range(1..=5))]
     pub ai_skill: u8,
-    /// AI の参加者に、敵の手がかり (文字・赤い ▼・地図) を出す距離 (m)。この中の敵とは、
-    /// 体が自動で戦います。もっと遠い敵は、AI が画像の中から自分で見つけます。
+    /// AI の参加者に、敵の手がかり (文字・赤い ▼・地図・銃声の方角) を出す距離 (m)。
+    /// この中の敵とは、体が自動で戦います。もっと遠い敵は、AI が画像の中から自分で見つけます。
     /// 0: 手がかりなし、250: 見える敵すべて。管理コマンドの ai range で変えられます
     #[arg(long, value_name = "M", default_value_t = crate::ai::DEFAULT_RANGE, value_parser = clap::value_parser!(u32).range(0..=250))]
     pub ai_range: u32,

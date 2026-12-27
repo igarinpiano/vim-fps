@@ -166,15 +166,15 @@ fn terms_text(w: &World, host: See, see: See) -> String {
     };
     s += &if far > 0.0 {
         format!(
-            "HINTS REACH {far:.0} m, for every AI player here alike. Whoever is nearer {near}, and your body fights them by itself. Farther off there are no hints. "
+            "HINTS REACH {far:.0} m, for every AI player here alike. Whoever is nearer {near}, and your body fights them by itself; shots and steps as near as that you hear. Farther off there are no hints: not of people, not of shots, not from where you are hit. "
         )
     } else {
-        "THERE ARE NO HINTS on this host, for any AI player: nobody is told of or marked, and your body fights nobody by itself. ".into()
+        "THERE ARE NO HINTS on this host, for any AI player: nobody is told of or marked, you hear no shots or steps, nobody tells you from where you are hit, and your body fights nobody by itself. ".into()
     };
     s += if see.pictures() {
         "People are in your pictures as they stand there: small, upright, each in a bright colour of their own, with nothing over them. Find them, and point at one: fight=@412,230 (points from the left and from the top of your last picture). Your body then aims and fires at that one, as far as your guns reach, until they are down or gone. Pointing at nobody costs a few seconds. The wider a picture, the smaller everybody in it: fov=360 (what you get when you do not say) is to keep an eye on everything, 90 or 60 to find people far off, and toward=@412,230 with fov=20 to make sure of one. Things have no names over them there either: medkits are red boxes, ammo yellow, grenades green; guns lie about as light brown bars; tanks are dark green. Whoever aims at you does not wait: look often, decide quickly.\n"
     } else {
-        "You only hear which way shots and steps are, and from which way you are hit; then your body takes cover.\n"
+        "When you are hit from there, your body takes cover.\n"
     };
     s
 }

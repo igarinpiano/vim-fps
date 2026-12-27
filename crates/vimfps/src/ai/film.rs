@@ -25,8 +25,7 @@ const EVERY: f64 = 0.1;
 pub const KEPT: f64 = 45.0;
 /// In a crowd for less long: so many figures altogether.
 const FIGURES: usize = 40_000;
-/// A shot stays in the picture for so long, an explosion for so long (s).
-const STREAK: f64 = 0.12;
+/// An explosion stays in the picture for so long (s).
 const BLAST: f64 = 0.5;
 /// An image takes this much at most (bytes; a third more as text). Claude
 /// takes some 150,000 characters in one answer.
@@ -197,19 +196,23 @@ impl Reel {
             }),
             score: format!("{} kills {} deaths  {}", w.kills, w.deaths, clock(w.left)),
         });
-        // (One dot for all that comes from one spot.)
+        // (One dot for all that comes from one spot; as near as there are
+        // hints, but for those who watch.)
         let mut heard: Vec<(Vec3, bool)> = Vec::new();
+        let told = |at: Vec3| w.me.watching || w.tells(at);
         let near = |a: Vec3, b: Vec3| (a - b).length_xz() < 6.0;
         for n in w.noises.iter().rev() {
             if w.now - n.at < HEARD
                 && n.sound != Sound::Blast
+                && told(n.pos)
                 && !heard.iter().any(|h| near(h.0, n.pos))
             {
                 heard.push((n.pos, true));
             }
         }
         if alive {
-            let runs = |f: &&Figure| f.id != w.id && f.at.distance(w.here()) < STEPS;
+            let near = |at: Vec3| at.distance(w.here()) < STEPS && told(at);
+            let runs = |f: &&Figure| f.id != w.id && near(f.at);
             let runs = |f: &&Figure| runs(f) && w.people.get(&f.id).is_some_and(|q| q.running);
             heard.extend(people.iter().filter(runs).map(|f| (f.at, false)));
         }
@@ -235,7 +238,7 @@ impl Reel {
             streaks: w
                 .streaks
                 .iter()
-                .filter(|s| w.now - s.at < STREAK)
+                .filter(|s| s.flying(w.now))
                 .copied()
                 .collect(),
             blasts: w
@@ -429,6 +432,9 @@ pub fn picture(o: &Order, p: &Pilot, reel: &mut Reel) -> Result<Plan, String> {
     }
     if let View::Above { mid, radius } = &o.view {
         let me = (!watching).then(|| (w.here(), m.yaw));
+        // (A tank with somebody in it is like that one: there, or not there.)
+        let mut m = m;
+        m.tanks.retain(|t| watching || w.knows_tank(t));
         let mid = mid.unwrap_or(match o.of.and_then(|id| w.people.get(&id)) {
             Some(q) => w.whereabouts(q),
             None if watching || *radius >= 199.0 => Vec3::ZERO,
@@ -536,9 +542,7 @@ fn out(m: &Moment, toward: Toward, fov: Option<f32>, size: Size) -> (scene::View
 /// Whom and what one knows of, for the picture from above.
 fn pins(p: &Pilot) -> Vec<Pin> {
     let mut out: Vec<Pin> = Vec::new();
-    // (Farther off than there are hints a shot is heard, but not from where.)
-    let heard = p.sounds().into_iter().filter(|s| p.w.tells(s.1));
-    for (what, at, _, ago) in heard.take(6) {
+    for (what, at, _, ago) in p.sounds().into_iter().take(6) {
         out.push(Pin {
             at,
             text: format!("{} {ago:.0}s ago", what.trim_start_matches("a ")),
@@ -796,6 +800,7 @@ impl Plan {
                 _ => 1.92,
             },
             wide: if f.tank.is_some() { 3.0 } else { 0.62 },
+            seen: f.seen,
         };
         let (m, kind, all) = match &self.what {
             What::Again(_) => return None,
@@ -813,7 +818,9 @@ impl Plan {
                 ..
             } => (m, Kind::Above(*mid, *radius, *size), false),
         };
-        let there = |f: &&Figure| f.id != m.own && f.seen && (all || f.known);
+        // (While one is down nobody counts as in sight, and yet the picture
+        // shows them: who there is of all these is looked into later.)
+        let there = |f: &&Figure| f.id != m.own && (all || (f.seen && f.known));
         Some(Sight {
             taken: m.now,
             kind,
@@ -1280,6 +1287,101 @@ mod tests {
         );
         let here = m.p.w.people.values().filter(|p| p.alive).count();
         assert_eq!(pins(&m.p).len(), here);
+    }
+
+    /// Whoever is to be seen in a picture can be pointed at: also in one taken
+    /// while one is down, or in a tank, and in every half of it.
+    #[test]
+    fn whom_a_picture_shows_one_can_point_at() {
+        use super::super::pilot::{Go, Orders};
+        use super::super::sight::Point;
+        // (How many were pointed at: on foot, down, in a tank.)
+        let mut met = [0; 3];
+        for tank in [false, true] {
+            let mut m = Match::new(if tank { 9 } else { 16 }, false);
+            m.p.w.range = 0.0;
+            if tank {
+                m.p.order(Orders {
+                    go: Go::Board(None),
+                    ..Orders::default()
+                });
+                assert!(m.until(60.0, |w| w.me.tank.is_some()));
+            }
+            let mut left = [7, if tank { 0 } else { 9 }];
+            for k in 0..900 {
+                if left == [0, 0] {
+                    break;
+                }
+                m.until(0.3, |_| false);
+                let state = match (m.p.w.me.alive, tank) {
+                    (false, _) => 1,
+                    (_, true) if m.p.w.me.tank.is_some() => 2,
+                    _ => 0,
+                };
+                let some = &mut left[(state == 1) as usize];
+                if *some == 0 || (state == 0 && tank) {
+                    continue;
+                }
+                let fov = [90, 360, 60, 150, 360][k % 5];
+                let o = parse_picture(&json!({"size": "small", "fov": fov}), &m.p).unwrap();
+                let plan = picture(&o, &m.p, &mut m.reel).unwrap();
+                let What::Out {
+                    m: now,
+                    toward,
+                    fov,
+                    size,
+                } = &plan.what
+                else {
+                    panic!("not out of the eyes");
+                };
+                let view = out(now, *toward, *fov, *size).0;
+                // (Beyond that there is nothing but haze.)
+                let near = |f: &&Figure| f.id != now.own && f.at.distance(now.eye) < 240.0;
+                if !now
+                    .people
+                    .iter()
+                    .filter(near)
+                    .any(|f| view.place(f.at).is_some())
+                {
+                    continue;
+                }
+                let sight = plan.sight().unwrap();
+                let shown = scene::shown_in(&plan.field, now, &view);
+                *some -= !shown.is_empty() as u32;
+                for (id, [x, y], much) in shown {
+                    let q = now.people.iter().find(|f| f.id == id).unwrap();
+                    if much < 4 || !near(&q) {
+                        continue;
+                    }
+                    let at = Point::parse(&format!("@{x:.0},{y:.0}")).unwrap().unwrap();
+                    let who = sight.who(&plan.field, at).unwrap();
+                    let far = q.at.distance(now.eye);
+                    assert!(who.is_some(), "{state}: {much} of 30, {far:.0} m, {at}");
+                    met[state] += 1;
+                }
+            }
+        }
+        assert!(met.iter().all(|n| *n > 6), "{met:?}");
+    }
+
+    #[test]
+    fn who_drives_a_tank_far_off_is_not_on_the_map() {
+        let mut m = Match::new(3, false);
+        m.until(1.0, |_| false);
+        let other = *m.p.w.people.keys().next().unwrap();
+        m.p.w.tanks[0].driver = Some(other);
+        for (range, there) in [(0.0, false), (SIGHT, true)] {
+            m.p.w.range = range;
+            let o = parse_picture(&json!({"view": "above", "radius": 200}), &m.p).unwrap();
+            let plan = picture(&o, &m.p, &mut m.reel).unwrap();
+            let What::Above { m: shown, .. } = &plan.what else {
+                panic!("not from above");
+            };
+            let driven = shown.tanks.iter().any(|t| t.driver == Some(other));
+            assert_eq!(driven, there);
+            // Empty ones are on everybody's map.
+            assert_eq!(shown.tanks.len(), 2 + there as usize);
+        }
     }
 
     #[test]
