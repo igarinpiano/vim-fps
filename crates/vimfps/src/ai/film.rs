@@ -8,7 +8,7 @@ use super::field::{Field, bearing_of, point, yaw_of};
 use super::pilot::{Look, Pilot};
 use super::report::{clock, xy};
 use super::scene::{self, Figure, How, Moment, Pin, Shot, Status, Tag, Words};
-use super::sight::{Body, Kind, Sight};
+use super::sight::{Body, Kind, Point, Sight};
 use super::world::{SIGHT, STEPS, Sound, Stage, World};
 use super::{Answer, Picture, lock};
 use std::collections::{HashMap, VecDeque};
@@ -30,6 +30,8 @@ const BLAST: f64 = 0.5;
 /// An image takes this much at most (bytes; a third more as text). Claude
 /// takes some 150,000 characters in one answer.
 const ROOM: usize = 100_000;
+/// So much of it is for the spot where one pointed, which goes with another.
+const SPOT_ROOM: usize = 25_000;
 /// Longest stretch that can be seen again (s).
 pub const LONGEST: f32 = 12.0;
 /// How wide a picture is when nobody says (degrees), and may be at least.
@@ -350,10 +352,15 @@ enum Toward {
 
 enum What {
     Out {
-        m: Box<Moment>,
+        m: Arc<Moment>,
         toward: Toward,
         fov: Option<f32>,
         size: Size,
+    },
+    /// Where one pointed at nobody, nearer: the point is in the middle.
+    Spot {
+        m: Arc<Moment>,
+        view: scene::View,
     },
     Above {
         m: Box<Moment>,
@@ -425,7 +432,7 @@ pub fn picture(o: &Order, p: &Pilot, reel: &mut Reel) -> Result<Plan, String> {
     let w = &p.w;
     let field = w.field.clone();
     let cards = cards(w);
-    let m = Box::new(reel.moment(p));
+    let m = reel.moment(p);
     let watching = w.me.watching;
     if o.of.is_some() && !watching {
         return Err(NOT_YOURS.into());
@@ -433,7 +440,7 @@ pub fn picture(o: &Order, p: &Pilot, reel: &mut Reel) -> Result<Plan, String> {
     if let View::Above { mid, radius } = &o.view {
         let me = (!watching).then(|| (w.here(), m.yaw));
         // (A tank with somebody in it is like that one: there, or not there.)
-        let mut m = m;
+        let mut m = Box::new(m);
         m.tanks.retain(|t| watching || w.knows_tank(t));
         let mid = mid.unwrap_or(match o.of.and_then(|id| w.people.get(&id)) {
             Some(q) => w.whereabouts(q),
@@ -473,7 +480,7 @@ pub fn picture(o: &Order, p: &Pilot, reel: &mut Reel) -> Result<Plan, String> {
     };
     let toward = toward.as_ref();
     let what = What::Out {
-        m,
+        m: Arc::new(m),
         toward: toward.map_or(Ok(Toward::Ahead), |t| whither(t, w))?,
         fov: *fov,
         size: o.size,
@@ -485,6 +492,31 @@ pub fn picture(o: &Order, p: &Pilot, reel: &mut Reel) -> Result<Plan, String> {
         hints: if watching { f32::MAX } else { w.range },
         tells: true,
         brief: false,
+        what,
+    })
+}
+
+/// How much larger the spot is where one pointed at nobody, and how large a
+/// picture that makes.
+pub const CLOSER: f32 = 4.0;
+const SPOT: (usize, usize) = (640, 480);
+
+/// The spot of its last picture where it pointed at nobody, as it was in that
+/// moment. Only thus can it tell (and the people it plays for) whether what it
+/// took for somebody is somebody, or how far beside them it pointed.
+pub fn closer(p: &Pilot, at: Point) -> Option<Plan> {
+    let s = p.sight.as_ref()?;
+    let what = What::Spot {
+        m: s.moment.clone()?,
+        view: s.closer(at, CLOSER, SPOT)?,
+    };
+    Some(Plan {
+        field: p.w.field.clone(),
+        cards: HashMap::new(),
+        of: None,
+        hints: 0.0,
+        tells: false,
+        brief: true,
         what,
     })
 }
@@ -802,21 +834,25 @@ impl Plan {
             wide: if f.tank.is_some() { 3.0 } else { 0.62 },
             seen: f.seen,
         };
+        let mut moment = None;
         let (m, kind, all) = match &self.what {
-            What::Again(_) => return None,
+            What::Again(_) | What::Spot { .. } => return None,
             What::Out {
                 m,
                 toward,
                 fov,
                 size,
-            } => (m, Kind::Out(out(m, *toward, *fov, *size).0), true),
+            } => {
+                moment = Some(m.clone());
+                (&**m, Kind::Out(out(m, *toward, *fov, *size).0), true)
+            }
             What::Above {
                 m,
                 mid,
                 radius,
                 size,
                 ..
-            } => (m, Kind::Above(*mid, *radius, *size), false),
+            } => (&**m, Kind::Above(*mid, *radius, *size), false),
         };
         // (While one is down nobody counts as in sight, and yet the picture
         // shows them: who there is of all these is looked into later.)
@@ -825,6 +861,7 @@ impl Plan {
             taken: m.now,
             kind,
             people: m.people.iter().filter(there).map(body).collect(),
+            moment,
         })
     }
 
@@ -840,8 +877,8 @@ impl Plan {
         } = self;
         if let Some((id, name)) = &of {
             let up = match &mut what {
-                What::Out { m, .. } => through(m, *id, &field, &cards),
-                What::Above { .. } => true,
+                What::Out { m, .. } => through(Arc::make_mut(m), *id, &field, &cards),
+                What::Above { .. } | What::Spot { .. } => true,
                 What::Again(a) => a.through(*id, &field, &cards),
             };
             if !up {
@@ -851,8 +888,7 @@ impl Plan {
         // (Those who watch have nobody to point out.)
         let brief = brief || of.is_some();
         let names = |id: ClientId| cards.get(&id).map_or(String::new(), |c| c.name.clone());
-        let still = |img: &Image, text: String| {
-            let png = canvas::png(img, ROOM);
+        let file = |png: Vec<u8>, about: &str, text: String| {
             let data = base64(&png);
             let name = shelf.put(Clip::Still(png));
             Answer {
@@ -860,9 +896,14 @@ impl Plan {
                     mime: "image/png".into(),
                     data,
                 }],
-                links: vec![("This picture, for people to open".into(), name)],
+                links: vec![(about.into(), name)],
                 ..Answer::ok(text)
             }
+        };
+        // (One can point at what is in these: they are as large as they say.)
+        let still = |img: &Image, text| {
+            let png = canvas::png_as_large(img, ROOM - SPOT_ROOM);
+            file(png, "This picture, for people to open", text)
         };
         let eyes = of.map_or("your eyes".to_string(), |(_, n)| format!("the eyes of {n}"));
         match what {
@@ -905,9 +946,21 @@ impl Plan {
                     );
                 }
                 if !brief {
-                    text += " (What you find in it you can point at: @412,230, or in percent @33%,42%. fight=@... takes on whoever is there, go=@... goes there, toward=@... looks closer.)";
+                    text += " (What you find in it you can point at, as it is there: @412,230, or in percent @33%,42%. fight=@... takes on whoever is there, go=@... goes there, toward=@... looks closer.)";
                 }
                 still(&img, text)
+            }
+            What::Spot { m, view } => {
+                let shot = Shot {
+                    view,
+                    own: false,
+                    words: Words::None,
+                    hints: 0.0,
+                };
+                let (mut img, _) = scene::look(&field, &m, &shot, &names);
+                img.cross(SPOT.0 as f32 / 2.0, SPOT.1 as f32 / 2.0, 46.0);
+                let png = canvas::png(&img, SPOT_ROOM);
+                file(png, "Where it pointed, for people to open", String::new())
             }
             What::Above {
                 m,
@@ -952,7 +1005,8 @@ impl Plan {
                     },
                     at.join(", ")
                 );
-                let mut out = still(&img, text);
+                let png = canvas::png(&img, ROOM);
+                let mut out = file(png, "", text);
                 let film = shelf.put(Clip::Moving(Box::new(Moving {
                     field: field.clone(),
                     names: cards.iter().map(|(k, c)| (*k, c.name.clone())).collect(),
@@ -1294,7 +1348,6 @@ mod tests {
     #[test]
     fn whom_a_picture_shows_one_can_point_at() {
         use super::super::pilot::{Go, Orders};
-        use super::super::sight::Point;
         // (How many were pointed at: on foot, down, in a tank.)
         let mut met = [0; 3];
         for tank in [false, true] {
@@ -1362,6 +1415,52 @@ mod tests {
             }
         }
         assert!(met.iter().all(|n| *n > 6), "{met:?}");
+    }
+
+    /// And by every point of them that is painted, not only by the middle: at
+    /// the edges, low in the lower half, near and far.
+    #[test]
+    fn wherever_somebody_is_painted_somebody_is_found() {
+        let mut m = Match::new(24, false);
+        m.p.w.range = 0.0;
+        let nobody = |_: ClientId| String::new();
+        let (mut found, mut all) = (0, 0);
+        for k in 0..12 {
+            m.until(2.0, |_| false);
+            let fov = [360, 90][k % 2];
+            let o = parse_picture(&json!({"size": "small", "fov": fov}), &m.p).unwrap();
+            let plan = picture(&o, &m.p, &mut m.reel).unwrap();
+            let sight = plan.sight().unwrap();
+            let (now, Kind::Out(view)) = (sight.moment.clone().unwrap(), sight.kind) else {
+                panic!("not out of the eyes");
+            };
+            // (Farther off there is only haze, and nearer than that a gun
+            // reaches far beyond whoever holds it.)
+            let counts = |f: &Figure| (3.0..220.0).contains(&f.at.distance(now.eye));
+            let mut some = (*now).clone();
+            some.people.retain(|f| f.id != now.own && counts(f));
+            let mut none = some.clone();
+            none.people.clear();
+            let [some, none] = [some, none].map(|m| {
+                let shot = Shot {
+                    view,
+                    own: false,
+                    words: Words::None,
+                    hints: 0.0,
+                };
+                scene::look(&plan.field, &m, &shot, &nobody).0.px
+            });
+            let painted: Vec<usize> = (0..some.len())
+                .filter(|i| (0..3).any(|c| some[*i][c].abs_diff(none[*i][c]) > 24))
+                .collect();
+            for i in painted.iter().step_by(painted.len() / 40 + 1) {
+                let at = format!("@{},{}", i % view.w, i / view.w);
+                let who = sight.who(&plan.field, Point::parse(&at).unwrap().unwrap());
+                found += who.unwrap().is_some() as u32;
+                all += 1;
+            }
+        }
+        assert!(all > 100 && found * 100 >= all * 98, "{found} of {all}");
     }
 
     #[test]

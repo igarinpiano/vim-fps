@@ -116,6 +116,10 @@ pub struct Person {
     /// Where that was, and how it was moving.
     pub last_at: Vec3,
     pub last_vel: Vec3,
+    /// When and where it knew of them last, to go there and look for them. (A
+    /// memory of its player's, which outlasts its own death; not theirs: they
+    /// come back somewhere else.)
+    pub trail: Option<(f64, Vec3)>,
     /// Damage done to it since it last appeared on the field.
     pub dealt: f32,
     /// When it last hit this player, and last fired in sight.
@@ -156,6 +160,7 @@ impl Person {
             last_seen: None,
             last_at: Vec3::ZERO,
             last_vel: Vec3::ZERO,
+            trail: None,
             dealt: 0.0,
             hit_me_at: f64::MIN,
             fired_at: f64::MIN,
@@ -325,6 +330,9 @@ pub struct World {
     pub falls: VecDeque<Fall>,
     /// The ranking of the last match.
     pub result: Option<Vec<RosterEntry>>,
+    /// After these results everyone waits for the host to start the next
+    /// match; else it begins by itself.
+    pub to_lobby: bool,
     snap_at: f64,
     snaps: u32,
 }
@@ -403,6 +411,7 @@ impl World {
             log: VecDeque::new(),
             falls: VecDeque::new(),
             result: None,
+            to_lobby: false,
             snap_at: 0.0,
             snaps: 0,
         })
@@ -476,11 +485,13 @@ impl World {
             (p.seen, p.told) = (true, true);
             (p.since, p.last_seen) = (now, Some(now));
             (p.last_at, p.last_vel) = (p.at, p.vel);
+            p.trail = Some((now, p.at));
         } else if let Some((at, pos)) = shown
             && p.last_seen.is_none_or(|t| t < at)
         {
             p.last_seen = Some(at);
             (p.last_at, p.last_vel) = (pos, Vec3::ZERO);
+            p.trail = Some((at, pos));
         }
     }
 
@@ -622,9 +633,11 @@ impl World {
                 ring,
                 lobby,
                 countdown,
+                to_lobby,
                 ..
             } => {
                 self.left = left;
+                self.to_lobby = to_lobby;
                 self.stage = match (lobby, countdown, intermission) {
                     (true, Some(t), _) => Stage::Countdown(t),
                     (true, None, _) => Stage::Lobby,
@@ -728,14 +741,18 @@ impl World {
                 for p in self.people.values_mut() {
                     p.dealt = 0.0;
                     p.last_seen = None;
+                    p.trail = None;
                     p.seen = false;
                 }
                 self.noises.clear();
                 self.tell(Kind::Phase, "the match has started");
             }
             ServerMsg::MatchEnd {
-                ranking, next_in, ..
+                ranking,
+                next_in,
+                to_lobby,
             } => {
+                self.to_lobby = to_lobby;
                 let place = ranking
                     .iter()
                     .filter(|r| !r.spectator)
@@ -802,6 +819,7 @@ impl World {
                 // On the field (again): a new life.
                 e.dealt = 0.0;
                 e.last_seen = None;
+                e.trail = None;
                 e.seen = false;
                 e.visible = false;
                 e.told = false;
@@ -845,6 +863,7 @@ impl World {
                 e.last_seen = Some(now);
                 e.last_at = at;
                 e.last_vel = e.vel;
+                e.trail = Some((now, at));
             }
         }
         for id in met {
@@ -1081,6 +1100,7 @@ impl World {
             p.alive = false;
             p.seen = false;
             p.last_seen = None;
+            p.trail = None;
             p.dealt = 0.0;
         }
     }

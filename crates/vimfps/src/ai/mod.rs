@@ -554,6 +554,26 @@ struct Waiting {
     reply: oneshot::Sender<Answer>,
 }
 
+/// What an AI counted on and cannot have goes first in the report it gets at
+/// once. It is no error: with one, not every AI is given the images, and then
+/// it points in a picture it has never seen. `shown`: with the spot where it
+/// pointed.
+fn not_done(said: &mut Answer, why: String, shown: bool) {
+    if let Some(data) = &mut said.data {
+        data["not_done"] = why.into();
+        said.text = data.to_string();
+        return;
+    }
+    let mut first = format!("NOT DONE: {why}.");
+    if shown {
+        first += &format!(
+            " The first image is where you pointed in it, {:.0} times as large: the cross is your point. The second is new, and the one to point in now.",
+            film::CLOSER
+        );
+    }
+    said.text = format!("{first}\n{}", said.text);
+}
+
 /// Where an AI's calls meet its body.
 struct Desk {
     pilot: Pilot,
@@ -638,12 +658,18 @@ impl Desk {
         said: Option<Answer>,
         reply: oneshot::Sender<Answer>,
     ) {
-        let plan = plan.and_then(|p| {
-            if Arc::strong_count(&self.drawing) > DRAWING {
-                return Err("your last pictures are still being drawn".into());
-            }
-            Ok(p)
-        });
+        self.draw_both(None, plan, said, reply);
+    }
+
+    /// The same, and before it the spot where it pointed at nobody.
+    fn draw_both(
+        &mut self,
+        spot: Option<Plan>,
+        plan: Result<Plan, String>,
+        said: Option<Answer>,
+        reply: oneshot::Sender<Answer>,
+    ) {
+        let plan = plan.and_then(|p| self.has_hands().map(|_| p));
         let (plan, said) = match (plan, said) {
             (Ok(p), said) => {
                 // (From now on this is what it points at.)
@@ -665,10 +691,16 @@ impl Desk {
         let shelf = self.shelf.clone();
         let drawing = self.drawing.clone();
         tokio::spawn(async move {
+            let spot = match spot {
+                Some(s) => shelf.develop(s).await,
+                None => Answer::ok(""),
+            };
             let mut a = shelf.develop(plan).await;
             drop(drawing);
             if let Some(s) = said {
                 a.text = format!("{}\n\nTHE PICTURE\n{}", s.text, a.text);
+                a.pictures.splice(0..0, spot.pictures);
+                a.links.splice(0..0, spot.links);
                 a.data = s.data;
                 a.error = s.error;
             }
@@ -676,8 +708,17 @@ impl Desk {
         });
     }
 
+    /// Whether one more picture can be drawn for it now.
+    fn has_hands(&self) -> Result<(), String> {
+        if Arc::strong_count(&self.drawing) > DRAWING {
+            return Err("your last pictures are still being drawn".into());
+        }
+        Ok(())
+    }
+
     /// The picture that goes with a report.
     fn snapshot(&mut self, order: &film::Order, see: See) -> Result<Plan, String> {
+        self.has_hands()?;
         let mut plan = film::picture(order, &self.pilot, &mut self.reel)?;
         (plan.brief, plan.tells) = (true, see.words());
         Ok(plan)
@@ -772,14 +813,8 @@ impl Desk {
                     return (None, true);
                 }
                 "act" => match self.act(&args, see) {
-                    // (Whoever pointed at nobody looks again.)
-                    Err(e) if see.pictures() => {
-                        let plan = self.snapshot(&order, see);
-                        self.draw(plan, Some(Answer::err(e)), reply);
-                        return (None, false);
-                    }
                     Err(e) => Some(Answer::err(e)),
-                    Ok((secs, kinds)) => {
+                    Ok((secs, kinds, amiss)) => {
                         say = tools::text(&args, "say")
                             .filter(|s| !s.is_empty())
                             .map(String::from);
@@ -789,13 +824,22 @@ impl Desk {
                             self.pilot.w.news.iter().any(|n| {
                                 matches!(n.kind, Kind::Death | Kind::Respawn | Kind::Phase)
                             });
-                        if (stale || secs <= 0.0) && see.pictures() {
-                            let said = self.report(json, false, see);
-                            let plan = self.snapshot(&order, see);
-                            self.draw(plan, Some(said), reply);
-                            return (say, false);
-                        } else if stale || secs <= 0.0 {
-                            Some(self.report(json, false, see))
+                        if stale || secs <= 0.0 || amiss.is_some() {
+                            let mut said = self.report(json, false, see);
+                            // (In the picture it had, before there is a new
+                            // one.)
+                            let missed = amiss.as_ref().and_then(|a| a.at);
+                            let spot = missed.and_then(|at| film::closer(&self.pilot, at));
+                            let plan = see.pictures().then(|| self.snapshot(&order, see));
+                            if let Some(a) = amiss {
+                                let shown = spot.is_some() && matches!(plan, Some(Ok(_)));
+                                not_done(&mut said, a.why, shown);
+                            }
+                            if let Some(plan) = plan {
+                                self.draw_both(spot, plan, Some(said), reply);
+                                return (say, false);
+                            }
+                            Some(said)
                         } else {
                             self.start(Waiting {
                                 until: now + secs as f64,
@@ -837,14 +881,20 @@ impl Desk {
         (say, false)
     }
 
-    fn act(&mut self, args: &Value, see: See) -> Result<(f32, Vec<Kind>), String> {
-        let wait = tools::parse_wait(args, see.pictures())?;
-        let (orders, notes) = tools::parse_orders(args, &self.pilot)?;
-        self.pilot.order(orders);
-        for n in notes {
+    /// How long it waits, and for what; and what it cannot do that it counted
+    /// on.
+    fn act(
+        &mut self,
+        args: &Value,
+        see: See,
+    ) -> Result<(f32, Vec<Kind>, Option<tools::Amiss>), String> {
+        let (secs, kinds) = tools::parse_wait(args, see.pictures())?;
+        let told = tools::parse_orders(args, &self.pilot)?;
+        self.pilot.order(told.orders);
+        for n in told.notes {
             self.pilot.w.tell(Kind::Item, n);
         }
-        Ok(wait)
+        Ok((secs, kinds, told.amiss))
     }
 
     fn control(&mut self, args: &Value) -> Result<(), String> {
@@ -1029,7 +1079,7 @@ mod tests {
             ("act", json!({"go": "the moon"})),
             ("act", json!({"until": ["never"]})),
             ("act", json!({"wait": "soon"})),
-            ("act", json!({"fight": "#99"})),
+            ("act", json!({"fight": "the bots"})),
             (
                 "control",
                 json!({"steps": [{"move": "forward", "ads": true}]}),
@@ -1047,6 +1097,8 @@ mod tests {
             "{}",
             a.text
         );
+        let a = call("act", json!({"fight": "#99", "wait": 20})).await;
+        assert!(!a.error && a.text.starts_with("NOT DONE: there is no player #99"));
         // One waits at a time.
         let (first, second) = tokio::join!(call("act", json!({"wait": 20, "until": []})), async {
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1108,10 +1160,36 @@ mod tests {
         assert!(a.text.contains(", 20 degrees wide"), "{}", a.text);
         let a = call("act", json!({"fight": "@4000,1", "wait": 0, "see": "text"})).await;
         assert!(
-            a.error && a.text.contains("outside your last picture"),
+            a.text.contains("outside your last picture") && a.pictures.is_empty(),
             "{}",
             a.text
         );
+        // Where it pointed at nobody it is shown nearer, and people can look
+        // that up; and then how things are now. In words alone there is none.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let a = call("act", json!({"fight": "@700,60", "wait": 0})).await;
+        let (said, about) = a.text.split_once("\n\nTHE PICTURE\n").unwrap();
+        // (No error: with one, some AIs are not given the images.)
+        assert!(!a.error && said.starts_with("NOT DONE: there is nobody at @700,60"));
+        assert!(said.contains("first image is where you pointed") && said.contains("ORDERS"));
+        assert!(about.starts_with("All the way round"), "{about}");
+        let mut sizes = Vec::new();
+        for (k, (label, name)) in a.links.iter().enumerate() {
+            let png = hub.shelf.fetch(name).await.unwrap().1;
+            assert_eq!(canvas::base64(&png), a.pictures[k].data, "{label}");
+            sizes.push([16, 20].map(|i| u32::from_be_bytes(png[i..i + 4].try_into().unwrap())));
+        }
+        assert_eq!(sizes, [[640, 480], [1536, 720]]);
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let a = call("act", json!({"fight": "@4000,1", "go": "cover", "wait": 9})).await;
+        assert!(a.pictures.len() == 1 && !a.text.contains("first image"));
+        assert!(!a.error && a.text.contains("outside your last picture"));
+        // (Told at once; what else it said counts.)
+        assert!(a.text.contains("go=cover fight=free"), "{}", a.text);
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let a = call("act", json!({"fight": "@700,60", "format": "json"})).await;
+        let why = a.data.unwrap()["not_done"].as_str().unwrap().to_string();
+        assert!(why.starts_with("you have pointed at nobody") || why.starts_with("there is"));
         // By itself, and the last seconds.
         let a = call("picture", json!({"view": "above", "size": "small"})).await;
         assert!(!a.error && a.pictures.len() == 1, "{}", a.text);

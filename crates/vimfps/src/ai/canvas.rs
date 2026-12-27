@@ -292,6 +292,16 @@ impl Image {
         self.paint(b, c, a, |px, py| r + 0.5 - (px - x).hypot(py - y));
     }
 
+    /// Four strokes toward a point, which stays free itself.
+    pub fn cross(&mut self, x: f32, y: f32, long: f32) {
+        for (c, wide) in [(hex(0x000000), 6.0), (hex(0xff30e0), 3.0)] {
+            for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                let at = |far: f32| [x + dx * far, y + dy * far];
+                self.line(at(long * 0.4), at(long), wide, c, 1.0);
+            }
+        }
+    }
+
     /// The outline of a circle.
     pub fn circle(&mut self, x: f32, y: f32, r: f32, wide: f32, c: Rgb, a: f32) {
         let o = r + wide + 1.0;
@@ -480,11 +490,9 @@ fn glyph(c: char) -> Option<(&'static str, f32)> {
 /// A PNG of `room` bytes at most, with as many colours as that allows (these
 /// pictures have few, and pack well with fewer), and smaller if need be.
 pub fn png(img: &Image, room: usize) -> Vec<u8> {
-    for colours in [COLOURS, 128, 64, 32] {
-        let out = png_of(img, colours);
-        if out.len() <= room || img.w < 64 {
-            return out;
-        }
+    let out = png_as_large(img, room);
+    if out.len() <= room || img.w < 64 {
+        return out;
     }
     let (w, h) = (img.w * 3 / 4, img.h * 3 / 4);
     let mut small = Image::new(w, h, [0.0; 3]);
@@ -493,6 +501,17 @@ pub fn png(img: &Image, room: usize) -> Vec<u8> {
         *p = img.between((x + 0.5) * 4.0 / 3.0 - 0.5, (y + 0.5) * 4.0 / 3.0 - 0.5);
     }
     png(&small, room)
+}
+
+/// The same as large as it is, whatever that takes: its points are counted.
+pub fn png_as_large(img: &Image, room: usize) -> Vec<u8> {
+    let mut out = png_of(img, COLOURS);
+    for colours in [128, 64, 32] {
+        if out.len() > room {
+            out = png_of(img, colours);
+        }
+    }
+    out
 }
 
 fn png_of(img: &Image, colours: usize) -> Vec<u8> {

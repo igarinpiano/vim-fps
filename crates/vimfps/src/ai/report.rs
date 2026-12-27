@@ -202,9 +202,20 @@ impl Pilot {
             Go::Board(_) => "tank".into(),
             Go::Leave => "out".into(),
         };
+        // (Where hints do not reach everybody, whom that means.)
+        let near = |how: &str, who: &str| {
+            let w = &self.w;
+            if w.sees_all() {
+                how.to_string()
+            } else if w.range > 0.0 {
+                format!("{how} ({who})")
+            } else {
+                format!("{how} (nobody, until you point at somebody)")
+            }
+        };
         let fight = match o.fight {
-            Fight::Free => "free".into(),
-            Fight::Return => "return".into(),
+            Fight::Free => near("free", "those near by"),
+            Fight::Return => near("return", "those near by who shoot at you"),
             Fight::Hold => "hold".into(),
             Fight::Only(id) => format!("#{id}"),
         };
@@ -301,7 +312,15 @@ impl Pilot {
                 let _ = writeln!(s, "The match starts in {t:.0} s.");
             }
             Stage::Results(t) => {
-                let _ = writeln!(s, "MATCH OVER, {t:.0} s of results left. You: {score}.");
+                let next = if w.to_lobby {
+                    "Then everyone waits until the host starts the next match: call act with wait=25 to wait, too, or leave."
+                } else {
+                    "Then the next match begins by itself, WITH YOU IN IT: to stop here, call leave now."
+                };
+                let _ = writeln!(
+                    s,
+                    "MATCH OVER, {t:.0} s of results left. You: {score}. {next}"
+                );
                 if let Some(r) = &w.result {
                     let list: Vec<String> = r
                         .iter()

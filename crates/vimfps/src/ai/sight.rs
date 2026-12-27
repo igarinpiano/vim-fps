@@ -2,7 +2,8 @@
 //! an AI player has been given.
 
 use super::field::Field;
-use super::scene::View;
+use super::scene::{Moment, View};
+use std::sync::Arc;
 use vimfps_core::ClientId;
 use vimfps_core::math::Vec3;
 
@@ -88,6 +89,8 @@ pub struct Sight {
     pub taken: f64,
     pub kind: Kind,
     pub people: Vec<Body>,
+    /// All that was there, to show a spot of it nearer.
+    pub moment: Option<Arc<Moment>>,
 }
 
 impl Sight {
@@ -150,6 +153,19 @@ impl Sight {
             Kind::Above(..) => b.seen,
         };
         Ok(all.into_iter().find(|(_, b)| shows(b)).map(|(_, b)| b.id))
+    }
+
+    /// A spot of it nearer: so many times as large, the point in the middle.
+    /// (None: it is no picture out of the eyes, or the point is outside.)
+    pub fn closer(&self, p: Point, times: f32, size: (usize, usize)) -> Option<View> {
+        let Kind::Out(v) = self.kind else {
+            return None;
+        };
+        let d = v.ray(self.spot(p).ok()?);
+        let (yaw, pitch) = ((-d.x).atan2(-d.z), d.y.atan2(d.length_xz()));
+        let half = (size.0 as f32 / 2.0 / (v.per() * times)).atan();
+        let fov = (half.to_degrees() * 2.0).max(3.0);
+        Some(View::new(v.at, yaw, pitch, fov, size))
     }
 
     /// Which picture it was, for those who may have meant another.
@@ -252,6 +268,7 @@ mod tests {
                     body(7, at.x + there.x, at.z + there.z),
                     body(9, at.x + 30.0, at.z + 40.0),
                 ],
+                moment: None,
             };
             let ([x, y], _) = view
                 .place(s.people[0].at + Vec3::new(0.0, 0.9, 0.0))
@@ -288,6 +305,17 @@ mod tests {
                     .dot(view.ray([size.0 as f32 / 2.0, size.1 as f32 * 0.01]))
                     > 0.999
             );
+            // Nearer: what is at the point is in the middle, and as many times
+            // as large; also in the lower half, and at the edges.
+            for (x, y) in [(x, y), (20.0, 330.0), (900.0, size.1 as f32 * 0.8)] {
+                let p = point(&format!("@{x},{y}"));
+                let near = s.closer(p, 4.0, (640, 480)).unwrap();
+                let far = view.at + view.ray([x, y]) * 30.0;
+                let ([a, b], _) = near.place(far).unwrap();
+                assert!((a - 320.0).abs() < 1.5 && (b - 240.0).abs() < 1.5);
+                assert!((near.per() / view.per() - 4.0).abs() < 0.1);
+            }
+            assert!(s.closer(point("@4000,1"), 4.0, (640, 480)).is_none());
             // To aim at them is to aim at them, not at what is behind.
             let mid = s.people[0].at + Vec3::new(0.0, 0.9, 0.0);
             let ([x, y], _) = view.place(mid).unwrap();
@@ -299,7 +327,9 @@ mod tests {
             taken: 0.0,
             kind: Kind::Above(Vec3::ZERO, 50.0, 900),
             people: vec![body(7, 10.0, -20.0)],
+            moment: None,
         };
+        assert!(s.closer(point("@540,270"), 4.0, (640, 480)).is_none());
         assert_eq!(s.who(&field, point("@540,270")).unwrap(), Some(7));
         assert_eq!(s.who(&field, point("@600,270")).unwrap(), None);
         let p = s.place(&field, point("@540,270")).unwrap();
