@@ -1395,26 +1395,46 @@ fn it_goes_on_with_what_it_was_told() {
     use super::tools::parse_go;
     use vimfps_core::map::PickupKind;
     let mut r = Room::new(Config {
-        seed: 5,
+        seed: 10,
         bots: 16,
+        bot_skill: 1,
         ring: false,
         ..Default::default()
     });
     let (id, mut p) = join(&mut r, 5, 7);
     p.w.range = 0.0;
-    let in_view = |p: &Pilot| p.w.people.values().find(|q| q.visible).map(|q| q.id);
-    while in_view(&p).is_none() {
+    // Somebody it picks out, and keeps track of while they move on.
+    let (mut who, mut there, mut from) = (0, Vec3::ZERO, None);
+    for k in 0.. {
+        assert!(k < 60 * 20, "nobody to follow");
         turn(&mut r, id, &mut p);
+        let Some(first) = from else {
+            if let Some(q) = p.w.people.values().find(|q| q.visible) {
+                who = q.id;
+                // (Nobody can be named whom it never picked out.)
+                let known = q.trail.is_some();
+                assert_eq!(parse_go(&format!("#{who}"), &p).is_ok(), known);
+                from = Some(p.w.whereabouts(q));
+                p.order(Orders {
+                    go: Go::Hunt(who),
+                    fight: Fight::Hold,
+                    ..Default::default()
+                });
+            }
+            continue;
+        };
+        let q = &p.w.people[&who];
+        if !q.seen {
+            from = None;
+            p.order(Orders::default());
+            continue;
+        }
+        there = p.w.whereabouts(q);
+        if there.distance(first) > 6.0 {
+            break;
+        }
     }
-    let who = in_view(&p).unwrap();
     let named = format!("#{who}");
-    // Nobody can be named whom it never picked out.
-    assert!(parse_go(&named, &p).is_err());
-    p.order(Orders {
-        fight: Fight::Only(who),
-        ..Default::default()
-    });
-    let there = p.w.whereabouts(&p.w.people[&who]);
     assert_eq!(parse_go(&named, &p), Ok(Go::Hunt(who)));
     // Out of sight for long: to where they were, without being told where
     // they are; also from another life of its own.
