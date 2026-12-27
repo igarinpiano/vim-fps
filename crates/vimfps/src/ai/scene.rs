@@ -718,8 +718,9 @@ impl Painter {
     }
 
     /// Where the gun in one's own hands is: to the right and up of the eye.
+    /// (Aimed, lower than it would be: it is not to cover whom it is aimed at.)
     fn grip(ads: bool) -> (f32, f32) {
-        if ads { (0.0, -0.105) } else { (0.2, -0.17) }
+        if ads { (0.0, -0.17) } else { (0.2, -0.17) }
     }
 
     /// The gun in one's own hands.
