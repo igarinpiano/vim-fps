@@ -8,7 +8,7 @@
 use super::tools;
 use super::{Answer, Hub};
 use axum::body::Bytes;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
@@ -213,10 +213,11 @@ async fn one<B: Backend>(msg: &Value, head: Option<&Head>, b: &B) -> Reply {
                 }
             };
             let a = b.call(name.to_string(), args).await;
-            let mut r = json!({
-                "content": [{"type": "text", "text": a.text}],
-                "isError": a.error,
-            });
+            let mut content = vec![json!({"type": "text", "text": a.text})];
+            for p in a.pictures {
+                content.push(json!({"type": "image", "data": p.data, "mimeType": p.mime}));
+            }
+            let mut r = json!({"content": content, "isError": a.error});
             if let Some(d) = a.data {
                 r["structuredContent"] = d;
             }
@@ -375,11 +376,17 @@ pub struct Door {
 struct Here {
     hub: Arc<Hub>,
     password: Option<String>,
+    /// The address it was called at: files of this host are found there.
+    base: String,
 }
 
 impl Backend for Here {
     async fn call(&self, tool: String, args: Value) -> Answer {
-        self.hub.call(&tool, args, self.password.clone()).await
+        let mut a = self.hub.call(&tool, args, self.password.clone()).await;
+        for (what, name) in a.links.drain(..) {
+            a.text += &format!("\n{what}: {}/clip/{name}", self.base);
+        }
+        a
     }
 
     fn remote(&self) -> bool {
@@ -483,6 +490,7 @@ pub async fn post(
     let here = Here {
         hub: door.hub.clone(),
         password: query.get("pw").filter(|p| !p.is_empty()).cloned(),
+        base: base(&headers),
     };
     answer(handle(&msg, Some(&head), &here).await, extra)
 }
@@ -495,6 +503,41 @@ pub async fn options(State(door): State<Door>, headers: HeaderMap) -> Response {
     }
 }
 
+/// The address of this host, as whoever sent these headers wrote it.
+fn base(headers: &HeaderMap) -> String {
+    let get = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let host = get("host")
+        .filter(|h| {
+            h.chars()
+                .all(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(c))
+        })
+        .unwrap_or("localhost:7777");
+    // (A tunnel says how it was reached.)
+    let safe = host.ends_with(".trycloudflare.com") || get("x-forwarded-proto") == Some("https");
+    format!("{}://{host}", if safe { "https" } else { "http" })
+}
+
+/// A picture taken for an AI, for people to open.
+pub async fn clip(State(door): State<Door>, Path(name): Path<String>) -> Response {
+    let Some((mime, data)) = door.hub.shelf.fetch(&name).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            "この画像はもうありません (新しいものだけが、ホストが動いている間残ります)\n",
+        )
+            .into_response();
+    };
+    (
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CACHE_CONTROL, "private, max-age=86400"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        data,
+    )
+        .into_response()
+}
+
 /// Somebody (or some AI) opened the address to see what it is. An MCP client
 /// asking for a stream of events is told there is none.
 pub async fn get(headers: HeaderMap) -> Response {
@@ -505,19 +548,7 @@ pub async fn get(headers: HeaderMap) -> Response {
     if stream {
         return no_method().await;
     }
-    let here = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .filter(|h| {
-            h.chars()
-                .all(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(c))
-        })
-        .unwrap_or("localhost:7777");
-    let scheme = if here.ends_with(".trycloudflare.com") {
-        "https"
-    } else {
-        "http"
-    };
+    let here = base(&headers);
     (
         [
             (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
@@ -525,8 +556,8 @@ pub async fn get(headers: HeaderMap) -> Response {
         ],
         format!(
             "vim-fps {} - MCP server (Streamable HTTP)\n\n\
-This address is for an AI: connect an MCP client to {scheme}://{here}/mcp and it can play in the match on this host. No sign-in; a match with a password takes it as an argument of the join tool (or ?pw=... in the address).\n\n\
-Claude Code: claude mcp add --transport http vimfps {scheme}://{here}/mcp\n\
+This address is for an AI: connect an MCP client to {here}/mcp and it can play in the match on this host. No sign-in; a match with a password takes it as an argument of the join tool (or ?pw=... in the address).\n\n\
+Claude Code: claude mcp add --transport http vimfps {here}/mcp\n\
 Others: give them the address and ask them to connect to it as a remote MCP server over Streamable HTTP. With the official SDK, a StreamableHTTPClientTransport with this address is all it takes. Then call join, and act again and again.\n\n\
 これは AI に渡すための URL です。AI (MCP クライアント) がここにつなぐと、このホストの試合に参加して遊べます。\n",
             vimfps_core::VERSION
@@ -551,11 +582,15 @@ mod tests {
     struct Echo;
     impl Backend for Echo {
         async fn call(&self, tool: String, args: Value) -> Answer {
-            Answer {
-                text: format!("{tool} {args}"),
-                data: None,
-                error: tool == "leave",
+            let mut a = Answer::ok(format!("{tool} {args}"));
+            a.error = tool == "leave";
+            if tool == "picture" {
+                a.pictures.push(super::super::Picture {
+                    mime: "image/png".into(),
+                    data: "iVBORw0K".into(),
+                });
             }
+            a
         }
         fn remote(&self) -> bool {
             true
@@ -765,6 +800,48 @@ mod tests {
             "{}",
             tools::instructions().len()
         );
+    }
+
+    #[test]
+    fn a_picture_goes_after_the_words() {
+        // In both eras alike.
+        let (new, head) = modern("tools/call", json!({"name": "picture"}));
+        let old = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "picture"}});
+        for r in [run(new, Some(head)), run(old, None)] {
+            let r = r.body.unwrap()["result"].take();
+            assert_eq!(
+                r["content"],
+                json!([
+                    {"type": "text", "text": "picture {}"},
+                    {"type": "image", "data": "iVBORw0K", "mimeType": "image/png"},
+                ])
+            );
+            assert_eq!(r["isError"], false);
+        }
+    }
+
+    #[test]
+    fn where_files_are_found() {
+        let at = |list: &[(&'static str, &'static str)]| {
+            let mut h = HeaderMap::new();
+            for (k, v) in list {
+                h.insert(*k, HeaderValue::from_static(v));
+            }
+            base(&h)
+        };
+        assert_eq!(
+            at(&[("host", "192.168.0.5:7777")]),
+            "http://192.168.0.5:7777"
+        );
+        let tunnel = "https://a-b.trycloudflare.com";
+        assert_eq!(at(&[("host", "a-b.trycloudflare.com")]), tunnel);
+        assert_eq!(
+            at(&[("host", "fps.example.org"), ("x-forwarded-proto", "https")]),
+            "https://fps.example.org"
+        );
+        // Nothing that could be read as something else.
+        assert_eq!(at(&[("host", "x/<b>")]), "http://localhost:7777");
+        assert_eq!(at(&[]), "http://localhost:7777");
     }
 
     #[test]

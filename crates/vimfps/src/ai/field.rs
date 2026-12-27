@@ -5,6 +5,7 @@
 //! An AI is given `x` east and `y` north of the middle (metres), and bearings
 //! as on the compass: 0 north, 90 east. (The game's own z runs south.)
 
+use super::scene::Model;
 use std::sync::OnceLock;
 use vimfps_core::map::{BoxKind, Map};
 use vimfps_core::math::Vec3;
@@ -65,6 +66,7 @@ pub struct Field {
     foot: OnceLock<NavGrid>,
     tank: OnceLock<NavGrid>,
     places: OnceLock<Vec<Place>>,
+    model: OnceLock<Model>,
 }
 
 impl Field {
@@ -74,6 +76,7 @@ impl Field {
             foot: OnceLock::new(),
             tank: OnceLock::new(),
             places: OnceLock::new(),
+            model: OnceLock::new(),
         }
     }
 
@@ -85,6 +88,11 @@ impl Field {
     pub fn tank(&self) -> &NavGrid {
         self.tank
             .get_or_init(|| NavGrid::build_for(&self.map, TANK_RADIUS + 0.15))
+    }
+
+    /// The field as shapes, to be drawn.
+    pub fn model(&self) -> &Model {
+        self.model.get_or_init(|| Model::new(&self.map))
     }
 
     /// The point at (x, z) on the ground, inside the fence.

@@ -447,6 +447,13 @@ body.admin .window.over.wide { width: min(900px, calc(100vw - 24px)); }
 #dialog-body p { margin: 0; line-height: 1.7; white-space: pre-line; }
 #dialog-body pre { margin: 0; padding: 10px; max-height: 60vh; overflow: auto; font: 13px/1.6 var(--mono); white-space: pre-wrap; user-select: text; }
 #dialog:has(pre) { width: min(720px, calc(100vw - 24px)); }
+/* Settings in a window: rows as on the page, each with what it does. */
+#dialog:has(.settings) { width: min(500px, calc(100vw - 24px)); }
+#dialog .settings .aside { margin: 2px 8px 14px; }
+/* (Where the choices do not fit beside their name they go under it.) */
+#dialog .settings .row { flex-wrap: wrap; row-gap: 4px; padding-block: 2px; }
+#dialog .settings .ctl { flex: none; margin-left: auto; }
+#dialog .settings .aside:last-child { margin-bottom: 4px; }
 .over .xpbtn { min-height: 28px; }
 .over .xpbtn:focus { outline: 2px solid var(--a-ring); outline-offset: 1px; }
 /* How to leave a match: one under the other; in XP, as it asks how to leave

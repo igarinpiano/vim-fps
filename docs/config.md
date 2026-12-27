@@ -125,6 +125,8 @@ vimfps host --no-config # 設定ファイルを読まずに起動
 | `no-ring` | `no-ring` | リングなし |
 | `no-tanks` | `no-tanks` | 戦車なし |
 | `ai-skill` | `ai-skill=4` | AI の参加者 (MCP) の腕前 (1〜5、既定 3) |
+| `ai-range` | `ai-range=25` | AI の参加者に、敵の手がかり (文字・赤い ▼・地図) を出す距離 (m、0〜250、既定 10) |
+| `ai-see` | `ai-see=picture` | AI の参加者に渡すもの: `both` (画像とテキスト、既定)・`picture` (画像のみ)・`text` (テキストのみ) |
 | `no-ai` | `no-ai` | AI を参加させない |
 | `set` | `set theme=95 fov=90 nocompass` | 参加者全員の設定をそろえる ([下](#全員の設定をそろえる-host-set))。行の終わりまでが設定です |
 | `skin` | `skin=./my-skin` | 参加者全員に配るスキン ([下](#全員に配る-ホストのスキン)) |

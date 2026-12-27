@@ -8,11 +8,12 @@ use super::body::{
     Aim, Hands, Walker, Way, hands, hip_range, keys, look_at, obstacles, throw_at, turn,
 };
 use super::field::{bearing, bearing_of, heading, point, yaw_of};
+use super::sight::{Point, Sight};
 use super::world::{Kind, Person, Sound, Stage, World};
 use vimfps_core::map::PickupKind;
 use vimfps_core::math::{Vec3, wrap_angle};
 use vimfps_core::rng::Rng;
-use vimfps_core::sim::{GRAVITY, RUN_SPEED, SHELL_SPEED, TANK_ENTER, TANK_EYE};
+use vimfps_core::sim::{GRAVITY, RUN_SPEED, SHELL_SPEED, TANK_ENTER, TANK_EYE, TANK_PITCH};
 use vimfps_core::weapons::{Gun, MAX_GRENADES, MAX_GUNS, MAX_MEDKITS, Slot};
 use vimfps_core::{ClientId, ClientMsg, ServerMsg};
 
@@ -111,7 +112,10 @@ pub enum Move {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Look {
     At(ClientId),
+    /// Somebody who stands there, if anybody does.
     Point(Vec3),
+    /// Exactly there: what it has pointed at in a picture.
+    Spot(Vec3),
     Bearing(f32),
     /// Degrees to the right of where it looked.
     Turn(f32),
@@ -148,6 +152,16 @@ pub struct Step {
     pub act: Option<Act>,
 }
 
+/// Whom it has seen lately, and its last picture, count for so long (s): an AI
+/// takes its time to think.
+const LATELY: f64 = 30.0;
+/// Pointing at nobody costs so much time (s), each time more: to look well is
+/// quicker than to try every point.
+const MISS: f64 = 2.0;
+
+/// Aimed at in place of a person: a spot.
+const SPOT: ClientId = ClientId::MAX;
+
 /// What is held down this tick.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct Keys {
@@ -162,6 +176,13 @@ pub struct Pilot {
     pub w: World,
     pub orders: Orders,
     pub hands: Hands,
+    /// The last picture it has been given, to point at something in it; and
+    /// when it has pointed at nobody.
+    pub sight: Option<Sight>,
+    misses: std::cell::RefCell<Vec<f64>>,
+    /// How it fought before it picked somebody out, and when it did.
+    before: Fight,
+    named_at: f64,
     /// What it is doing, in words.
     pub doing: String,
     /// Metres of the way left, when it is on one.
@@ -177,6 +198,7 @@ pub struct Pilot {
     step_t: f32,
     step_m: f32,
     step_yaw: f32,
+    step_pitch: f32,
     step_shots: u32,
     /// When, in the step, the grenade was thrown.
     step_threw: Option<f32>,
@@ -215,6 +237,10 @@ impl Pilot {
             w,
             orders: Orders::default(),
             hands: hands(level),
+            sight: None,
+            misses: Default::default(),
+            before: Fight::Free,
+            named_at: f64::MIN,
             doing: String::new(),
             way_left: None,
             steps: Default::default(),
@@ -227,6 +253,7 @@ impl Pilot {
             step_t: 0.0,
             step_m: 0.0,
             step_yaw: 0.0,
+            step_pitch: 0.0,
             step_shots: 0,
             step_threw: None,
             step_throw: None,
@@ -246,6 +273,16 @@ impl Pilot {
             tries: (0.0, f32::MAX),
             crouch: (false, 0.0),
         }
+    }
+
+    /// Where it looks, in the game's own angles.
+    pub fn angles(&self) -> (f32, f32) {
+        (self.yaw, self.pitch)
+    }
+
+    /// Whether it aims down the sights.
+    pub fn aims(&self) -> bool {
+        self.sent.as_ref().is_some_and(|s| s.0.ads)
     }
 
     /// Where it looks: a compass bearing, and degrees up.
@@ -297,7 +334,132 @@ impl Pilot {
             self.cover = None;
             self.tries = (0.0, f32::MAX);
         }
+        if !matches!(o.fight, Fight::Only(_)) {
+            self.before = o.fight;
+        } else if o.fight != self.orders.fight {
+            self.named_at = self.w.now;
+        }
         self.orders = o;
+        self.name();
+    }
+
+    /// Whom its orders and steps are about it knows of wherever it sees them.
+    fn name(&mut self) {
+        let fight = match self.orders.fight {
+            Fight::Only(id) => Some(id),
+            _ => None,
+        };
+        let go = match self.orders.go {
+            Go::Hunt(id) | Go::Flank(id) => Some(id),
+            _ => None,
+        };
+        let step = match self.steps.front().and_then(|s| s.look.as_ref()) {
+            Some(Look::At(id)) => Some(*id),
+            _ => None,
+        };
+        let named: Vec<ClientId> = [fight, go, step].into_iter().flatten().collect();
+        for id in &named {
+            if !self.w.named.contains(id) {
+                let s = self.sight.as_ref();
+                let shown = s.and_then(|s| Some((s.taken, s.whereabouts(*id)?)));
+                self.w.meet(*id, shown);
+            }
+        }
+        self.w.named = named;
+    }
+
+    /// Whom it means by a number, to fight, follow or look at them: those it
+    /// has been told of lately, or has picked out.
+    pub fn named(&self, id: ClientId) -> Result<ClientId, String> {
+        let w = &self.w;
+        let there = w.people.get(&id);
+        let known = |p: &Person| {
+            w.sees_all()
+                || w.me.watching
+                || w.named.contains(&id)
+                || p.last_seen.is_some_and(|t| w.now - t < LATELY)
+        };
+        match there {
+            None => Err(format!("there is no player #{id} here")),
+            Some(p) if known(p) => Ok(id),
+            Some(_) => Err(format!(
+                "you do not know where #{id} is: hints reach {:.0} m on this host. Farther off, find people in a picture, and point at them there (fight=@412,230)",
+                w.range
+            )),
+        }
+    }
+
+    /// Whom it points at in its last picture.
+    pub fn pointed(&self, at: Point) -> Result<ClientId, String> {
+        let now = self.w.now;
+        let sight = self.last_sight()?;
+        let mut misses = self.misses.borrow_mut();
+        misses.retain(|t| now - t < LATELY);
+        // (Every try sooner than it may is no try.)
+        if let Some(last) = misses.last() {
+            let wait = last + MISS * misses.len() as f64 - now;
+            if wait > 0.0 {
+                return Err(format!(
+                    "a moment ago you pointed at nobody: in {wait:.0} s you can point at somebody again. Look well meanwhile (toward=@... fov=20 shows it nearer)"
+                ));
+            }
+        }
+        if let Some(id) = sight.who(at)? {
+            let alive = self.w.people.get(&id).is_some_and(|p| p.alive);
+            return if alive {
+                Ok(id)
+            } else {
+                Err(format!("whoever was at {at} is down by now"))
+            };
+        }
+        misses.push(now);
+        Err(format!("there is nobody at {at} in your last picture"))
+    }
+
+    /// What is at a point of its last picture: to go there.
+    pub fn spotted(&self, at: Point) -> Result<Vec3, String> {
+        self.last_sight()?.place(&self.w.field, at)
+    }
+
+    /// The same, to look or to aim there.
+    pub fn seen_at(&self, at: Point) -> Result<Vec3, String> {
+        self.last_sight()?.there(&self.w.field, at)
+    }
+
+    fn last_sight(&self) -> Result<&Sight, String> {
+        let Some(s) = &self.sight else {
+            return Err("you have no picture to point at yet".into());
+        };
+        let old = self.w.now - s.taken;
+        if old > LATELY {
+            return Err(format!(
+                "your last picture is {old:.0} s old: take a new one to point at"
+            ));
+        }
+        Ok(s)
+    }
+
+    /// Where there are not hints of everybody: once whom it picked out is
+    /// down, or gone for a while, it fights as it did before.
+    fn let_go(&mut self) {
+        let Fight::Only(id) = self.orders.fight else {
+            return;
+        };
+        let now = self.w.now;
+        let lately = |t: f64| now - t < 12.0;
+        let there =
+            |p: &Person| p.alive && (lately(self.named_at) || p.last_seen.is_some_and(lately));
+        if self.w.sees_all() || self.w.people.get(&id).is_some_and(there) {
+            return;
+        }
+        self.orders.fight = self.before;
+        let next = match self.before {
+            Fight::Free if self.w.range > 0.0 => "you fight whoever comes near, as before",
+            Fight::Return if self.w.range > 0.0 => "you only shoot back, as before",
+            _ => "you fight nobody until you point at the next one",
+        };
+        self.w
+            .tell(Kind::Clear, format!("#{id} is down or gone: {next}"));
     }
 
     pub fn run_steps(&mut self, steps: Vec<Step>) {
@@ -315,6 +477,8 @@ impl Pilot {
         self.way_left = None;
         let mut k = Keys::default();
         let on = self.w.stage == Stage::Live && self.w.me.alive && !self.w.me.watching;
+        self.let_go();
+        self.name();
         if on {
             if self.steps.is_empty() {
                 self.auto(dt, &mut k);
@@ -400,6 +564,14 @@ impl Pilot {
             return;
         }
         self.tend();
+        // Shot at by somebody it does not know of: out of their sight. Who
+        // that is, its player has to find out.
+        if !matches!(self.orders.style, Style::Push | Style::Stand)
+            && self.w.struck.is_some_and(|(t, _)| self.w.now - t < 3.0)
+        {
+            self.shy = self.shy.max(1.0);
+            self.hide(dt);
+        }
         if let Some((goal, dist)) = self.ring_calls() {
             self.doing = format!("back into the ring, {dist:.0} m");
             self.toward(goal, 1.0, dt, k);
@@ -442,7 +614,14 @@ impl Pilot {
 
     /// Whether the orders let it shoot at someone.
     fn may_shoot(&self, p: &Person) -> bool {
-        match self.orders.fight {
+        // (Whom it has picked out it takes on besides those who come near,
+        // where there are not hints of everybody.)
+        let too = matches!(self.orders.fight, Fight::Only(_)) && !self.w.sees_all();
+        self.lets(self.orders.fight, p) || (too && self.lets(self.before, p))
+    }
+
+    fn lets(&self, how: Fight, p: &Person) -> bool {
+        match how {
             Fight::Free => true,
             Fight::Hold => false,
             Fight::Return => {
@@ -459,8 +638,14 @@ impl Pilot {
         wrap_angle(yaw - p.yaw).abs() < 0.35
     }
 
+    /// How far off someone in sight is.
+    pub fn how_far(&self, id: ClientId) -> Option<f32> {
+        let p = self.w.people.get(&id).filter(|p| p.visible)?;
+        Some(self.w.whereabouts(p).distance(self.w.here()))
+    }
+
     /// How far its best gun is of use (m).
-    fn reach(&self) -> f32 {
+    pub fn reach(&self) -> f32 {
         self.w
             .me
             .inv
@@ -504,6 +689,9 @@ impl Pilot {
                 s += p.dealt * 0.5;
                 if self.aim.on == Some(p.id) {
                     s += 25.0;
+                }
+                if self.orders.fight == Fight::Only(p.id) {
+                    s += 60.0;
                 }
                 if p.tank.is_some() && !driving {
                     s -= 80.0;
@@ -747,6 +935,14 @@ impl Pilot {
                 at + Vec3::new(0.0, up, 0.0)
             })
             .collect();
+        // Whoever hit it from farther off than there are hints is over there
+        // somewhere.
+        if let Some((t, way)) = self.w.struck
+            && now - t <= within
+        {
+            let at = here + way * 40.0;
+            v.push(self.w.field.ground(at.x, at.z) + Vec3::new(0.0, 1.6, 0.0));
+        }
         v.sort_by(|a, b| a.distance(here).total_cmp(&b.distance(here)));
         v.truncate(5);
         v
@@ -1671,7 +1867,8 @@ impl Pilot {
             let (yaw, pitch) = (yaw + off.0, pitch + off.1 * 0.5);
             let step = self.hands.turn * dt;
             self.yaw = turn(self.yaw, yaw, step);
-            self.pitch = (self.pitch + (pitch - self.pitch).clamp(-step, step)).clamp(-0.17, 0.5);
+            self.pitch = (self.pitch + (pitch - self.pitch).clamp(-step, step))
+                .clamp(TANK_PITCH.0, TANK_PITCH.1);
             let on = wrap_angle(yaw - self.yaw).abs() < (1.2 / dist).max(0.01)
                 && (pitch - self.pitch).abs() < 0.03;
             // Its own blast hurts the tank.
@@ -1681,7 +1878,15 @@ impl Pilot {
             if dist < 11.0 && p.tank.is_none() {
                 ram = Some(at);
             }
-            self.doing = format!("in the tank, firing at {}, {dist:.0} m", self.w.name_of(id));
+            let name = self.w.name_of(id);
+            self.doing = format!("in the tank, firing at {name}, {dist:.0} m");
+            // (From a hill the gun does not go down to those at its foot:
+            // down to them.)
+            if pitch < TANK_PITCH.0 - 0.03 && self.orders.style != Style::Stand {
+                ram = Some(at);
+                self.doing =
+                    format!("in the tank, coming down: the gun does not reach {name}, {dist:.0} m");
+            }
         } else {
             self.aim.rest();
         }
@@ -1754,7 +1959,11 @@ impl Pilot {
     fn begin_step(&mut self) {
         self.step_t = 0.0;
         self.step_m = 0.0;
-        self.step_yaw = self.yaw;
+        (self.step_yaw, self.step_pitch) = (self.yaw, self.pitch);
+        // (Firing at another spot begins anew, as at another person.)
+        if self.aim.on == Some(SPOT) {
+            self.aim.rest();
+        }
         self.step_shots = self.w.me.shots;
         self.step_threw = None;
         self.step_throw = None;
@@ -1779,7 +1988,12 @@ impl Pilot {
         // Where it looks.
         let quick = self.hands.turn.max(4.0) * 1.5 * dt;
         let mut on = true;
+        let person = matches!(&s.look, Some(Look::At(id))
+            if self.w.people.get(id).is_some_and(|p| p.seen));
         match &s.look {
+            _ if s.fire.is_some() && self.step_throw.is_none() && !person => {
+                on = self.fire_at(&s, dt);
+            }
             _ if self.step_throw.is_some() => {
                 let (yaw, pitch, _) = self.step_throw.unwrap_or_default();
                 self.yaw = turn(self.yaw, yaw, quick);
@@ -1807,6 +2021,7 @@ impl Pilot {
                 let to = *p + Vec3::new(0.0, 1.3, 0.0);
                 on = self.look_to(to, quick);
             }
+            Some(Look::Spot(p)) => on = self.look_to(*p, quick),
             Some(Look::Bearing(deg)) => {
                 self.yaw = turn(self.yaw, yaw_of(*deg), quick);
                 on = wrap_angle(yaw_of(*deg) - self.yaw).abs() < 0.01;
@@ -1818,7 +2033,10 @@ impl Pilot {
             }
             None => {}
         }
-        if let Some(p) = s.pitch.filter(|_| self.step_throw.is_none()) {
+        if let Some(p) = s
+            .pitch
+            .filter(|_| self.step_throw.is_none() && (person || s.fire.is_none()))
+        {
             let to = p.to_radians();
             self.pitch += (to - self.pitch).clamp(-quick, quick);
             on &= (to - self.pitch).abs() < 0.02;
@@ -1907,6 +2125,34 @@ impl Pilot {
         }
     }
 
+    /// Aims at the spot a step fires at (or straight ahead), and no better
+    /// than at somebody there: as late, as slow to turn, with hands as
+    /// unsteady. How good these are is the host's to say, and a program that
+    /// works out where people stand must not get round it. Whether to fire.
+    fn fire_at(&mut self, s: &Step, dt: f32) -> bool {
+        let eye = self.w.eye();
+        let spot = |p: Vec3| look_at(eye, p + Vec3::new(0.0, 1.3, 0.0));
+        let (yaw, pitch) = match &s.look {
+            Some(Look::Point(p)) => spot(*p),
+            Some(Look::Spot(p)) => look_at(eye, *p),
+            Some(Look::Bearing(deg)) => (yaw_of(*deg), self.step_pitch),
+            Some(Look::Turn(deg)) => (self.step_yaw - deg.to_radians(), self.step_pitch),
+            Some(Look::At(id)) => match self.w.people.get(id) {
+                Some(p) if p.last_seen.is_some() => spot(p.last_at),
+                _ => return false,
+            },
+            None => (self.step_yaw, self.step_pitch),
+        };
+        let pitch = s.pitch.map_or(pitch, f32::to_radians);
+        let off = self.aim.at(SPOT, 50.0, 0.0, &self.hands, &mut self.rng, dt);
+        let (yaw, pitch) = (yaw + off.0, pitch + off.1);
+        let step = self.hands.turn * dt;
+        self.yaw = turn(self.yaw, yaw, step);
+        self.pitch = (self.pitch + (pitch - self.pitch).clamp(-step, step)).clamp(-1.45, 1.45);
+        let err = wrap_angle(yaw - self.yaw).hypot(pitch - self.pitch);
+        self.aim.wait <= 0.0 && err < 0.02
+    }
+
     fn look_to(&mut self, to: Vec3, step: f32) -> bool {
         let (yaw, pitch) = look_at(self.w.eye(), to);
         self.yaw = turn(self.yaw, yaw, step);
@@ -1940,7 +2186,7 @@ impl Pilot {
                             p.last_at
                         }
                     }),
-                    Some(Look::Point(p)) => Some(*p),
+                    Some(Look::Point(p) | Look::Spot(p)) => Some(*p),
                     _ => None,
                 };
                 let eye = self.w.eye();

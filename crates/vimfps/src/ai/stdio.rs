@@ -4,9 +4,9 @@
 //! of the match, which may be told by its address in the conversation (a
 //! tunnel has a new one each time).
 
-use super::Answer;
 use super::mcp::{Backend, MODERN, handle};
 use super::tools;
+use super::{Answer, Picture};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
@@ -189,9 +189,22 @@ impl Far {
             return Answer::err(text);
         }
         let res = &v["result"];
+        let parts = res["content"].as_array().map_or(&[][..], |c| c);
+        let kind = |k: &'static str| parts.iter().filter(move |c| c["type"] == k);
+        let word = |c: &Value, k: &str| c[k].as_str().unwrap_or("").to_string();
         Answer {
-            text: res["content"][0]["text"].as_str().unwrap_or("").to_string(),
+            text: kind("text")
+                .next()
+                .map_or(String::new(), |c| word(c, "text")),
             data: res.get("structuredContent").cloned(),
+            pictures: kind("image")
+                .map(|c| Picture {
+                    mime: word(c, "mimeType"),
+                    data: word(c, "data"),
+                })
+                .collect(),
+            // (Their addresses are in the text already.)
+            links: Vec::new(),
             error: res["isError"].as_bool().unwrap_or(false),
         }
     }

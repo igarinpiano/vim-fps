@@ -6,6 +6,7 @@
 //! behind a wall is. The screen does not show it, so it is left out.)
 
 use super::field::{Field, bearing};
+use super::scene::Streak;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use vimfps_core::math::{Aabb, Vec3};
@@ -95,6 +96,7 @@ pub struct Person {
     at: Vec3,
     pub vel: Vec3,
     pub yaw: f32,
+    pub pitch: f32,
     pub sneak: bool,
     pub ads: bool,
     pub running: bool,
@@ -102,7 +104,10 @@ pub struct Person {
     pub tank: Option<u32>,
     /// Told only to those watching.
     pub hp: Option<f32>,
-    /// In sight now (its head or its body), and only the head of it.
+    /// In a clear line of sight now, however far off: a picture shows it.
+    pub visible: bool,
+    /// In sight now (its head or its body), and near enough to be told of (see
+    /// `World::range`) or picked out; and only the head of it.
     pub seen: bool,
     pub head_only: bool,
     /// When it came into sight, and was last in sight.
@@ -137,12 +142,14 @@ impl Person {
             at: Vec3::ZERO,
             vel: Vec3::ZERO,
             yaw: 0.0,
+            pitch: 0.0,
             sneak: false,
             ads: false,
             running: false,
             gun: None,
             tank: None,
             hp: None,
+            visible: false,
             seen: false,
             head_only: false,
             since: 0.0,
@@ -257,8 +264,20 @@ pub struct News {
     pub text: String,
     /// Hits in quick succession are one piece of news: whose, how many, how
     /// much altogether, and whether the head was hit.
-    hits: Option<(ClientId, u32, f32, bool)>,
+    pub hits: Option<(ClientId, u32, f32, bool)>,
 }
+
+/// Someone went down.
+#[derive(Debug, Clone)]
+pub struct Fall {
+    pub at: f64,
+    pub killer: ClientId,
+    pub victim: ClientId,
+    pub text: String,
+}
+
+/// Lines and falls kept to be written over the last seconds (film.rs).
+const LOG: usize = 200;
 
 pub struct World {
     pub field: Arc<Field>,
@@ -268,6 +287,15 @@ pub struct World {
     pub specs: Specs,
     /// It came only to watch.
     pub spectator: bool,
+    /// How far off there are hints (m), which is the host's to say, the same
+    /// for every AI player: whoever is nearer it is told of, in words, by marks
+    /// in its pictures and on its maps, and its body fights them by itself.
+    /// Farther off there are none: people are there to be seen in its
+    /// pictures, and it knows only of whom it has picked out itself.
+    pub range: f32,
+    pub named: Vec<ClientId>,
+    /// When somebody it does not know of hit it last, and from which way.
+    pub struck: Option<(f64, Vec3)>,
     /// Seconds since this player joined.
     pub now: f64,
     pub stage: Stage,
@@ -288,6 +316,12 @@ pub struct World {
     pub ring: Option<RingState>,
     pub noises: VecDeque<Noise>,
     pub news: VecDeque<News>,
+    /// Shots and explosions of the last moments, to be drawn.
+    pub streaks: VecDeque<Streak>,
+    pub blasts: VecDeque<(f64, Vec3)>,
+    /// Hits, kills and deaths, as they were told.
+    pub log: VecDeque<(f64, String)>,
+    pub falls: VecDeque<Fall>,
     /// The ranking of the last match.
     pub result: Option<Vec<RosterEntry>>,
     snap_at: f64,
@@ -328,6 +362,9 @@ impl World {
             },
             specs: *specs,
             spectator,
+            range: SIGHT,
+            named: Vec::new(),
+            struck: None,
             now: 0.0,
             stage: Stage::Lobby,
             left: time_limit,
@@ -360,6 +397,10 @@ impl World {
             ring: None,
             noises: VecDeque::new(),
             news: VecDeque::new(),
+            streaks: VecDeque::new(),
+            blasts: VecDeque::new(),
+            log: VecDeque::new(),
+            falls: VecDeque::new(),
             result: None,
             snap_at: 0.0,
             snaps: 0,
@@ -370,6 +411,12 @@ impl World {
         self.now += dt as f64;
         while self.noises.front().is_some_and(|n| self.now - n.at > HEARD) {
             self.noises.pop_front();
+        }
+        while self.streaks.front().is_some_and(|s| self.now - s.at > 1.0) {
+            self.streaks.pop_front();
+        }
+        while self.blasts.front().is_some_and(|b| self.now - b.0 > 1.0) {
+            self.blasts.pop_front();
         }
     }
 
@@ -397,6 +444,48 @@ impl World {
         p.at + p.vel * self.age()
     }
 
+    /// Whether there are hints of everybody in sight.
+    pub fn sees_all(&self) -> bool {
+        self.range >= SIGHT
+    }
+
+    /// Whether words tell how far off something there is. (Those who watch
+    /// are told as little as those who play: they might be one.)
+    pub fn tells(&self, at: Vec3) -> bool {
+        self.sees_all() || (!self.me.watching && at.distance(self.here()) <= self.range)
+    }
+
+    /// Whether it would know of someone there.
+    pub fn knows(&self, id: ClientId, at: Vec3) -> bool {
+        self.tells(at) || (!self.me.watching && self.named.contains(&id))
+    }
+
+    /// Whom it has just picked out it knows of at once; or, out of sight by
+    /// now, from where a picture had them (when, and where).
+    pub fn meet(&mut self, id: ClientId, shown: Option<(f64, Vec3)>) {
+        let now = self.now;
+        let Some(p) = self.people.get_mut(&id).filter(|p| !p.seen) else {
+            return;
+        };
+        if p.visible {
+            (p.seen, p.told) = (true, true);
+            (p.since, p.last_seen) = (now, Some(now));
+            (p.last_at, p.last_vel) = (p.at, p.vel);
+        } else if let Some((at, pos)) = shown
+            && p.last_seen.is_none_or(|t| t < at)
+        {
+            p.last_seen = Some(at);
+            (p.last_at, p.last_vel) = (pos, Vec3::ZERO);
+        }
+    }
+
+    /// Whether it knows where a tank is: an empty one from the map, one with
+    /// somebody in it like that one.
+    pub fn knows_tank(&self, t: &TankState) -> bool {
+        t.driver
+            .is_none_or(|id| id == self.id || self.knows(id, Vec3::new(t.x, t.y, t.z)))
+    }
+
     /// Everyone in sight.
     pub fn in_sight(&self) -> impl Iterator<Item = &Person> {
         self.people.values().filter(|p| p.seen && p.alive)
@@ -420,6 +509,9 @@ impl World {
 
     pub fn tell(&mut self, kind: Kind, text: impl Into<String>) {
         let text = text.into();
+        if matches!(kind, Kind::Hit | Kind::Hurt | Kind::Kill | Kind::Death) {
+            self.note(&text);
+        }
         // The same said twice (by the host, and as an order fulfilled) is
         // one piece of news.
         let now = self.now;
@@ -444,6 +536,14 @@ impl World {
         });
         if self.news.len() > NEWS {
             self.news.pop_front();
+        }
+    }
+
+    /// Keeps a line to be written over the last seconds.
+    fn note(&mut self, text: &str) {
+        self.log.push_back((self.now, text.into()));
+        if self.log.len() > LOG {
+            self.log.pop_front();
         }
     }
 
@@ -473,13 +573,18 @@ impl World {
                 sum
             )
         } else {
-            format!(
-                "{} hit you: -{:.0}{times}{part}{more}",
-                self.name_of(id),
-                sum
-            )
+            let from = self.people.get(&id).map_or(Vec3::ZERO, |p| p.at);
+            let who = if self.knows(id, from) {
+                self.name_of(id)
+            } else {
+                "somebody".into()
+            };
+            format!("{who} hit you: -{sum:.0}{times}{part}{more}")
         };
         let hits = Some((id, n, sum, any_head));
+        if n > 1 {
+            self.note(&text);
+        }
         // (Looked up again: the text above needed all of `self`.)
         if n > 1
             && let Some(m) = self
@@ -541,7 +646,10 @@ impl World {
                 id, from, to, gun, ..
             } => self.fired(id, from, to, Sound::Shot(gun)),
             ServerMsg::Shell { id, from, to, .. } => self.fired(id, from, to, Sound::Cannon),
-            ServerMsg::Explode { pos } => self.noise(pos, Sound::Blast),
+            ServerMsg::Explode { pos } => {
+                self.blasts.push_back((self.now, pos));
+                self.noise(pos, Sound::Blast);
+            }
             ServerMsg::Hit {
                 attacker,
                 victim,
@@ -673,7 +781,7 @@ impl World {
             } else if blind || !p.alive {
                 (false, false)
             } else if let (true, Some(w)) = (skip, was) {
-                (w.seen, w.seen && !w.head_only)
+                (w.visible, w.visible && !w.head_only)
             } else {
                 self.can_see(eye, at, &p)
             };
@@ -684,6 +792,7 @@ impl World {
                 e.dealt = 0.0;
                 e.last_seen = None;
                 e.seen = false;
+                e.visible = false;
                 e.told = false;
                 e.at = at;
             }
@@ -693,16 +802,26 @@ impl World {
             e.at = at;
             e.alive = p.alive;
             e.yaw = p.yaw;
+            e.pitch = p.pitch;
             e.sneak = p.sneak;
             e.ads = p.ads;
             e.running = p.mv && !p.sneak;
             e.gun = p.gun;
             e.tank = p.tank;
             e.hp = p.hp;
-            let seen = head || body;
+            let visible = head || body;
+            let dist = at.distance(eye);
+            // (Once told of, one is not lost again for a step too far.)
+            let range = if e.seen && self.range > 0.0 {
+                self.range * 1.15 + 2.0
+            } else {
+                self.range
+            };
+            let seen = visible && (all || dist <= range || self.named.contains(&p.id));
             if seen && !e.seen {
                 e.since = now;
             }
+            e.visible = visible;
             if seen && !all && !e.told && at.distance(eye) < NEW_NEAR {
                 e.told = true;
                 met.push(p.id);
@@ -819,6 +938,12 @@ impl World {
     /// A shot: this player's own, one seen, or one only heard (the map
     /// shows where that came from).
     fn fired(&mut self, id: ClientId, from: Vec3, to: Vec3, sound: Sound) {
+        self.streaks.push_back(Streak {
+            at: self.now,
+            by: id,
+            from,
+            to,
+        });
         if id == self.id {
             self.me.fired_at = self.now;
             self.me.shots += 1;
@@ -850,21 +975,24 @@ impl World {
             self.me.hurt_at = self.now;
             self.me.shot_at = self.now;
             let (now, seen) = (self.now, self.people.get(&attacker).is_some_and(|p| p.seen));
+            let known = self.knows(attacker, from);
             if let Some(p) = self.people.get_mut(&attacker) {
                 p.hit_me_at = now;
-                // Whoever shoots shows where they are.
-                if !seen {
+                // Whoever shoots shows where they are (if not too far off).
+                if !seen && known {
                     p.last_seen = Some(now);
                     p.last_at = Vec3::new(from.x, self.field.map.height(from.x, from.z), from.z);
                     p.last_vel = Vec3::ZERO;
                 }
             }
             let d = from - self.here();
-            let more = format!(
-                ", from {} {:.0} m",
-                super::field::point(bearing(d)),
-                d.length()
-            );
+            let way = super::field::point(bearing(d));
+            let more = if known {
+                format!(", from {way} {:.0} m", d.length())
+            } else {
+                self.struck = Some((now, Vec3::new(d.x, 0.0, d.z).normalize()));
+                format!(", from {way}")
+            };
             self.tell_hit(Kind::Hurt, attacker, dmg, head, &more);
         } else if attacker == self.id {
             let mut more = String::new();
@@ -895,6 +1023,7 @@ impl World {
             String::new()
         };
         let part = if head { ", head" } else { "" };
+        let text;
         if victim == self.id {
             let by = if *cause == Cause::Ring {
                 "the ring killed you".to_string()
@@ -904,12 +1033,13 @@ impl World {
                 format!("{} killed you with {with}{far}{part}", self.name_of(killer))
             };
             self.me.alive = false;
+            text = by.clone();
             self.tell(Kind::Death, by);
         } else if killer == self.id {
-            let text = format!("you killed {} with {with}{far}{part}", self.name_of(victim));
-            self.tell(Kind::Kill, text);
+            text = format!("you killed {} with {with}{far}{part}", self.name_of(victim));
+            self.tell(Kind::Kill, text.clone());
         } else {
-            let text = if killer == victim {
+            text = if killer == victim {
                 format!("{} died ({with})", self.name_of(victim))
             } else {
                 format!(
@@ -918,7 +1048,19 @@ impl World {
                     self.name_of(victim)
                 )
             };
-            self.tell(Kind::Feed, text);
+            if self.me.watching {
+                self.note(&text);
+            }
+            self.tell(Kind::Feed, text.clone());
+        }
+        self.falls.push_back(Fall {
+            at: self.now,
+            killer,
+            victim,
+            text,
+        });
+        if self.falls.len() > LOG {
+            self.falls.pop_front();
         }
         if let Some(p) = self.people.get_mut(&victim) {
             p.alive = false;

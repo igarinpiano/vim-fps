@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::net::IpAddr;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use vimfps_core::protocol::{AdminMsg, AdminState, BotOrder, MatchSettings, Phase};
 use vimfps_core::sim::{BOT_SKILL_NAMES, MAX_BOTS, MAX_TIME_LIMIT};
@@ -223,18 +223,41 @@ pub const HELP: &str = "\
   ai                  AI の参加者 (MCP) の一覧と、つなぐための URL
   ai on|off           AI を参加させるか
   ai 1〜5             AI の腕前 (反応・照準) をすぐ変える
+  ai range 距離       AI に敵の手がかり (文字・▼・地図) を出す距離 (m、0〜250)。
+                      もっと遠い敵は、AI が画像の中から自分で見つける
+  ai see picture      AI に渡すもの: picture 画像のみ / text テキストのみ / both 両方
   kick 名前|番号      退出させる
   watch 名前|番号     観戦に回す
   say テキスト        全員にメッセージ
   admins              管理ページの URL (鍵つき)
   help                この説明";
 
-/// `ai`: whether AI players are let in, and how good their hands are
-/// (`skill`; 0: none are let in). `urls`: where they connect.
-pub fn ai(room: &Room, skill: &AtomicU8, urls: &[String], word: &str) -> Result<String, String> {
+/// `ai`: whether AI players are let in, how good their hands are, how far off
+/// there are hints of enemies for them, and whether they are given pictures,
+/// words or both. `urls`: where they connect.
+pub fn ai(
+    room: &Room,
+    terms: &crate::ai::Terms,
+    urls: &[String],
+    word: &str,
+) -> Result<String, String> {
+    use crate::ai::See;
+    let (skill, range) = (&terms.skill, &terms.range);
     let now = skill.load(Ordering::Relaxed);
+    let far = || match range.load(Ordering::Relaxed) {
+        0 => "手がかりなし (画像で見つけて指した相手とだけ戦う)".to_string(),
+        r if r >= crate::ai::ALL_IN_SIGHT => "見える敵すべて".into(),
+        r => format!("{r} m (もっと遠い敵は、画像の中から自分で見つける)"),
+    };
+    let see = || match terms.see() {
+        See::Both => "画像とテキスト",
+        See::Picture => "画像のみ",
+        See::Text => "テキストのみ",
+    };
     let name = |l: u8| BOT_SKILL_NAMES[l.clamp(1, 5) as usize - 1];
-    match word {
+    let (first, rest) = word.split_once([' ', '=']).unwrap_or((word, ""));
+    let rest = rest.trim();
+    match first {
         "" | "?" => {
             let who: Vec<String> = room
                 .admin_state()
@@ -248,6 +271,8 @@ pub fn ai(room: &Room, skill: &AtomicU8, urls: &[String], word: &str) -> Result<
             } else {
                 format!("AI は参加できます (腕前 {now} {})", name(now))
             };
+            out.push_str(&format!("\n  手がかりの距離: {}", far()));
+            out.push_str(&format!("\n  渡すもの: {}", see()));
             if !who.is_empty() {
                 out.push_str(&format!("\n  いまいる AI: {}", who.join(", ")));
             }
@@ -267,12 +292,39 @@ pub fn ai(room: &Room, skill: &AtomicU8, urls: &[String], word: &str) -> Result<
             let l = skill.load(Ordering::Relaxed);
             Ok(format!("AI が参加できます (腕前 {l} {})", name(l)))
         }
+        "range" => {
+            if !rest.is_empty() {
+                let to = rest.trim_end_matches('m').trim().parse::<u32>().ok();
+                let to = to.filter(|r| *r <= crate::ai::ALL_IN_SIGHT).ok_or(
+                    "ai range 0〜250 (m) で指定してください。0: 手がかりなし、250: 見える敵すべて",
+                )?;
+                range.store(to, Ordering::Relaxed);
+            }
+            Ok(format!("AI への手がかりの距離: {}", far()))
+        }
+        "see" => {
+            if !rest.is_empty() {
+                let to = match rest {
+                    "両方" => Some(See::Both),
+                    "画像" | "画像のみ" => Some(See::Picture),
+                    "テキスト" | "テキストのみ" | "文字" => Some(See::Text),
+                    w => See::parse(w),
+                };
+                terms.set_see(to.ok_or(
+                    "ai see both (両方)、ai see picture (画像のみ)、ai see text (テキストのみ) で指定してください",
+                )?);
+            }
+            Ok(format!("AI に渡すもの: {}", see()))
+        }
         _ => match word.parse::<u8>() {
             Ok(l @ 1..=5) => {
                 skill.store(l, Ordering::Relaxed);
                 Ok(format!("AI の腕前: {l} ({})", name(l)))
             }
-            _ => Err("ai on、ai off か ai 1〜5 で指定してください".into()),
+            _ => Err(
+                "ai on、ai off、ai 1〜5、ai range 0〜250、ai see both / picture / text のどれかで指定してください"
+                    .into(),
+            ),
         },
     }
 }
@@ -604,6 +656,52 @@ mod tests {
         assert!(parse_admins(&["a:short".into()]).is_err());
         assert!(parse_admins(&["x:samesame1".into(), "y:samesame1".into()]).is_err());
         assert_ne!(new_key(), new_key());
+    }
+
+    #[test]
+    fn terms_for_ai_players() {
+        let room = Room::new(Config::default());
+        let terms = crate::ai::Terms::new(3, 25, crate::ai::See::Both);
+        let say = |w: &str| ai(&room, &terms, &["http://x/mcp".into()], w);
+        let now = || {
+            let skill = terms.skill.load(Ordering::Relaxed);
+            (
+                skill,
+                terms.range.load(Ordering::Relaxed),
+                terms.see().word(),
+            )
+        };
+        let all = say("").unwrap();
+        for part in ["腕前 3", "25 m", "画像とテキスト", "http://x/mcp"] {
+            assert!(all.contains(part), "{all}");
+        }
+        assert!(say("range 0").unwrap().contains("手がかりなし"));
+        assert_eq!(now(), (3, 0, "both"));
+        assert!(say("range=250").unwrap().contains("見える敵すべて"));
+        assert!(say("range 40m").unwrap().contains("40 m"));
+        assert!(say("range").unwrap().contains("40 m"));
+        assert!(say("see picture").unwrap().contains("画像のみ"));
+        assert_eq!(now(), (3, 40, "picture"));
+        say("see テキスト").unwrap();
+        assert!(say("see").unwrap().contains("テキストのみ"));
+        for wrong in [
+            "range 251",
+            "range -5",
+            "range x",
+            "ranger",
+            "see all",
+            "sees",
+            "6",
+            "0",
+        ] {
+            assert!(say(wrong).is_err(), "{wrong}");
+        }
+        assert_eq!(now(), (3, 40, "text"));
+        say("off").unwrap();
+        assert_eq!(now().0, 0);
+        say("on").unwrap();
+        say("5").unwrap();
+        assert_eq!(now(), (5, 40, "text"));
     }
 
     #[test]

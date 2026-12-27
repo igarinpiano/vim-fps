@@ -11,24 +11,33 @@
 //!   body.rs    hands (aiming) and feet (the way round)
 //!   world.rs   what the player knows
 //!   field.rs   the ground, its places and its cover
+//!   film.rs    pictures of the moment, and the last seconds again
+//!   sight.rs   pointing at something in a picture
+//!   scene.rs   the match as shapes, seen from an eye or from above
+//!   canvas.rs  points, lines and letters; PNG and GIF
 
 #[cfg(test)]
 mod arena;
 pub mod body;
+pub mod canvas;
 pub mod field;
+pub mod film;
 pub mod mcp;
 pub mod pilot;
 pub mod report;
+pub mod scene;
+pub mod sight;
 pub mod stdio;
 pub mod tools;
 pub mod world;
 
 use crate::server::Event;
 use field::Field;
+use film::{Plan, Reel, Shelf};
 use pilot::Pilot;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
@@ -39,10 +48,136 @@ use world::{Kind, Stage, World};
 pub const MAX_AI: usize = 16;
 /// How good their hands are unless the host says otherwise (a bot's 1..=5).
 pub const DEFAULT_SKILL: u8 = 3;
+/// How far off there are hints of who is where unless the host says otherwise
+/// (m), and what the host says for: of everybody in sight.
+pub const DEFAULT_RANGE: u32 = 10;
+pub const ALL_IN_SIGHT: u32 = world::SIGHT as u32;
 /// Joins allowed in a minute, all callers together.
 const JOINS: usize = 20;
 /// Calls one player may make in a second.
 const CALLS: f32 = 30.0;
+/// A picture is work: it counts as so many.
+const PICTURE: f32 = 8.0;
+
+/// What an AI player is given of the match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum See {
+    /// Pictures and words.
+    Both,
+    Picture,
+    Text,
+}
+
+impl See {
+    const ALL: [(See, &str); 3] = [
+        (See::Both, "both"),
+        (See::Picture, "picture"),
+        (See::Text, "text"),
+    ];
+
+    pub fn parse(s: &str) -> Option<See> {
+        See::ALL.into_iter().find(|v| v.1 == s).map(|v| v.0)
+    }
+
+    pub fn word(self) -> &'static str {
+        See::ALL[self as usize].1
+    }
+
+    fn pictures(self) -> bool {
+        self != See::Text
+    }
+
+    fn words(self) -> bool {
+        self != See::Picture
+    }
+
+    /// Whether a host that gives this gives `other`.
+    fn allows(self, other: See) -> bool {
+        self == See::Both || self == other
+    }
+
+    /// What such a host says when it is asked for something else.
+    fn no(self) -> &'static str {
+        match self {
+            See::Picture => {
+                "This host gives AI players pictures only: no words on who and what is where. Leave see out, or say see=picture; your map is picture with view=above. (Its owner can change that: ai see both.)"
+            }
+            _ => {
+                "This host gives AI players words only: no pictures. Leave see out, or say see=text; look and map tell what there is. (Its owner can change that: ai see both.)"
+            }
+        }
+    }
+}
+
+/// What goes for AI players on a host. It may change while they play.
+pub struct Terms {
+    /// How good their hands are (a bot's 1..=5), 0: none are let in.
+    pub skill: AtomicU8,
+    /// How far off there are hints (m): whoever is nearer they are told of, is
+    /// marked in their pictures and on their maps, and their bodies fight.
+    /// Farther off only whom they find in their pictures, and point at.
+    pub range: AtomicU32,
+    /// What they may be given: a `See`.
+    see: AtomicU8,
+}
+
+impl Terms {
+    pub fn new(skill: u8, range: u32, see: See) -> Terms {
+        Terms {
+            skill: AtomicU8::new(skill),
+            range: AtomicU32::new(range),
+            see: AtomicU8::new(see as u8),
+        }
+    }
+
+    pub fn see(&self) -> See {
+        See::ALL[self.see.load(Ordering::Relaxed) as usize % 3].0
+    }
+
+    pub fn set_see(&self, see: See) {
+        self.see.store(see as u8, Ordering::Relaxed);
+    }
+}
+
+/// What the host's terms mean for an AI player that is given `see`.
+fn terms_text(w: &World, host: See, see: See) -> String {
+    let mut s = match (host, see) {
+        (See::Picture, _) => format!("PICTURES ONLY. {}\n", See::Picture.no()),
+        (See::Text, _) => format!("WORDS ONLY. {}\n", See::Text.no()),
+        (_, See::Text) => {
+            "WORDS ONLY, as you asked for (see=text). With pictures (see=both) you could see farther.\n".into()
+        }
+        _ => String::new(),
+    };
+    let far = w.range;
+    if w.sees_all() {
+        return s;
+    }
+    if w.spectator {
+        s += "WHERE PEOPLE ARE: on this host AI players have to look for themselves, and so do you. Words tell you how everybody is doing, pictures (view=above, or of=#7) show where they are.\n";
+        return s;
+    }
+    let near = match (see.words(), see.pictures()) {
+        (true, true) => {
+            "is named in words and marked in your pictures (a red mark, and #7 over them)"
+        }
+        (true, false) => "is named to you",
+        _ => "is marked in your pictures (a red mark, and #7 over them)",
+    };
+    s += &if far > 0.0 {
+        format!(
+            "HINTS REACH {far:.0} m, for every AI player here alike. Whoever is nearer {near}, and your body fights them by itself. Farther off there are no hints. "
+        )
+    } else {
+        "THERE ARE NO HINTS on this host, for any AI player: nobody is told of or marked, and your body fights nobody by itself. ".into()
+    };
+    s += if see.pictures() {
+        "People are in your pictures as they stand there: small, upright, each in a bright colour of their own, with nothing over them. Find them, and point at one: fight=@412,230 (points from the left and from the top of your last picture). Your body then aims and fires at that one, as far as your guns reach, until they are down or gone. Pointing at nobody costs a few seconds. The wider a picture, the smaller everybody in it: fov=360 (what you get when you do not say) is to keep an eye on everything, 90 or 60 to find people far off, and toward=@412,230 with fov=20 to make sure of one. Things have no names over them there either: medkits are red boxes, ammo yellow, grenades green; guns lie about as light brown bars; tanks are dark green. Whoever aims at you does not wait: look often, decide quickly.\n"
+    } else {
+        "You only hear which way shots and steps are, and from which way you are hit; then your body takes cover.\n"
+    };
+    s
+}
 
 /// What a tool call comes to.
 #[derive(Debug, Clone, PartialEq)]
@@ -50,7 +185,24 @@ pub struct Answer {
     pub text: String,
     /// The same as data, when it was asked for.
     pub data: Option<Value>,
+    pub pictures: Vec<Picture>,
+    /// Files kept on the host for people to open: what they are, and the
+    /// names. (Whoever carries the answer knows the address: see mcp.rs.)
+    pub links: Vec<(String, String)>,
     pub error: bool,
+}
+
+/// An image, in base64 as MCP has it.
+#[derive(Clone, PartialEq)]
+pub struct Picture {
+    pub mime: String,
+    pub data: String,
+}
+
+impl std::fmt::Debug for Picture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({} characters)", self.mime, self.data.len())
+    }
 }
 
 impl Answer {
@@ -58,15 +210,16 @@ impl Answer {
         Answer {
             text: text.into(),
             data: None,
+            pictures: Vec::new(),
+            links: Vec::new(),
             error: false,
         }
     }
 
     pub fn err(text: impl Into<String>) -> Answer {
         Answer {
-            text: text.into(),
-            data: None,
             error: true,
+            ..Answer::ok(text)
         }
     }
 }
@@ -82,6 +235,8 @@ struct Ask {
 struct Seat {
     asks: mpsc::Sender<Ask>,
     id: ClientId,
+    /// What it wants to be given when it does not say, if it has said so.
+    see: Option<See>,
     /// Calls it may still make right now.
     tokens: f32,
     at: Instant,
@@ -93,9 +248,10 @@ pub struct Hub {
     seats: Mutex<HashMap<String, Seat>>,
     /// The field they play on, worked out once.
     field: Mutex<Option<Arc<Field>>>,
-    /// How good their hands are, 0: none are let in.
-    skill: Arc<AtomicU8>,
+    terms: Arc<Terms>,
     joins: Mutex<Vec<Instant>>,
+    /// The pictures taken last, for people to open.
+    pub shelf: Arc<Shelf>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -103,13 +259,14 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Hub {
-    pub fn new(events: mpsc::Sender<Event>, skill: Arc<AtomicU8>) -> Hub {
+    pub fn new(events: mpsc::Sender<Event>, terms: Arc<Terms>) -> Hub {
         Hub {
             events,
             seats: Mutex::new(HashMap::new()),
             field: Mutex::new(None),
-            skill,
+            terms,
             joins: Mutex::new(Vec::new()),
+            shelf: Arc::default(),
         }
     }
 
@@ -139,10 +296,22 @@ impl Hub {
             let now = Instant::now();
             s.tokens = (s.tokens + now.duration_since(s.at).as_secs_f32() * CALLS).min(CALLS);
             s.at = now;
-            if s.tokens < 1.0 {
-                return Answer::err("too many calls: at most 30 a second");
+            let host = self.terms.see();
+            let see = tools::wants_see(&args).ok().flatten().or(s.see);
+            let looks = host.pictures()
+                && see.unwrap_or(host).pictures()
+                && matches!(tool, "act" | "look" | "control");
+            let cost = if matches!(tool, "picture" | "replay") || looks {
+                PICTURE
+            } else {
+                1.0
+            };
+            if s.tokens < cost {
+                return Answer::err(
+                    "too many calls: at most 30 a second, or 3 with a picture (see=text: without)",
+                );
             }
-            s.tokens -= 1.0;
+            s.tokens -= cost;
             s.asks.clone()
         };
         let (reply, answer) = oneshot::channel();
@@ -160,9 +329,17 @@ impl Hub {
     }
 
     async fn join(self: &Arc<Self>, args: &Value, password: Option<String>) -> Answer {
-        let level = self.skill.load(Ordering::Relaxed);
+        let level = self.terms.skill.load(Ordering::Relaxed);
         if level == 0 {
             return Answer::err("this host does not let AI players in (its owner can: ai on)");
+        }
+        let see = match tools::wants_see(args) {
+            Ok(see) => see,
+            Err(e) => return Answer::err(e),
+        };
+        let host = self.terms.see();
+        if see.is_some_and(|s| !host.allows(s)) {
+            return Answer::err(host.no());
         }
         {
             let mut joins = lock(&self.joins);
@@ -223,6 +400,7 @@ impl Hub {
             Seat {
                 asks,
                 id,
+                see,
                 tokens: CALLS,
                 at: Instant::now(),
             },
@@ -230,7 +408,7 @@ impl Hub {
         let (ready, first) = oneshot::channel();
         let hub = self.clone();
         tokio::spawn(async move {
-            hub.play(id, level, rx, inbox, ready).await;
+            hub.play(id, level, see, rx, inbox, ready).await;
             let _ = hub.events.send(Event::Leave(id)).await;
             lock(&hub.seats).retain(|_, s| s.id != id);
             println!("[退出] #{id} {name} (AI)");
@@ -249,6 +427,7 @@ impl Hub {
         self: &Arc<Self>,
         id: ClientId,
         level: u8,
+        see: Option<See>,
         mut rx: mpsc::Receiver<Arc<str>>,
         mut inbox: mpsc::Receiver<Ask>,
         ready: oneshot::Sender<String>,
@@ -281,7 +460,13 @@ impl Hub {
             asked: 0.0,
             idle: false,
             pinged: 0.0,
+            reel: Reel::default(),
+            shelf: self.shelf.clone(),
+            drawing: Arc::default(),
+            own: see,
+            host: self.terms.see(),
         };
+        desk.pilot.w.range = self.terms.range.load(Ordering::Relaxed) as f32;
         let mut ready = Some(ready);
         let mut tick = tokio::time::interval(Duration::from_millis(16));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -312,10 +497,12 @@ impl Hub {
                     last = now;
                     // (0, none let in any more: those who are here stay as
                     // they are.)
-                    let l = self.skill.load(Ordering::Relaxed);
+                    let l = self.terms.skill.load(Ordering::Relaxed);
                     if l > 0 {
                         desk.pilot.hands = body::hands(l);
                     }
+                    let range = self.terms.range.load(Ordering::Relaxed) as f32;
+                    desk.agree(range, self.terms.see());
                     let mut gone = false;
                     for m in desk.tick(dt) {
                         gone |= self.events.send(Event::Msg(id, m)).await.is_err();
@@ -361,6 +548,9 @@ struct Waiting {
     /// It waits for its steps to be done.
     steps: bool,
     json: bool,
+    see: See,
+    /// The picture that goes with it.
+    order: film::Order,
     reply: oneshot::Sender<Answer>,
 }
 
@@ -372,29 +562,150 @@ struct Desk {
     asked: f64,
     idle: bool,
     pinged: f64,
+    /// The last seconds, to be seen again.
+    reel: Reel,
+    shelf: Arc<Shelf>,
+    /// Held by every picture still to be drawn for this player.
+    drawing: Arc<()>,
+    /// What it wants to be given when it does not say, and what the host gives.
+    own: Option<See>,
+    host: See,
 }
+
+/// Pictures one player may be waiting for.
+const DRAWING: usize = 3;
 
 impl Desk {
     /// The first report, with the rules.
     fn hello(&mut self) -> String {
         let first = self.pilot.w.stage == Stage::Lobby;
         let rules = report::rules_text(&self.pilot);
-        let text = self.report(false, !first).text;
-        format!("{rules}\nNOW\n{text}\nCall act next, and keep calling it.")
+        let see = self.see(None);
+        let text = self.report(false, !first, see).text;
+        let terms = terms_text(&self.pilot.w, self.host, see);
+        let gap = if terms.is_empty() { "" } else { "\n" };
+        format!("{rules}\n{terms}{gap}NOW\n{text}\nCall act next, and keep calling it.")
+    }
+
+    /// What it is given: what it asks for, or else what it said it wanted; and
+    /// if the host does not give that, what the host gives.
+    fn see(&self, asked: Option<See>) -> See {
+        let see = asked.or(self.own).unwrap_or(self.host);
+        if self.host.allows(see) {
+            see
+        } else {
+            self.host
+        }
+    }
+
+    /// The host may say otherwise while the match goes on.
+    fn agree(&mut self, range: f32, host: See) {
+        if (range, host) == (self.pilot.w.range, self.host) {
+            return;
+        }
+        (self.pilot.w.range, self.host) = (range, host);
+        let w = &self.pilot.w;
+        let mut text = terms_text(w, host, self.see(None));
+        if w.sees_all() {
+            text += "There are hints of everybody in sight, and your body fights them by itself.";
+        }
+        let text = format!(
+            "The host has changed how AI players play. {}",
+            text.trim_end()
+        );
+        self.pilot.w.tell(Kind::Phase, text);
     }
 
     /// The situation, and what happened since the last report.
-    fn report(&mut self, json: bool, full: bool) -> Answer {
+    fn report(&mut self, json: bool, full: bool, see: See) -> Answer {
+        let json = json && see.words();
         let news: Vec<_> = self.pilot.w.news.drain(..).collect();
         if json {
             let data = self.pilot.json(&news);
             return Answer {
-                text: data.to_string(),
-                data: Some(data),
-                error: false,
+                data: Some(data.clone()),
+                ..Answer::ok(data.to_string())
             };
         }
-        Answer::ok(self.pilot.text(&news, full).trim_end())
+        Answer::ok(self.pilot.text(&news, full, see.words()).trim_end())
+    }
+
+    /// Has a picture drawn, and then answers: with it alone, or with what
+    /// there was to say anyway.
+    fn draw(
+        &mut self,
+        plan: Result<Plan, String>,
+        said: Option<Answer>,
+        reply: oneshot::Sender<Answer>,
+    ) {
+        let plan = plan.and_then(|p| {
+            if Arc::strong_count(&self.drawing) > DRAWING {
+                return Err("your last pictures are still being drawn".into());
+            }
+            Ok(p)
+        });
+        let (plan, said) = match (plan, said) {
+            (Ok(p), said) => {
+                // (From now on this is what it points at.)
+                if let Some(s) = p.sight() {
+                    self.pilot.sight = Some(s);
+                }
+                (p, said)
+            }
+            (Err(e), None) => {
+                let _ = reply.send(Answer::err(e));
+                return;
+            }
+            (Err(e), Some(mut a)) => {
+                a.text = format!("{}\n(No picture: {e}.)", a.text);
+                let _ = reply.send(a);
+                return;
+            }
+        };
+        let shelf = self.shelf.clone();
+        let drawing = self.drawing.clone();
+        tokio::spawn(async move {
+            let mut a = shelf.develop(plan).await;
+            drop(drawing);
+            if let Some(s) = said {
+                a.text = format!("{}\n\nTHE PICTURE\n{}", s.text, a.text);
+                a.data = s.data;
+                a.error = s.error;
+            }
+            let _ = reply.send(a);
+        });
+    }
+
+    /// The picture that goes with a report.
+    fn snapshot(&mut self, order: &film::Order, see: See) -> Result<Plan, String> {
+        let mut plan = film::picture(order, &self.pilot, &mut self.reel)?;
+        (plan.brief, plan.tells) = (true, see.words());
+        Ok(plan)
+    }
+
+    /// Whether the host gives what a call asks for; and what the report is
+    /// made of, with which picture.
+    fn terms(&self, tool: &str, args: &Value) -> Result<(See, film::Order), String> {
+        let asked = tools::wants_see(args)?;
+        let needs = match tool {
+            "map" => Some(See::Text),
+            "picture" | "replay" => Some(See::Picture),
+            _ if tools::wants_json(args) => Some(See::Text),
+            _ => None,
+        };
+        if [asked, needs]
+            .into_iter()
+            .flatten()
+            .any(|s| !self.host.allows(s))
+        {
+            return Err(self.host.no().into());
+        }
+        let order = if matches!(tool, "act" | "look" | "control") {
+            tools::parse_view(args, &self.pilot)?
+        } else {
+            film::Order::default()
+        };
+        Ok((self.see(asked), order))
     }
 
     /// Takes a call. What to say to everyone, and whether to leave.
@@ -404,10 +715,39 @@ impl Desk {
         self.idle = false;
         let Ask { tool, args, reply } = ask;
         let json = tools::wants_json(&args);
+        let (see, order) = match self.terms(&tool, &args) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = reply.send(Answer::err(e));
+                return (None, false);
+            }
+        };
         let mut say = None;
         let answer =
             match tool.as_str() {
-                "look" => Some(self.report(json, true)),
+                "look" if see.pictures() => {
+                    let said = self.report(json, true, see);
+                    let plan = self.snapshot(&order, see);
+                    self.draw(plan, Some(said), reply);
+                    return (None, false);
+                }
+                "look" => Some(self.report(json, true, see)),
+                "picture" => {
+                    let plan = tools::parse_picture(&args, &self.pilot)
+                        .and_then(|o| film::picture(&o, &self.pilot, &mut self.reel))
+                        .map(|mut p| {
+                            p.tells = self.host.words();
+                            p
+                        });
+                    self.draw(plan, None, reply);
+                    return (None, false);
+                }
+                "replay" => {
+                    let plan = tools::parse_replay(&args, &self.pilot)
+                        .and_then(|o| film::again(&o, &self.pilot, &self.reel));
+                    self.draw(plan, None, reply);
+                    return (None, false);
+                }
                 "map" => Some(match tools::parse_map(&args, &self.pilot) {
                     Ok((at, r)) => Answer::ok(self.pilot.map_text(at, r)),
                     Err(e) => Answer::err(e),
@@ -431,7 +771,13 @@ impl Desk {
                     let _ = reply.send(Answer::ok(text));
                     return (None, true);
                 }
-                "act" => match self.act(&args) {
+                "act" => match self.act(&args, see) {
+                    // (Whoever pointed at nobody looks again.)
+                    Err(e) if see.pictures() => {
+                        let plan = self.snapshot(&order, see);
+                        self.draw(plan, Some(Answer::err(e)), reply);
+                        return (None, false);
+                    }
                     Err(e) => Some(Answer::err(e)),
                     Ok((secs, kinds)) => {
                         say = tools::text(&args, "say")
@@ -443,8 +789,13 @@ impl Desk {
                             self.pilot.w.news.iter().any(|n| {
                                 matches!(n.kind, Kind::Death | Kind::Respawn | Kind::Phase)
                             });
-                        if stale || secs <= 0.0 {
-                            Some(self.report(json, false))
+                        if (stale || secs <= 0.0) && see.pictures() {
+                            let said = self.report(json, false, see);
+                            let plan = self.snapshot(&order, see);
+                            self.draw(plan, Some(said), reply);
+                            return (say, false);
+                        } else if stale || secs <= 0.0 {
+                            Some(self.report(json, false, see))
                         } else {
                             self.start(Waiting {
                                 until: now + secs as f64,
@@ -453,6 +804,8 @@ impl Desk {
                                 woken: None,
                                 steps: false,
                                 json,
+                                see,
+                                order,
                                 reply,
                             });
                             return (say, false);
@@ -469,6 +822,8 @@ impl Desk {
                             woken: None,
                             steps: true,
                             json,
+                            see,
+                            order,
                             reply,
                         });
                         return (None, false);
@@ -482,8 +837,8 @@ impl Desk {
         (say, false)
     }
 
-    fn act(&mut self, args: &Value) -> Result<(f32, Vec<Kind>), String> {
-        let wait = tools::parse_wait(args)?;
+    fn act(&mut self, args: &Value, see: See) -> Result<(f32, Vec<Kind>), String> {
+        let wait = tools::parse_wait(args, see.pictures())?;
         let (orders, notes) = tools::parse_orders(args, &self.pilot)?;
         self.pilot.order(orders);
         for n in notes {
@@ -508,7 +863,7 @@ impl Desk {
     /// One waits at a time: whoever waited before has its report now.
     fn start(&mut self, w: Waiting) {
         if let Some(old) = self.wait.take() {
-            let a = self.report(old.json, false);
+            let a = self.report(old.json, false, old.see);
             let _ = old.reply.send(a);
         }
         self.wait = Some(w);
@@ -516,6 +871,7 @@ impl Desk {
 
     fn tick(&mut self, dt: f32) -> Vec<ClientMsg> {
         let mut out = self.pilot.tick(dt);
+        self.reel.roll(&self.pilot);
         let now = self.pilot.w.now;
         // Nobody has called for a while: it stays out of trouble.
         if !self.idle && self.wait.is_none() && now - self.asked > tools::IDLE {
@@ -565,8 +921,19 @@ impl Desk {
             || w.woken.is_some_and(|t| now >= t)
             || (w.steps && self.pilot.steps.is_empty());
         if done && let Some(w) = self.wait.take() {
-            let a = self.report(w.json, false);
-            let _ = w.reply.send(a);
+            // (The host may have changed its mind meanwhile.)
+            let see = if self.host.allows(w.see) {
+                w.see
+            } else {
+                self.host
+            };
+            let a = self.report(w.json, false, see);
+            if see.pictures() {
+                let plan = self.snapshot(&w.order, see);
+                self.draw(plan, Some(a), w.reply);
+            } else {
+                let _ = w.reply.send(a);
+            }
         }
         out
     }
@@ -580,9 +947,9 @@ mod tests {
     use vimfps_core::Config;
 
     /// A host's match, with nothing but the ways in for AI players.
-    fn host(cfg: Config, skill: u8) -> (Arc<Hub>, Arc<AtomicU8>) {
+    fn host(cfg: Config, skill: u8) -> (Arc<Hub>, Arc<Terms>) {
         let (tx, rx) = mpsc::channel(1024);
-        let skill = Arc::new(AtomicU8::new(skill));
+        let terms = Arc::new(Terms::new(skill, ALL_IN_SIGHT, See::Both));
         let web = Arc::new(RwLock::new(Arc::new(crate::webclient::Files::embedded())));
         tokio::spawn(crate::server::game_loop(
             cfg,
@@ -591,9 +958,9 @@ mod tests {
             Arc::new(RwLock::new(Arc::from("{}"))),
             web,
             Default::default(),
-            skill.clone(),
+            terms.clone(),
         ));
-        (Arc::new(Hub::new(tx, skill.clone())), skill)
+        (Arc::new(Hub::new(tx, terms.clone())), terms)
     }
 
     fn quiet() -> Config {
@@ -613,7 +980,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn an_ai_plays() {
         let (hub, _) = host(quiet(), 3);
-        let key = enter(&hub, json!({"name": "Claude"})).await;
+        let key = enter(&hub, json!({"name": "Claude", "see": "text"})).await;
         let call = async |tool: &str, mut args: Value| {
             args["player"] = json!(key);
             hub.call(tool, args, None).await
@@ -693,8 +1060,170 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn an_ai_is_shown_pictures() {
+        let (hub, _) = host(quiet(), 3);
+        let key = enter(&hub, json!({"name": "Claude"})).await;
+        let call = async |tool: &str, mut args: Value| {
+            args["player"] = json!(key);
+            hub.call(tool, args, None).await
+        };
+        // With a report, now or after a while: the words first.
+        for (tool, args, how) in [
+            ("look", json!({}), "All the way round from your eyes"),
+            (
+                "act",
+                json!({"wait": 0.6, "until": [], "fov": 90}),
+                "From your eyes, looking",
+            ),
+            (
+                "control",
+                json!({"steps": [{"turn": 90}], "see": "both", "toward": "NE", "fov": 150}),
+                "From your eyes, looking NE",
+            ),
+        ] {
+            let a = call(tool, args).await;
+            assert!(!a.error && a.text.contains("IN SIGHT"), "{}", a.text);
+            let (_, about) = a.text.split_once("THE PICTURE\n").expect(tool);
+            assert!(about.starts_with(how), "{about}");
+            assert_eq!(a.pictures.len(), 1);
+            let (mime, png) = hub.shelf.fetch(&a.links[0].1).await.unwrap();
+            assert_eq!((mime, &png[1..4]), ("image/png", &b"PNG"[..]));
+            assert_eq!(canvas::base64(&png), a.pictures[0].data);
+        }
+        // A picture and nothing on who is where; or words alone; or data.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let a = call("look", json!({"see": "picture"})).await;
+        assert!(a.pictures.len() == 1 && a.text.contains("YOU 100 health"));
+        assert!(!a.text.contains("IN SIGHT") && !a.text.contains("AROUND"));
+        let a = call("look", json!({"see": "text"})).await;
+        assert!(a.pictures.is_empty() && a.links.is_empty() && a.text.contains("AROUND"));
+        let a = call("look", json!({"format": "json"})).await;
+        assert!(a.data.is_some() && a.pictures.len() == 1);
+        // What it sees in a picture it can point at: to go there, to look
+        // closer.
+        let a = call("act", json!({"go": "@50%,85%", "wait": 0, "see": "text"})).await;
+        assert!(!a.error && a.text.contains("go="), "{}", a.text);
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let a = call("picture", json!({"toward": "@50%,40%"})).await;
+        assert!(a.text.contains(", 20 degrees wide"), "{}", a.text);
+        let a = call("act", json!({"fight": "@4000,1", "wait": 0, "see": "text"})).await;
+        assert!(
+            a.error && a.text.contains("outside your last picture"),
+            "{}",
+            a.text
+        );
+        // By itself, and the last seconds.
+        let a = call("picture", json!({"view": "above", "size": "small"})).await;
+        assert!(!a.error && a.pictures.len() == 1, "{}", a.text);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let a = call("replay", json!({"seconds": 1})).await;
+        assert!(a.text.starts_with("The last "), "{}", a.text);
+        assert!(a.links[0].1.ends_with(".gif") && a.pictures.len() == 1);
+        for (tool, args) in [
+            ("look", json!({"see": "maybe"})),
+            ("picture", json!({"view": "around"})),
+            ("replay", json!({"moment": "kill"})),
+        ] {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let a = call(tool, args.clone()).await;
+            assert!(
+                a.error && a.pictures.is_empty(),
+                "{tool} {args}: {}",
+                a.text
+            );
+        }
+        // Not without end: so many a second, and so many at a time.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let many = (0..8).map(|_| call("picture", json!({"size": "small"})));
+        let done = futures_all(many).await;
+        let said =
+            |a: &Answer| a.error && (a.text.contains("too many") || a.text.contains("still"));
+        assert!(done.iter().any(said), "nobody was turned away");
+        assert!(done.iter().any(|a| !a.error));
+        assert!(done.iter().all(|a| !a.error || said(a)));
+    }
+
+    /// All of them at once.
+    async fn futures_all<F: Future<Output = Answer>>(list: impl Iterator<Item = F>) -> Vec<Answer> {
+        let mut list: Vec<_> = list.map(Box::pin).collect();
+        let mut out: Vec<Option<Answer>> = list.iter().map(|_| None).collect();
+        std::future::poll_fn(|cx| {
+            for (f, o) in list.iter_mut().zip(&mut out) {
+                if o.is_none()
+                    && let std::task::Poll::Ready(a) = f.as_mut().poll(cx)
+                {
+                    *o = Some(a);
+                }
+            }
+            if out.iter().all(Option::is_some) {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+        out.into_iter().flatten().collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_host_says_what_ai_players_get() {
+        let (hub, terms) = host(quiet(), 3);
+        terms.range.store(15, Ordering::Relaxed);
+        terms.set_see(See::Picture);
+        // Who cannot look at pictures cannot play here, and is told so.
+        let a = hub.call("join", json!({"see": "text"}), None).await;
+        assert!(a.error && a.text.contains("pictures only"), "{}", a.text);
+        let a = hub.call("join", json!({}), None).await;
+        for part in ["PICTURES ONLY", "HINTS REACH 15 m", "fight=@412,230"] {
+            assert!(a.text.contains(part), "{}", a.text);
+        }
+        let key = key_in(&a.text).unwrap().to_string();
+        let call = async |tool: &str, mut args: Value| {
+            args["player"] = json!(key);
+            hub.call(tool, args, None).await
+        };
+        let a = call("look", json!({})).await;
+        assert!(a.pictures.len() == 1 && !a.text.contains("IN SIGHT"));
+        assert!(a.text.contains("HINTS reach 15 m"), "{}", a.text);
+        // Asked for words it says that there are none, and why.
+        for (tool, args) in [
+            ("act", json!({"see": "text"})),
+            ("look", json!({"see": "both"})),
+            ("look", json!({"format": "json"})),
+            ("map", json!({})),
+        ] {
+            let a = call(tool, args.clone()).await;
+            assert!(a.error && a.text.contains("pictures only"), "{tool} {args}");
+        }
+        assert!(!call("rules", json!({})).await.error);
+        // It may change at any time, and that is news.
+        terms.set_see(See::Text);
+        terms.range.store(0, Ordering::Relaxed);
+        let a = call("act", json!({"wait": 0.5, "until": []})).await;
+        assert!(a.pictures.is_empty(), "{}", a.text);
+        for part in [
+            "The host has changed how",
+            "WORDS ONLY",
+            "THERE ARE NO HINTS",
+        ] {
+            assert!(a.text.contains(part), "{}", a.text);
+        }
+        for (tool, args) in [("picture", json!({})), ("act", json!({"see": "both"}))] {
+            let a = call(tool, args.clone()).await;
+            assert!(a.error && a.text.contains("words only"), "{tool} {args}");
+        }
+        assert!(!call("map", json!({})).await.error);
+        terms.set_see(See::Both);
+        terms.range.store(250, Ordering::Relaxed);
+        let a = call("act", json!({"wait": 0.5, "until": []})).await;
+        assert!(a.text.contains("hints of everybody"), "{}", a.text);
+        let a = call("look", json!({})).await;
+        assert!(a.pictures.len() == 1 && a.text.contains("IN SIGHT"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn who_gets_in() {
-        let (hub, skill) = host(
+        let (hub, terms) = host(
             Config {
                 password: Some("ひみつ".into()),
                 max_players: 1,
@@ -720,7 +1249,7 @@ mod tests {
             )
             .await;
         assert!(a.error && a.text.contains("no body"), "{}", a.text);
-        skill.store(0, Ordering::Relaxed);
+        terms.skill.store(0, Ordering::Relaxed);
         let a = hub.call("join", json!({"password": "ひみつ"}), None).await;
         assert!(
             a.error && a.text.contains("does not let AI players in"),
