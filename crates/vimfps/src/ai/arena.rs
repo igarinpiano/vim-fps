@@ -812,7 +812,11 @@ fn without_hints_it_fights_whom_it_points_at() {
     // to point at them takes a picture.
     assert!(p.named(who).unwrap_err().contains("you do not know where"));
     let nowhere = super::sight::Point::parse("@5,5").unwrap().unwrap();
-    assert!(p.pointed(nowhere).unwrap_err().contains("no picture yet"));
+    assert!(
+        p.pointed(nowhere)
+            .unwrap_err()
+            .contains("no picture to point at")
+    );
     look(&mut p);
     let there = point(&p, who);
     assert_eq!(p.pointed(there), Ok(who));
@@ -1086,12 +1090,21 @@ fn quiz() {
                 words: scene::Words::None,
                 hints: 0.0,
             };
-            let (img, _) = scene::look(&p.w.field, &m, &shot, &nobody);
             let name = format!("{wide}-{n}");
+            let start = std::time::Instant::now();
+            let (img, _) = scene::look(&p.w.field, &m, &shot, &nobody);
+            let drawn = start.elapsed().as_millis();
             let save = |name: &str, img: &canvas::Image| {
-                std::fs::write(format!("{dir}/{name}.png"), canvas::png(img, 400_000)).unwrap();
+                let png = canvas::png(img, 100_000);
+                std::fs::write(format!("{dir}/{name}.png"), &png).unwrap();
+                png.len() / 1024
             };
-            save(&name, &img);
+            let kb = save(&name, &img);
+            let all = start.elapsed().as_millis();
+            println!(
+                "{name}: drawn in {drawn} ms, {} ms more to a PNG of {kb} KB",
+                all - drawn
+            );
             // The same with a mark and a name over everybody and everything.
             let marked = scene::Shot {
                 words: scene::Words::All,

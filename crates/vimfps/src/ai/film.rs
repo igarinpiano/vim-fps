@@ -985,15 +985,17 @@ enum Clip {
 /// given it.
 pub struct Shelf {
     clips: Mutex<VecDeque<(String, Arc<Clip>)>>,
-    /// One is made at a time: the match needs the machine, too.
+    /// Only so many are made at a time: the match needs the machine, too.
     hands: Semaphore,
 }
 
 impl Default for Shelf {
     fn default() -> Shelf {
+        // (One for every four cores, at least one.)
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         Shelf {
             clips: Mutex::default(),
-            hands: Semaphore::new(1),
+            hands: Semaphore::new((cores / 4).clamp(1, 4)),
         }
     }
 }

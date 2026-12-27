@@ -428,7 +428,7 @@ impl Pilot {
 
     fn last_sight(&self) -> Result<&Sight, String> {
         let Some(s) = &self.sight else {
-            return Err("you have no picture yet to point at: picture gives you one".into());
+            return Err("you have no picture to point at yet".into());
         };
         let old = self.w.now - s.taken;
         if old > LATELY {
