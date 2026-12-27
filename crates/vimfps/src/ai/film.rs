@@ -800,6 +800,7 @@ impl Plan {
                 _ => 1.92,
             },
             wide: if f.tank.is_some() { 3.0 } else { 0.62 },
+            seen: f.seen,
         };
         let (m, kind, all) = match &self.what {
             What::Again(_) => return None,
@@ -817,7 +818,9 @@ impl Plan {
                 ..
             } => (m, Kind::Above(*mid, *radius, *size), false),
         };
-        let there = |f: &&Figure| f.id != m.own && f.seen && (all || f.known);
+        // (While one is down nobody counts as in sight, and yet the picture
+        // shows them: who there is of all these is looked into later.)
+        let there = |f: &&Figure| f.id != m.own && (all || (f.seen && f.known));
         Some(Sight {
             taken: m.now,
             kind,
@@ -1284,6 +1287,81 @@ mod tests {
         );
         let here = m.p.w.people.values().filter(|p| p.alive).count();
         assert_eq!(pins(&m.p).len(), here);
+    }
+
+    /// Whoever is to be seen in a picture can be pointed at: also in one taken
+    /// while one is down, or in a tank, and in every half of it.
+    #[test]
+    fn whom_a_picture_shows_one_can_point_at() {
+        use super::super::pilot::{Go, Orders};
+        use super::super::sight::Point;
+        // (How many were pointed at: on foot, down, in a tank.)
+        let mut met = [0; 3];
+        for tank in [false, true] {
+            let mut m = Match::new(if tank { 9 } else { 16 }, false);
+            m.p.w.range = 0.0;
+            if tank {
+                m.p.order(Orders {
+                    go: Go::Board(None),
+                    ..Orders::default()
+                });
+                assert!(m.until(60.0, |w| w.me.tank.is_some()));
+            }
+            let mut left = [7, if tank { 0 } else { 9 }];
+            for k in 0..900 {
+                if left == [0, 0] {
+                    break;
+                }
+                m.until(0.3, |_| false);
+                let state = match (m.p.w.me.alive, tank) {
+                    (false, _) => 1,
+                    (_, true) if m.p.w.me.tank.is_some() => 2,
+                    _ => 0,
+                };
+                let some = &mut left[(state == 1) as usize];
+                if *some == 0 || (state == 0 && tank) {
+                    continue;
+                }
+                let fov = [90, 360, 60, 150, 360][k % 5];
+                let o = parse_picture(&json!({"size": "small", "fov": fov}), &m.p).unwrap();
+                let plan = picture(&o, &m.p, &mut m.reel).unwrap();
+                let What::Out {
+                    m: now,
+                    toward,
+                    fov,
+                    size,
+                } = &plan.what
+                else {
+                    panic!("not out of the eyes");
+                };
+                let view = out(now, *toward, *fov, *size).0;
+                // (Beyond that there is nothing but haze.)
+                let near = |f: &&Figure| f.id != now.own && f.at.distance(now.eye) < 240.0;
+                if !now
+                    .people
+                    .iter()
+                    .filter(near)
+                    .any(|f| view.place(f.at).is_some())
+                {
+                    continue;
+                }
+                let sight = plan.sight().unwrap();
+                let shown = scene::shown_in(&plan.field, now, &view);
+                *some -= !shown.is_empty() as u32;
+                for (id, [x, y], much) in shown {
+                    let q = now.people.iter().find(|f| f.id == id).unwrap();
+                    if much < 4 || !near(&q) {
+                        continue;
+                    }
+                    let at = Point::parse(&format!("@{x:.0},{y:.0}")).unwrap().unwrap();
+                    let who = sight.who(&plan.field, at).unwrap();
+                    let far = q.at.distance(now.eye);
+                    assert!(who.is_some(), "{state}: {much} of 30, {far:.0} m, {at}");
+                    met[state] += 1;
+                }
+            }
+        }
+        assert!(met.iter().all(|n| *n > 6), "{met:?}");
     }
 
     #[test]

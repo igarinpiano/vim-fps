@@ -53,6 +53,22 @@ pub struct Body {
     /// How high (m): lower when crouching, a tank's when in one.
     pub tall: f32,
     pub wide: f32,
+    /// In sight for sure. (Else that is looked into once somebody points
+    /// there: only a part of them may be in the picture.)
+    pub seen: bool,
+}
+
+impl Body {
+    /// Whether any of it is in a clear line from an eye.
+    fn shows(&self, field: &Field, eye: Vec3) -> bool {
+        let d = self.at - eye;
+        let side = Vec3::new(-d.z, 0.0, d.x).normalize() * (self.wide * 0.4);
+        (0..30).any(|k| {
+            let up = 0.08 + (self.tall - 0.15) * (k / 3) as f32 / 9.0;
+            let to = self.at + side * ((k % 3) as f32 - 1.0) + Vec3::new(0.0, up, 0.0);
+            field.map.line_of_sight(eye, to)
+        })
+    }
 }
 
 /// How its points are to be read.
@@ -100,33 +116,56 @@ impl Sight {
 
     /// Whom one points at: whose figure is nearest to the point, if it is
     /// near enough to mean them.
-    pub fn who(&self, p: Point) -> Result<Option<ClientId>, String> {
+    pub fn who(&self, field: &Field, p: Point) -> Result<Option<ClientId>, String> {
         let [x, y] = self.spot(p)?;
         let near = (self.size().0 * 0.011).max(12.0);
         let off = |b: &Body| -> Option<f32> {
-            let (mid, per) = match &self.kind {
-                Kind::Out(v) => {
-                    let (s, far) = v.place(b.at + Vec3::new(0.0, b.tall / 2.0, 0.0))?;
-                    (s, v.per() / far)
-                }
-                Kind::Above(mid, r, size) => {
-                    let per = *size as f32 / (r * 2.0);
-                    let s = [(b.at.x - mid.x + r) * per, (b.at.z - mid.z + r) * per];
-                    return Some(((s[0] - x).hypot(s[1] - y) - near).max(0.0));
-                }
+            let Kind::Out(v) = &self.kind else {
+                let Kind::Above(mid, r, size) = &self.kind else {
+                    return None;
+                };
+                let per = *size as f32 / (r * 2.0);
+                let s = [(b.at.x - mid.x + r) * per, (b.at.z - mid.z + r) * per];
+                return Some(((s[0] - x).hypot(s[1] - y) - near).max(0.0));
             };
-            // (How far outside of the figure.)
-            let dx = ((mid[0] - x).abs() - b.wide / 2.0 * per).max(0.0);
-            let dy = ((mid[1] - y).abs() - b.tall / 2.0 * per).max(0.0);
-            Some((dx.hypot(dy) - near).max(0.0) + (mid[0] - x).hypot(mid[1] - y) * 1e-3)
+            // (How far outside of the figure, in either half.)
+            let there = v.places(b.at + Vec3::new(0.0, b.tall / 2.0, 0.0));
+            let off = there.into_iter().flatten().map(|(s, far)| {
+                let per = v.per() / far;
+                let dx = ((s[0] - x).abs() - b.wide / 2.0 * per).max(0.0);
+                let dy = ((s[1] - y).abs() - b.tall / 2.0 * per).max(0.0);
+                (dx.hypot(dy) - near).max(0.0) + (s[0] - x).hypot(s[1] - y) * 1e-3
+            });
+            off.min_by(f32::total_cmp)
         };
-        Ok(self
+        let mut all: Vec<(f32, &Body)> = self
             .people
             .iter()
-            .filter_map(|b| Some((off(b)?, b.id)))
+            .filter_map(|b| Some((off(b)?, b)))
             .filter(|(d, _)| *d < 1.0)
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, id)| id))
+            .collect();
+        all.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let shows = |b: &Body| match &self.kind {
+            Kind::Out(v) => b.seen || b.shows(field, v.at),
+            Kind::Above(..) => b.seen,
+        };
+        Ok(all.into_iter().find(|(_, b)| shows(b)).map(|(_, b)| b.id))
+    }
+
+    /// Which picture it was, for those who may have meant another.
+    pub fn which(&self, now: f64) -> String {
+        let ago = now - self.taken;
+        match &self.kind {
+            Kind::Out(v) => {
+                let deg = super::field::bearing_of(v.yaw);
+                let way = super::field::point(deg);
+                format!(
+                    "the one of {ago:.0} s ago, looking {way} {deg:.0}°, {:.0} degrees wide",
+                    v.fov
+                )
+            }
+            Kind::Above(..) => format!("the one of {ago:.0} s ago, from above"),
+        }
     }
 
     /// Where someone was in it.
@@ -142,7 +181,7 @@ impl Sight {
         };
         let d = v.ray(self.spot(p)?);
         let mut far = field.map.raycast(v.at, d, SKY).unwrap_or(SKY);
-        if let Some(at) = self.who(p)?.and_then(|id| self.whereabouts(id)) {
+        if let Some(at) = self.who(field, p)?.and_then(|id| self.whereabouts(id)) {
             far = far.min(at.distance(v.at));
         }
         Ok(v.at + d * far)
@@ -197,6 +236,7 @@ mod tests {
             at: field.ground(x, z),
             tall: 1.9,
             wide: 0.62,
+            seen: true,
         };
         for (fov, size) in [
             (90.0, (1280, 720)),
@@ -216,7 +256,7 @@ mod tests {
             let ([x, y], _) = view
                 .place(s.people[0].at + Vec3::new(0.0, 0.9, 0.0))
                 .unwrap();
-            let who = |x: f32, y: f32| s.who(point(&format!("@{x:.0},{y:.0}"))).unwrap();
+            let who = |x: f32, y: f32| s.who(&field, point(&format!("@{x:.0},{y:.0}"))).unwrap();
             // On them, a little beside them; not anywhere else.
             assert_eq!(who(x, y), Some(7), "{fov}");
             assert_eq!(who(x + 9.0, y - 7.0), Some(7), "{fov}");
@@ -227,8 +267,12 @@ mod tests {
                 x / size.0 as f32 * 100.0,
                 y / size.1 as f32 * 100.0
             );
-            assert_eq!(s.who(point(&share)).unwrap(), Some(7), "{fov}");
-            assert!(s.who(point("@5000,10")).unwrap_err().contains("outside"));
+            assert_eq!(s.who(&field, point(&share)).unwrap(), Some(7), "{fov}");
+            assert!(
+                s.who(&field, point("@5000,10"))
+                    .unwrap_err()
+                    .contains("outside")
+            );
             // The ground at their feet is where they stand.
             let ([x, y], _) = view
                 .place(s.people[0].at + Vec3::new(0.0, 0.02, 0.0))
@@ -256,8 +300,8 @@ mod tests {
             kind: Kind::Above(Vec3::ZERO, 50.0, 900),
             people: vec![body(7, 10.0, -20.0)],
         };
-        assert_eq!(s.who(point("@540,270")).unwrap(), Some(7));
-        assert_eq!(s.who(point("@600,270")).unwrap(), None);
+        assert_eq!(s.who(&field, point("@540,270")).unwrap(), Some(7));
+        assert_eq!(s.who(&field, point("@600,270")).unwrap(), None);
         let p = s.place(&field, point("@540,270")).unwrap();
         assert!(
             (p.x - 10.0).abs() < 0.1 && (p.z + 20.0).abs() < 0.1,

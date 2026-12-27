@@ -155,8 +155,8 @@ pub struct Step {
 /// Whom it has seen lately, and its last picture, count for so long (s): an AI
 /// takes its time to think.
 const LATELY: f64 = 30.0;
-/// Pointing at nobody costs so much time (s), each time more: to look well is
-/// quicker than to try every point.
+/// Pointing at nobody costs so much time (s), each time more, but for the
+/// first: to look well is quicker than to try every point.
 const MISS: f64 = 2.0;
 
 /// Aimed at in place of a person: a spot.
@@ -397,23 +397,29 @@ impl Pilot {
         misses.retain(|t| now - t < LATELY);
         // (Every try sooner than it may is no try.)
         if let Some(last) = misses.last() {
-            let wait = last + MISS * misses.len() as f64 - now;
+            let wait = last + MISS * (misses.len() - 1) as f64 - now;
             if wait > 0.0 {
                 return Err(format!(
-                    "a moment ago you pointed at nobody: in {wait:.0} s you can point at somebody again. Look well meanwhile (toward=@... fov=20 shows it nearer)"
+                    "you have pointed at nobody {} times: in {wait:.0} s you can point at somebody again. Look well meanwhile (toward=@... fov=20 shows it nearer)",
+                    misses.len()
                 ));
             }
         }
-        if let Some(id) = sight.who(at)? {
-            let alive = self.w.people.get(&id).is_some_and(|p| p.alive);
-            return if alive {
+        if let Some(id) = sight.who(&self.w.field, at)? {
+            // (Back on the field since then they are somewhere else.)
+            let fell = |f: &super::world::Fall| f.victim == id && f.at > sight.taken;
+            let up = self.w.people.get(&id).is_some_and(|p| p.alive);
+            return if up && !self.w.falls.iter().any(fell) {
                 Ok(id)
             } else {
                 Err(format!("whoever was at {at} is down by now"))
             };
         }
         misses.push(now);
-        Err(format!("there is nobody at {at} in your last picture"))
+        Err(format!(
+            "there is nobody at {at} in your last picture ({})",
+            sight.which(now)
+        ))
     }
 
     /// What is at a point of its last picture: to go there.

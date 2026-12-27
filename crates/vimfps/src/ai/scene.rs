@@ -958,27 +958,34 @@ impl View {
 
     /// Where something is in the picture, and how far ahead. None: outside.
     pub fn place(&self, at: Vec3) -> Option<([f32; 2], f32)> {
+        let high = self.rows().1;
+        let mut there = self.places(at).into_iter().enumerate();
+        there.find_map(|(row, p)| {
+            let (s, far) = p?;
+            let top = high * row as f32;
+            let inside = (0.0..self.w as f32).contains(&s[0]) && (top..top + high).contains(&s[1]);
+            inside.then_some((s, far))
+        })
+    }
+
+    /// The same for each half of it, and also when it is outside: a part of it
+    /// may reach into the picture.
+    pub fn places(&self, at: Vec3) -> [Option<([f32; 2], f32)>; 2] {
         let eye = self.eye();
         let v = eye.view(at);
-        let inside = |s: [f32; 2], top: f32, end: f32| {
-            (0.0..self.w as f32).contains(&s[0]) && (top..end).contains(&s[1])
-        };
         if self.flat() {
-            let s = eye.on_screen(v);
-            return (v.z > 0.3 && inside(s, 0.0, self.h as f32)).then_some((s, v.z));
+            return [(v.z > 0.3).then(|| (eye.on_screen(v), v.z)), None];
         }
         let (rows, high) = self.rows();
-        let far = v.x.hypot(v.z);
-        let (mut a, mut top) = (v.x.atan2(v.z), 0.0);
-        if rows > 1 && a.abs() > FRAC_PI_2 {
-            (a, top) = (wrap_angle(a - PI), high);
-        }
-        let per = self.per();
-        let s = [
-            self.w as f32 / 2.0 + a * per,
-            top + high / 2.0 - v.y / far * per,
-        ];
-        (far > 0.3 && inside(s, top, top + high)).then_some((s, far))
+        let (per, far) = (self.per(), v.x.hypot(v.z));
+        std::array::from_fn(|row| {
+            let a = wrap_angle(v.x.atan2(v.z) - row as f32 * PI);
+            let s = [
+                self.w as f32 / 2.0 + a * per,
+                high * (row as f32 + 0.5) - v.y / far * per,
+            ];
+            (row < rows && far > 0.3).then_some((s, far))
+        })
     }
 
     /// Which way a point of the picture is.
@@ -1124,6 +1131,37 @@ fn paint(field: &Field, m: &Moment, v: &View, own: bool) -> (Image, Clear) {
         in_view(q, side * 2, x * 2.0, y * 2.0, far * off.cos())
     };
     (img, Box::new(clear))
+}
+
+/// Who is to be seen in a picture as it is painted, where in it, and how much
+/// of them (of 30 points all over them).
+#[cfg(test)]
+pub fn shown_in(field: &Field, m: &Moment, v: &View) -> Vec<(ClientId, [f32; 2], usize)> {
+    let (_, clear) = paint(field, m, v, false);
+    let mut out = Vec::new();
+    for f in m.people.iter().filter(|f| f.id != m.own) {
+        let d = f.at - m.eye;
+        let side = Vec3::new(-d.z, 0.0, d.x).normalize();
+        let (tall, wide) = match (f.tank, f.sneak) {
+            (Some(_), _) => (2.2, 1.3),
+            (_, true) => (1.4, 0.25),
+            _ => (1.85, 0.25),
+        };
+        let mut seen: Vec<[f32; 2]> = Vec::new();
+        for k in 0..30 {
+            let up = 0.08 + (tall - 0.1) * (k / 3) as f32 / 9.0;
+            let off = side * (wide * ((k % 3) as f32 - 1.0));
+            if let Some((s, z)) = v.place(f.at + off + Vec3::new(0.0, up, 0.0))
+                && clear(s, z)
+            {
+                seen.push(s);
+            }
+        }
+        if !seen.is_empty() {
+            out.push((f.id, seen[seen.len() / 2], seen.len()));
+        }
+    }
+    out
 }
 
 /// What one sees: the picture, and what is named in it.

@@ -174,7 +174,10 @@ impl Looking {
                 // (Whether there is the colour of somebody it can tell, too: it
                 // points at nobody in vain.)
                 let middle = super::sight::Point::parse("@50%,50%").unwrap().unwrap();
-                let who = p.sight.as_ref().and_then(|s| s.who(middle).ok()?);
+                let who = p
+                    .sight
+                    .as_ref()
+                    .and_then(|s| s.who(&p.w.field, middle).ok()?);
                 if let Some(id) = who {
                     p.order(Orders {
                         fight: Fight::Only(id),
@@ -917,9 +920,20 @@ fn without_hints_it_fights_whom_it_points_at() {
     look(&mut p);
     let there = point(&p, who);
     assert_eq!(p.pointed(there), Ok(who));
-    // A guess costs time, even for a point that is right.
+    // Whoever has fallen since the picture was taken is somewhere else.
+    p.w.falls.push_back(super::world::Fall {
+        at: p.w.now + 0.01,
+        killer: id,
+        victim: who,
+        text: String::new(),
+    });
+    assert!(p.pointed(there).unwrap_err().contains("down by now"));
+    p.w.falls.pop_back();
+    // Guesses cost time, even for a point that is right; the first does not.
     assert!(p.pointed(nowhere).unwrap_err().contains("nobody at @5,5"));
-    assert!(p.pointed(there).unwrap_err().contains("a moment ago"));
+    assert_eq!(p.pointed(there), Ok(who));
+    assert!(p.pointed(nowhere).unwrap_err().contains("0 s ago, looking"));
+    assert!(p.pointed(there).unwrap_err().contains("nobody 2 times"));
     // Sent after them it knows where they are at once; or, when they are out
     // of sight by now, where they were in the picture.
     let there = p.w.whereabouts(&p.w.people[&who]);
