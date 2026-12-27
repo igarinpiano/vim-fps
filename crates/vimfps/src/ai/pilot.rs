@@ -179,6 +179,8 @@ pub struct Pilot {
     /// The last picture it has been given, to point at something in it; and
     /// when it has pointed at nobody.
     pub sight: Option<Sight>,
+    /// Where in it it has just pointed at nobody.
+    pub missed: std::cell::Cell<Option<Point>>,
     misses: std::cell::RefCell<Vec<f64>>,
     /// How it fought before it picked somebody out, and when it did.
     before: Fight,
@@ -238,6 +240,7 @@ impl Pilot {
             orders: Orders::default(),
             hands: hands(level),
             sight: None,
+            missed: Default::default(),
             misses: Default::default(),
             before: Fight::Free,
             named_at: f64::MIN,
@@ -311,11 +314,15 @@ impl Pilot {
         }
     }
 
-    /// A new life: what it was told about the old place no longer holds.
+    /// A new life: what it was told about the old place no longer holds. (The
+    /// nearest tank or gun is another one now, but still wanted.)
     fn fresh(&mut self) {
-        if !matches!(self.orders.go, Go::Roam | Go::Ring) {
-            self.orders.go = Go::Roam;
-        }
+        self.orders.go = match &self.orders.go {
+            Go::Ring => Go::Ring,
+            Go::Board(_) => Go::Board(None),
+            Go::Fetch(k) if gun_kind(*k).is_some() => Go::Fetch(*k),
+            _ => Go::Roam,
+        };
         self.steps.clear();
         self.walker.stop();
         self.aim.rest();
@@ -382,8 +389,9 @@ impl Pilot {
         match there {
             None => Err(format!("there is no player #{id} here")),
             Some(p) if known(p) => Ok(id),
-            Some(_) => Err(format!(
-                "you do not know where #{id} is: hints reach {:.0} m on this host. Farther off, find people in a picture, and point at them there (fight=@412,230)",
+            Some(p) => Err(format!(
+                "you do not know where #{id} is{}: hints reach {:.0} m on this host. Farther off, find people in a picture, and point at them there (fight=@412,230)",
+                if p.trail.is_some() { " by now" } else { "" },
                 w.range
             )),
         }
@@ -415,7 +423,11 @@ impl Pilot {
                 Err(format!("whoever was at {at} is down by now"))
             };
         }
-        misses.push(now);
+        // (Both to flank and to fight them: one miss.)
+        if misses.last() != Some(&now) {
+            misses.push(now);
+        }
+        self.missed.set(Some(at));
         Err(format!(
             "there is nobody at {at} in your last picture ({})",
             sight.which(now)
@@ -1570,13 +1582,13 @@ impl Pilot {
             return;
         }
         let here = self.w.here();
-        let Some(when) = p.last_seen else {
-            return self.give_up(format!("you do not know where {name} is"));
-        };
-        let at = if p.seen {
-            self.w.whereabouts(&p)
+        let known = if p.seen {
+            Some((self.w.now, self.w.whereabouts(&p)))
         } else {
-            p.last_at
+            p.trail
+        };
+        let Some((when, at)) = known else {
+            return self.give_up(format!("you do not know where {name} is"));
         };
         let dist = (at - here).length_xz();
         if flank && dist > 6.0 {

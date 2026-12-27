@@ -932,7 +932,10 @@ fn without_hints_it_fights_whom_it_points_at() {
     // Guesses cost time, even for a point that is right; the first does not.
     assert!(p.pointed(nowhere).unwrap_err().contains("nobody at @5,5"));
     assert_eq!(p.pointed(there), Ok(who));
-    assert!(p.pointed(nowhere).unwrap_err().contains("0 s ago, looking"));
+    // (In one call, to flank and to fight them, it is one miss.)
+    assert!(p.pointed(nowhere).is_err() && p.pointed(there).is_ok());
+    p.w.now += 0.5;
+    assert!(p.pointed(nowhere).unwrap_err().contains(" s ago, looking"));
     assert!(p.pointed(there).unwrap_err().contains("nobody 2 times"));
     // Sent after them it knows where they are at once; or, when they are out
     // of sight by now, where they were in the picture.
@@ -1381,5 +1384,108 @@ fn ai_league() {
             line.join("  "),
             100.0 * right / pairs
         );
+    }
+}
+
+/// Whom it has lost it goes to look for where it knew of them last, though not
+/// once they have been down; and what it wants of the field it wants in its
+/// next life, too.
+#[test]
+fn it_goes_on_with_what_it_was_told() {
+    use super::tools::parse_go;
+    use vimfps_core::map::PickupKind;
+    let mut r = Room::new(Config {
+        seed: 5,
+        bots: 16,
+        ring: false,
+        ..Default::default()
+    });
+    let (id, mut p) = join(&mut r, 5, 7);
+    p.w.range = 0.0;
+    let in_view = |p: &Pilot| p.w.people.values().find(|q| q.visible).map(|q| q.id);
+    while in_view(&p).is_none() {
+        turn(&mut r, id, &mut p);
+    }
+    let who = in_view(&p).unwrap();
+    let named = format!("#{who}");
+    // Nobody can be named whom it never picked out.
+    assert!(parse_go(&named, &p).is_err());
+    p.order(Orders {
+        fight: Fight::Only(who),
+        ..Default::default()
+    });
+    let there = p.w.whereabouts(&p.w.people[&who]);
+    assert_eq!(parse_go(&named, &p), Ok(Go::Hunt(who)));
+    // Out of sight for long: to where they were, without being told where
+    // they are; also from another life of its own.
+    p.order(Orders::default());
+    p.w.now += 60.0;
+    for q in p.w.people.values_mut() {
+        q.last_seen = None;
+    }
+    for s in [named.clone(), format!("flank {named}")] {
+        let Ok(Go::To(at, label)) = parse_go(&s, &p) else {
+            panic!("{s}: {:?}", parse_go(&s, &p));
+        };
+        assert!(
+            at.distance(there) < 3.0 && label == format!("the spot where you last saw {named}")
+        );
+    }
+    assert!(p.w.named.is_empty());
+    assert!(p.named(who).unwrap_err().contains("by now"));
+    p.w.apply(ServerMsg::Kill {
+        killer: id,
+        victim: who,
+        cause: vimfps_core::protocol::Cause::Gun(Gun::Ar),
+        head: false,
+        dist: 9.0,
+    });
+    let e = parse_go(&named, &p).unwrap_err();
+    assert!(e.contains(&format!("do not know where {named} is: hints")));
+    // Back on the field.
+    for (go, then) in [
+        (Go::Board(Some(1)), Go::Board(None)),
+        (Go::Fetch(PickupKind::Sr), Go::Fetch(PickupKind::Sr)),
+        (Go::Fetch(PickupKind::Medkit), Go::Roam),
+        (Go::Ring, Go::Ring),
+        (Go::Stay, Go::Roam),
+        (Go::Hunt(who), Go::Roam),
+    ] {
+        p.orders.go = go;
+        p.recv(ServerMsg::Respawn {
+            pos: there,
+            yaw: 0.0,
+        });
+        assert_eq!(p.orders.go, then);
+    }
+}
+
+/// Reports say whom its body takes on by itself, and what follows a match.
+#[test]
+fn reports_say_what_is_to_come() {
+    let mut r = Room::new(Config {
+        bots: 2,
+        ..Default::default()
+    });
+    let (_, mut p) = join(&mut r, 3, 1);
+    for (range, free) in [
+        (0.0, "fight=free (nobody, until you point at somebody) "),
+        (10.0, "fight=free (those near by) "),
+        (SIGHT, "fight=free style"),
+    ] {
+        p.w.range = range;
+        assert!(p.orders_text().contains(free), "{}", p.orders_text());
+    }
+    for (to_lobby, next) in [
+        (true, "waits until the host starts"),
+        (false, "call leave now"),
+    ] {
+        p.recv(ServerMsg::MatchEnd {
+            ranking: Vec::new(),
+            next_in: 8.0,
+            to_lobby,
+        });
+        let text = p.text(&[], false, true);
+        assert!(text.starts_with("MATCH OVER, 8 s") && text.contains(next));
     }
 }
