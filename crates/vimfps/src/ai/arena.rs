@@ -2,7 +2,7 @@
 //! after the first ones: how well its hands and feet do.
 
 use super::field::Field;
-use super::pilot::{Fight, Go, Orders, Pilot, Style};
+use super::pilot::{Fight, Go, Orders, Pilot, Step, Style};
 use super::world::{Kind, World};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -482,4 +482,118 @@ fn hidden_people_are_not_told_of() {
         }
     }
     assert!(met > 10, "{met}");
+}
+
+/// Rounds that land on the dummy 50 m away, of those a player fires at it
+/// in three minutes, told `how` again and again. (How many, how many land.)
+fn at_the_range(
+    level: u8,
+    how: impl Fn(ClientId, vimfps_core::math::Vec3) -> Vec<Step>,
+) -> [u32; 2] {
+    let (mut r, id, mut p) = range();
+    p.hands = super::body::hands(level);
+    let far = |q: &&super::world::Person| (q.last_at.z - 150.0).abs() < 1.0 && q.last_at.x < 0.0;
+    let (dummy, at) = p.w.in_sight().find(far).map(|q| (q.id, q.last_at)).unwrap();
+    let (mut fired, mut hit, mut up) = (0, 0, 0);
+    for _ in 0..60 * 180 {
+        // (Shot down it is gone for a second, and then nothing hurts it for
+        // three: there is nothing to fire at.)
+        up = if p.w.people[&dummy].alive { up + 1 } else { 0 };
+        if up < 60 * 3 + 30 {
+            p.steps.clear();
+        } else if p.steps.is_empty() {
+            p.run_steps(how(dummy, at));
+        }
+        r.tick(1.0 / 60.0);
+        for (to, m) in r.drain() {
+            match &m {
+                ServerMsg::Shot { id: by, .. } if *by == id && to == Target::All => fired += 1,
+                ServerMsg::Hit { attacker, .. } if *attacker == id && to == Target::One(id) => {
+                    hit += 1
+                }
+                _ => {}
+            }
+            if to == Target::All || to == Target::One(id) {
+                p.recv(m);
+            }
+        }
+        for m in p.tick(1.0 / 60.0) {
+            r.handle(id, m);
+        }
+        // (Always loaded: this is about aiming.)
+        let left = p.w.me.inv.guns[0].ammo;
+        if left < if up == 0 { 30 } else { 4 } && p.w.me.reload < 0.0 {
+            r.handle(id, vimfps_core::ClientMsg::Reload);
+        }
+    }
+    [fired, hit]
+}
+
+#[test]
+#[ignore = "prints numbers"]
+fn ways_to_aim() {
+    for level in 1..=5 {
+        for (name, how) in ways() {
+            let [fired, hit] = at_the_range(level, how);
+            println!(
+                "skill {level} {name:<28} {fired:>4} rounds, {hit:>4} land ({:.0}%)",
+                hit as f32 * 100.0 / fired.max(1) as f32
+            );
+        }
+    }
+}
+
+type How = fn(ClientId, vimfps_core::math::Vec3) -> Vec<Step>;
+
+/// Ways a program may have it shoot at somebody.
+fn ways() -> [(&'static str, How); 4] {
+    use super::pilot::Look;
+    fn step(look: Option<Look>, fire: Option<u32>) -> Step {
+        Step {
+            secs: 3.0,
+            timed: false,
+            metres: None,
+            go: None,
+            look,
+            pitch: None,
+            ads: true,
+            sneak: false,
+            fire,
+            act: None,
+        }
+    }
+    [
+        ("at #7", |id, _| vec![step(Some(Look::At(id)), Some(4))]),
+        ("at the point it stands on", |_, at| {
+            vec![step(Some(Look::Point(at)), Some(4))]
+        }),
+        ("looks there, then fires", |_, at| {
+            vec![step(Some(Look::Point(at)), None), step(None, Some(4))]
+        }),
+        ("one long burst at the point", |_, at| {
+            vec![step(Some(Look::Point(at)), Some(30))]
+        }),
+    ]
+}
+
+/// How good its hands are is the host's to say: working out where somebody
+/// stands, and firing there, is no way round it.
+#[test]
+fn nobody_aims_better_than_the_host_says() {
+    let lands = |level: u8, how: How| {
+        let [fired, hit] = at_the_range(level, how);
+        assert!(fired > 40, "{fired} rounds");
+        hit as f32 / fired as f32
+    };
+    let [person, others @ ..] = ways();
+    for level in [1, 3] {
+        let fair = lands(level, person.1);
+        for (name, how) in others {
+            let got = lands(level, how);
+            assert!(
+                got < fair + 0.08,
+                "skill {level}, {name}: {got:.2}, and {fair:.2} at a person"
+            );
+        }
+    }
 }

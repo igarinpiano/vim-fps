@@ -148,6 +148,9 @@ pub struct Step {
     pub act: Option<Act>,
 }
 
+/// Aimed at in place of a person: a spot.
+const SPOT: ClientId = ClientId::MAX;
+
 /// What is held down this tick.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct Keys {
@@ -177,6 +180,7 @@ pub struct Pilot {
     step_t: f32,
     step_m: f32,
     step_yaw: f32,
+    step_pitch: f32,
     step_shots: u32,
     /// When, in the step, the grenade was thrown.
     step_threw: Option<f32>,
@@ -227,6 +231,7 @@ impl Pilot {
             step_t: 0.0,
             step_m: 0.0,
             step_yaw: 0.0,
+            step_pitch: 0.0,
             step_shots: 0,
             step_threw: None,
             step_throw: None,
@@ -1764,7 +1769,11 @@ impl Pilot {
     fn begin_step(&mut self) {
         self.step_t = 0.0;
         self.step_m = 0.0;
-        self.step_yaw = self.yaw;
+        (self.step_yaw, self.step_pitch) = (self.yaw, self.pitch);
+        // (Firing at another spot begins anew, as at another person.)
+        if self.aim.on == Some(SPOT) {
+            self.aim.rest();
+        }
         self.step_shots = self.w.me.shots;
         self.step_threw = None;
         self.step_throw = None;
@@ -1789,7 +1798,12 @@ impl Pilot {
         // Where it looks.
         let quick = self.hands.turn.max(4.0) * 1.5 * dt;
         let mut on = true;
+        let person = matches!(&s.look, Some(Look::At(id))
+            if self.w.people.get(id).is_some_and(|p| p.seen));
         match &s.look {
+            _ if s.fire.is_some() && self.step_throw.is_none() && !person => {
+                on = self.fire_at(&s, dt);
+            }
             _ if self.step_throw.is_some() => {
                 let (yaw, pitch, _) = self.step_throw.unwrap_or_default();
                 self.yaw = turn(self.yaw, yaw, quick);
@@ -1828,7 +1842,10 @@ impl Pilot {
             }
             None => {}
         }
-        if let Some(p) = s.pitch.filter(|_| self.step_throw.is_none()) {
+        if let Some(p) = s
+            .pitch
+            .filter(|_| self.step_throw.is_none() && (person || s.fire.is_none()))
+        {
             let to = p.to_radians();
             self.pitch += (to - self.pitch).clamp(-quick, quick);
             on &= (to - self.pitch).abs() < 0.02;
@@ -1915,6 +1932,33 @@ impl Pilot {
                 self.doing = "done with the steps".into();
             }
         }
+    }
+
+    /// Aims at the spot a step fires at (or straight ahead), and no better
+    /// than at somebody there: as late, as slow to turn, with hands as
+    /// unsteady. How good these are is the host's to say, and a program that
+    /// works out where people stand must not get round it. Whether to fire.
+    fn fire_at(&mut self, s: &Step, dt: f32) -> bool {
+        let eye = self.w.eye();
+        let spot = |p: Vec3| look_at(eye, p + Vec3::new(0.0, 1.3, 0.0));
+        let (yaw, pitch) = match &s.look {
+            Some(Look::Point(p)) => spot(*p),
+            Some(Look::Bearing(deg)) => (yaw_of(*deg), self.step_pitch),
+            Some(Look::Turn(deg)) => (self.step_yaw - deg.to_radians(), self.step_pitch),
+            Some(Look::At(id)) => match self.w.people.get(id) {
+                Some(p) if p.last_seen.is_some() => spot(p.last_at),
+                _ => return false,
+            },
+            None => (self.step_yaw, self.step_pitch),
+        };
+        let pitch = s.pitch.map_or(pitch, f32::to_radians);
+        let off = self.aim.at(SPOT, 50.0, 0.0, &self.hands, &mut self.rng, dt);
+        let (yaw, pitch) = (yaw + off.0, pitch + off.1);
+        let step = self.hands.turn * dt;
+        self.yaw = turn(self.yaw, yaw, step);
+        self.pitch = (self.pitch + (pitch - self.pitch).clamp(-step, step)).clamp(-1.45, 1.45);
+        let err = wrap_angle(yaw - self.yaw).hypot(pitch - self.pitch);
+        self.aim.wait <= 0.0 && err < 0.02
     }
 
     fn look_to(&mut self, to: Vec3, step: f32) -> bool {
