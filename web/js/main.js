@@ -1,5 +1,6 @@
 // vim-fps browser client: title menu, connection, input, prediction, HUD.
 
+import { BenchWindow } from './benchwin.js';
 import { Settings, OPTIONS, SMOOTH_GROUP, cutText } from './settings.js';
 import { Vim, Aim, MODES, plainKey } from './vim.js';
 import { frames } from './frames.js';
@@ -366,6 +367,7 @@ function showBase(mode) {
   show('title', mode === 'menu');
   show('customwin', mode === 'form');
   show('themewin', mode === 'theme');
+  show('benchwin', mode === 'bench');
 }
 
 /// The mode that Esc goes back to from a form opened now: the title or the
@@ -380,6 +382,7 @@ function modeBehind() {
 /// takes the screen, or the title does.
 function shutWindows() {
   closeThemes(false);
+  bench.close();
   showBase(null);
   for (const id of ['cmdwin', 'chatwin', 'msgwin', 'inventory', 'mapwin']) show(id, false);
   $('cmdinput').blur();
@@ -445,6 +448,7 @@ const HELP = [
   ['  :practice', '練習 (:practice 8 で bot 8 体)'],
   ['  :custom', 'カスタムマッチ'],
   ['  :range', '射撃訓練場'],
+  ['  :bench', 'ベンチマーク (このブラウザーは bot 何体まで耐えられるか。グラフと総合スコア。1 分ほど)'],
   ['  :bots 5', 'bot の数 (練習のみ。数字なしで今の数)'],
   ['  :botskill 4', 'bot の強さ 1〜5 (練習のみ)'],
   ['  :connect URL', 'サーバーに接続 (つながるまでは今の試合が続きます)'],
@@ -866,6 +870,10 @@ function runCommand(input) {
       }
       break;
     }
+    case 'bench':
+    case 'benchmark':
+      openBench();
+      break;
     case 'custom':
       if (args) {
         const e = customCommand(tokenize(args), custom);
@@ -1744,7 +1752,7 @@ function hostLines() {
     ...(lines.length ? lines.map((l) => `  ${l}`) : ['  (なし)']),
     '',
     '  書ける項目: port bind tunnel password bots bot-skill max-players time-limit frag-limit seed name',
-    '              no-respawn no-ring no-tanks ai-skill ai-range ai-see no-ai no-update-check no-network-check web',
+    '              no-respawn no-ring no-tanks max-ai ai-skill ai-range ai-see no-ai no-update-check no-network-check web',
     '              skin admin admin-port admin-bind admin-tunnel autostart',
     '  全員の設定をそろえる: host set theme=95 fov=90 nocompass (:set と同じ書き方)',
     `  くわしくは ${DOC_URL}`,
@@ -2334,6 +2342,9 @@ function joinMsg(password, spectate = false) {
 let dialing = null;
 /// How long it has to pick up, and then to answer (ms).
 const DIAL_TIMEOUT = 15000;
+/// How often it is called again when it hangs up before its first word: too
+/// many came at the same moment.
+const REDIALS = 4;
 
 /// Gives up on the server being called. Returns whether there was one.
 function hangUp() {
@@ -2364,14 +2375,19 @@ function connect(input, spectate = false) {
     return;
   }
   hangUp();
+  balloon('接続中…', target.ws);
+  dial(target, password, spectate, REDIALS);
+}
+
+function dial(target, password, spectate, redials) {
   let conn;
   try {
     conn = new WsConnection(target.ws);
   } catch (e) {
+    dialing = null;
     connectFailed([String(e.message || e)]);
     return;
   }
-  balloon('接続中…', target.ws);
   const failed = (lines) => {
     if (!dialing || dialing.conn !== conn) return;
     hangUp();
@@ -2384,7 +2400,16 @@ function connect(input, spectate = false) {
     dialing.timer = wait();
     conn.send(joinMsg(password, spectate));
   };
-  conn.onclose = (reason) => failed([target.ws, reason]);
+  conn.onclose = (reason) => {
+    if (!dialing || dialing.conn !== conn) return;
+    if (!conn.opened || !redials) {
+      failed([target.ws, reason]);
+      return;
+    }
+    // (Each at a moment of its own.)
+    clearTimeout(dialing.timer);
+    dialing.timer = setTimeout(() => dial(target, password, spectate, redials - 1), 200 + Math.random() * 1300);
+  };
   // The server's first word is the welcome, or why not.
   conn.onmessage = (m) => {
     if (m.t === 'error') failed([m.text, '', '合言葉は URL の末尾に #pw=合言葉 を付けて開くか、:connect URL#pw=合言葉']);
@@ -3501,6 +3526,9 @@ const vim = new Vim(settings, {
   invSelect,
   insert: openChat,
   command: () => openCommand(''),
+  benchKey(key, n) {
+    if (!bench.key(key, n)) closeBench();
+  },
   closeMsg,
   msgScroll(kind, n) {
     const body = $('msg-body');
@@ -4054,6 +4082,33 @@ function updateNetStats(now) {
   }
 }
 
+// ---------------------------------------------------------------- benchmark
+
+const bench = new BenchWindow({
+  open(on) {
+    // (Whatever comes in between, such as a message, has its own way back.)
+    if (on) {
+      showBase('bench');
+      vim.setMode('bench');
+    } else if (vim.mode === 'bench') {
+      showBase('menu');
+      vim.setMode('menu');
+    }
+  },
+  say: (...words) => balloon(...words),
+  rows: textTable,
+});
+
+function openBench() {
+  if (game.conn || dialing) balloon('E: 試合中はできません: bench', ':q でタイトルに戻ってから :bench', 'err');
+  else bench.start();
+}
+
+function closeBench() {
+  bench.close();
+  bench.open(false);
+}
+
 // ---------------------------------------------------------------- custom match
 
 const SKILL_NAMES = ['とても弱い', '弱い', '普通', '強い (偏差撃ち)', 'とても強い (偏差撃ち)'];
@@ -4515,7 +4570,7 @@ function ringLine() {
 function touchScene() {
   const m = vim.mode;
   if (m === 'insert' || m === 'command') return 'typing';
-  if (['menu', 'msg', 'form', 'inventory', 'map', 'theme'].includes(m)) return m;
+  if (['menu', 'msg', 'form', 'inventory', 'map', 'theme', 'bench'].includes(m)) return m;
   if (!game.conn || !game.map) return 'menu';
   if (m === 'spectate' && !resultScrolls()) return game.free || game.sky ? 'fly' : 'watch';
   if (resultScrolls()) return 'results';
@@ -4739,6 +4794,7 @@ $('chatform').addEventListener('submit', (e) => {
 const CLOSERS = {
   customwin: () => customCancel(),
   themewin: () => closeThemes(false),
+  benchwin: () => closeBench(),
   cmdwin: () => closeCommand(),
   chatwin: () => closeChat(),
   msgwin: () => closeMsg(),
@@ -4758,7 +4814,7 @@ for (const [id, fn] of Object.entries(CLOSERS)) {
 }
 
 // ?debug: expose the state for automated browser tests (nothing else changes).
-if (new URLSearchParams(location.search).has('debug')) window.vimfps = { game, settings, profile, sourceText, importBundle, skins, onMessage: (m) => onMessage(m), startPractice, addTextures, touch: () => touch.scene, sound };
+if (new URLSearchParams(location.search).has('debug')) window.vimfps = { game, settings, profile, sourceText, importBundle, skins, bench, onMessage: (m) => onMessage(m), startPractice, addTextures, touch: () => touch.scene, sound };
 
 /// Asks the host whose page this is what it is, and what it has set for
 /// everyone. On any other page (GitHub Pages, file://) there is none: only

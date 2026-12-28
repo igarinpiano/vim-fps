@@ -1628,6 +1628,25 @@ impl Room {
         self.sync_bots();
     }
 
+    /// A match to measure a machine with (`vimfps bench`, `:bench`): it goes
+    /// on for ever, and nothing in it changes but the number of bots.
+    pub fn bench(seed: u64) -> Room {
+        Room::new(Config {
+            seed,
+            bots: 0,
+            ring: false,
+            time_limit: 1e6,
+            frag_limit: u32::MAX,
+            ..Default::default()
+        })
+    }
+
+    /// So many bots there, however many a match may have otherwise.
+    pub fn crowd(&mut self, n: u32) {
+        self.bots_wanted = n;
+        self.sync_bots();
+    }
+
     fn sync_bots(&mut self) {
         let mut bots: Vec<ClientId> = self
             .players

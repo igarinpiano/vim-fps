@@ -44,6 +44,7 @@ html[data-theme="rpg"] :is(#th-tl, #taskbar) { z-index: 5; }
 /* ==================================================================== 95 */
 
 html[data-theme="95"] {
+  --chart: #000080;
   --bg: #008080;
   --window: #c0c0c0;
   --muted: #404040;
@@ -192,6 +193,7 @@ html[data-theme="95"] body.touch #deco .icons { display: none; }
 /* ================================================================== gta6 */
 
 html[data-theme="gta6"] {
+  --chart: #ff7ab4;
   --bg: #1c0b36;
   --window: rgba(20, 10, 36, 0.84);
   --text: #fff;
@@ -446,6 +448,7 @@ html[data-theme="gta6"] {
 /* ===================================================================== 7 */
 
 html[data-theme="7"] {
+  --chart: #2f74c0;
   --bg: #1665ab;
   --window: #f0f0f0;
   --muted: #5c6b78;
@@ -592,6 +595,7 @@ html[data-theme="7"] {
 /* =================================================================== vim */
 
 html[data-theme="vim"] {
+  --chart: #5fa8f5;
   --bg: #0d0f12;
   --window: #16181d;
   --text: #d7dae0;
@@ -743,6 +747,7 @@ html[data-theme="vim"] {
 /* =================================================================== mac */
 
 html[data-theme="mac"] {
+  --chart: #000;
   --bg: #fff;
   --window: #fff;
   --muted: #000;
@@ -875,6 +880,7 @@ html[data-theme="mac"] {
 /* =============================================================== gameboy */
 
 html[data-theme="gameboy"] {
+  --chart: var(--g0);
   /* The four there are, from dark to light. */
   --g0: #0f380f;
   --g1: #306230;
@@ -1007,6 +1013,7 @@ html[data-theme="gameboy"] {
 /* ============================================================= minecraft */
 
 html[data-theme="minecraft"] {
+  --chart: #1f4fa0;
   --bg: #79a6ff;
   --window: #c6c6c6;
   --text: #3f3f3f;
@@ -1225,6 +1232,7 @@ html[data-theme="minecraft"] {
 /* =================================================================== rpg */
 
 html[data-theme="rpg"] {
+  --chart: #fcfcfc;
   --bg: #000;
   --window: #000;
   --text: #fcfcfc;
@@ -1410,6 +1418,7 @@ html[data-theme="rpg"] {
 /* ================================================================= excel */
 
 html[data-theme="excel"] {
+  --chart: #217346;
   --bg: #fff;
   --window: #fff;
   --text: #262626;

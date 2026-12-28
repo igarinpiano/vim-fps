@@ -25,18 +25,26 @@ impl Drop for Host {
 
 impl Host {
     fn start(more: &[&str]) -> Host {
+        Host::start_by(&[], more)
+    }
+
+    /// `by`: what starts it, and how.
+    fn start_by(by: &[&str], more: &[&str]) -> Host {
         // (A port that was free a moment ago may be taken by now: there are
         // many connections about.)
-        let mut tries = (0..20).filter_map(|_| Host::try_start(more));
+        let mut tries = (0..20).filter_map(|_| Host::try_start(by, more));
         tries.next().expect("a host that starts")
     }
 
     /// None: it ended at once.
-    fn try_start(more: &[&str]) -> Option<Host> {
+    fn try_start(by: &[&str], more: &[&str]) -> Option<Host> {
         let free = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = free.local_addr().unwrap().port();
         drop(free);
-        let mut child = Command::new(env!("CARGO_BIN_EXE_vimfps"))
+        let mut all = by.to_vec();
+        all.push(env!("CARGO_BIN_EXE_vimfps"));
+        let mut child = Command::new(all[0])
+            .args(&all[1..])
             .args(["host", "--bind", "127.0.0.1", "--port", &port.to_string()])
             .args(["--no-config", "--no-update-check", "--no-network-check"])
             .args(["--web", "embedded", "--seed", "7"])
@@ -189,16 +197,35 @@ fn guesses_are_few() {
     }
 }
 
-/// Connections that say nothing are in nobody's way.
+/// Many may come at the same moment; but connections that go on saying nothing
+/// are in nobody's way.
 #[test]
-fn silence_shuts_nobody_out() {
-    let host = Host::start(&[]);
+fn a_crowd_gets_in_and_silence_shuts_nobody_out() {
+    let host = Host::start(&["--max-players", "1000"]);
+    // All of them are there before the first says who it is.
+    let mut school: Vec<_> = (0..150).map(|_| host.connect()).collect();
+    for (i, ws) in school.iter_mut().enumerate() {
+        assert_eq!(join(ws, &format!("p{i}"), ""), Ok(()), "{i}");
+    }
+    drop(school);
     let mut idle: Vec<_> = (0..150).map(|_| host.connect()).collect();
+    std::thread::sleep(Duration::from_millis(2500));
     host.join("somebody", "").unwrap();
     // The oldest had to go, the newest may still speak.
     assert!(join(&mut idle[0], "early", "").is_err());
     let last = idle.last_mut().unwrap();
     assert_eq!(join(last, "late", ""), Ok(()));
+}
+
+/// Whoever starts it with few open files allowed still has room for many.
+#[cfg(unix)]
+#[test]
+fn there_is_room_for_many() {
+    let few = "ulimit -Sn 64 && exec \"$0\" \"$@\"";
+    let host = Host::start_by(&["sh", "-c", few], &["--max-players", "1000"]);
+    let come = |i: u32| host.join(&format!("p{i}"), "").unwrap();
+    let all: Vec<_> = (0..100).map(come).collect();
+    assert_eq!(all.len(), 100);
 }
 
 /// `vimfps mcp` goes on after a line that is no text.

@@ -33,6 +33,7 @@ const VALUE_KEYS: &[&str] = &[
     "admin",
     "admin-port",
     "admin-bind",
+    "max-ai",
     "ai-skill",
     "ai-range",
     "ai-see",

@@ -21,6 +21,8 @@
 //              start, Esc back
 //   THEME      (:theme) j/k, gg/G, {n} try a theme on, Enter keep it,
 //              Esc/q back to the one before
+//   BENCH      (:bench) h/l along the graph, gg/G its ends, t the numbers, y
+//              copy, r once more, Esc/q/Enter close
 //   MENU       the title: j/k, gg/G, {n} select, Enter pick
 //   MESSAGE    (:help, :options, :spec ...) j/k scroll, Ctrl-d/u half page,
 //              Ctrl-f/b page, gg/G top/bottom, h/l sideways, Enter/Esc/q close
@@ -39,10 +41,11 @@ export const MODES = {
   spectate: 'SPECTATE',
   form: 'CUSTOM',
   theme: 'THEME',
+  bench: 'BENCH',
 };
 
 /// Modes with a list or a page, where a held key keeps going (OS repeat).
-const REPEAT_MODES = ['inventory', 'menu', 'msg', 'theme'];
+const REPEAT_MODES = ['inventory', 'menu', 'msg', 'theme', 'bench'];
 
 const MOVE_KEYS = ['h', 'j', 'k', 'l'];
 
@@ -213,6 +216,8 @@ export class Vim {
         return this.form(ev, key);
       case 'theme':
         return this.theme(ev, key);
+      case 'bench':
+        return this.bench(ev, key);
       default:
         return false; // insert / command: the text box handles keys
     }
@@ -581,6 +586,25 @@ export class Vim {
   }
 
   /// The theme picker: moving tries a theme on at once.
+  /// The window (benchwin.js) knows what its keys do.
+  bench(ev, key) {
+    if (this.pending === 'g') {
+      this.pending = '';
+      if (key === 'g') this.call('benchKey', 'g', 1);
+      this.clear();
+      return true;
+    }
+    if (this.digit(key)) return true;
+    if (key === 'g') {
+      this.pend('g');
+      return true;
+    }
+    // (r and y once, however long they are held.)
+    if (!ev.repeat || /^([hjkl]|Arrow.*)$/.test(key)) this.call('benchKey', key, this.takeCount(1));
+    this.showcmd();
+    return true;
+  }
+
   theme(ev, key) {
     if (this.pending === 'g') {
       this.pending = '';

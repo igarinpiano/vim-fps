@@ -253,6 +253,65 @@ body:is([data-mode="MAP"], [data-mode="INVENTORY"], [data-mode="MESSAGE"], [data
 /* Down: a command or a message to the others is typed over the stop screen,
    and what comes of it shows there too. News of the match does not. */
 body.dead :is(#cmdwin, #chatwin, #msgwin, #themewin, #customwin) { z-index: 110 !important; }
+
+/* ---------- the benchmark (:bench) ---------- */
+#benchwin { left: 50%; top: 47%; transform: translate(-50%, -50%); width: min(760px, calc(100vw - 32px)); z-index: 25; }
+#benchwin > .body { max-height: calc(100vh - var(--bar) - var(--bar-top) - 64px); overflow: auto; }
+#benchwin p { margin: 0; }
+#benchwin .note { color: var(--muted); font-size: 12px; line-height: 1.6; margin-top: 8px; text-wrap: pretty; }
+.bench-top { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 14px; align-items: center; margin-bottom: 8px; }
+#bench-view { aspect-ratio: 16 / 9; background: #000; }
+#bench-view canvas { display: block; width: 100%; height: 100%; }
+#bench-bots { font-size: 26px; font-weight: 700; }
+#bench-fps { font-size: 18px; min-height: 1.5em; font-variant-numeric: tabular-nums; }
+#benchwin[data-phase="done"] .bench-top { grid-template-columns: 1fr; }
+#benchwin[data-phase="done"] :is(#bench-view, .bench-now), #benchwin[data-phase="runs"] .bench-end { display: none; }
+.bench-end { display: grid; grid-template-columns: auto 1fr; gap: 2px 28px; align-items: end; }
+.bench-score span { display: block; font-size: 13px; }
+.bench-score b { font-size: 60px; line-height: 1; font-weight: 700; }
+.bench-end dl { display: grid; grid-template-columns: repeat(3, auto); justify-content: space-between; gap: 4px 16px; margin: 0; }
+.bench-end dt { color: var(--muted); font-size: 12px; }
+.bench-end dd { margin: 2px 0 0; font-size: 22px; font-weight: 700; }
+.bench-end .note { grid-column: 1 / -1; }
+#bench-graph { min-height: 190px; touch-action: none; }
+#bench-graph.rows { max-height: 300px; overflow: auto; font: 13px/20px var(--mono); }
+#bench-graph .tbl { display: table; }
+#bench-graph .tbl > div { display: table-row; }
+#bench-graph .tbl span { display: table-cell; padding-right: 22px; white-space: nowrap; }
+#bench-graph .tbl .num { text-align: right; }
+#bench-graph svg { display: block; max-width: 100%; font: 12px var(--font); }
+#bench-graph text { fill: var(--text); }
+#bench-graph .tick { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+#bench-graph .mark { font-weight: 700; font-size: 13px; paint-order: stroke; stroke: var(--chart-paper, var(--window)); stroke-width: 4px; }
+#bench-graph .grid { stroke: var(--muted); stroke-opacity: 0.25; fill: none; }
+#bench-graph .limit { stroke: var(--muted); stroke-width: 1.5; stroke-dasharray: 6 4; fill: none; }
+#bench-graph .band { fill: var(--chart, #257de0); fill-opacity: 0.16; }
+#bench-graph .line { stroke: var(--chart, #257de0); stroke-width: 2; fill: none; stroke-linejoin: round; stroke-linecap: round; }
+#bench-graph .slow { stroke: var(--chart, #257de0); stroke-width: 1; fill: none; stroke-linejoin: round; }
+#bench-graph .cursor { stroke: var(--text); stroke-opacity: 0.55; fill: none; }
+#bench-graph .dot { fill: var(--chart, #257de0); stroke: var(--chart-paper, var(--window)); stroke-width: 2; }
+#bench-graph .dot.thin { fill: var(--chart-paper, var(--window)); stroke: var(--chart, #257de0); }
+#bench-read { font-size: 13px; min-height: 1.5em; font-variant-numeric: tabular-nums; }
+#benchwin #bench-read { margin-top: 8px; }
+#benchwin .hint { margin-top: 4px; }
+#bench-on:empty, body.touch #bench-hint { display: none; }
+/* A phone on its side: low, and between the keys. */
+@media (orientation: landscape) and (max-height: 520px) {
+  body.touch #benchwin { width: min(760px, calc(100vw - 350px)); min-width: 300px; }
+  body.touch #benchwin .note { display: none; }
+  body.touch .bench-score b { font-size: 34px; }
+  body.touch .bench-end dd { font-size: 16px; }
+  body.touch #bench-graph { min-height: 0; }
+}
+@media (max-width: 640px) {
+  .bench-top { gap: 10px; }
+  #bench-bots { font-size: 20px; }
+  .bench-end { grid-template-columns: 1fr; }
+  .bench-score b { font-size: 48px; }
+  .bench-end dl { grid-template-columns: 1fr; }
+  .bench-end dl > div { display: flex; justify-content: space-between; align-items: baseline; }
+  .bench-end dd { font-size: 17px; }
+}
 body.dead #balloons { z-index: 111; }
 body.dead .balloon.kill { display: none; }
 body.dead #balloons:not(:has(.balloon:not(.kill))) { visibility: hidden; }

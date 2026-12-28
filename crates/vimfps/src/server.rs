@@ -69,6 +69,9 @@ pub struct HostArgs {
     /// AI の参加者 (MCP でつなぐ Claude Code や Muse など) を入れない
     #[arg(long)]
     pub no_ai: bool,
+    /// AI の参加者は何体まで (--max-players には人と同じように数えます)
+    #[arg(long, value_name = "N", default_value_t = crate::ai::MAX_AI, value_parser = clap::value_parser!(u32).range(1..=crate::ai::MAX_AI as i64))]
+    pub max_ai: u32,
     /// AI の参加者の腕前 (反応・照準の速さと正確さ): 1 とても弱い 〜 5 とても強い。
     /// 作戦は AI が考えます。起動した後は管理コマンドの ai で変えられます
     #[arg(long, default_value_t = crate::ai::DEFAULT_SKILL, value_parser = clap::value_parser!(u8).range(1..=5))]
@@ -156,6 +159,7 @@ impl Default for HostArgs {
             no_ring: false,
             no_tanks: false,
             no_ai: false,
+            max_ai: crate::ai::MAX_AI,
             ai_skill: crate::ai::DEFAULT_SKILL,
             ai_range: crate::ai::DEFAULT_RANGE,
             ai_see: "both".into(),
@@ -175,6 +179,46 @@ impl Default for HostArgs {
     }
 }
 
+/// How somebody in the match is told what happens.
+pub enum Line {
+    /// At the other end of a connection: as text.
+    Far(mpsc::Sender<Arc<str>>),
+    /// An AI player, who is in this very program: as it is. (Hundreds of them
+    /// would keep the machine busy with writing and reading alone.)
+    Near(mpsc::Sender<Arc<ServerMsg>>),
+}
+
+/// One message on its way out: written down once, if at all.
+struct Letter {
+    msg: Arc<ServerMsg>,
+    text: Option<Option<Arc<str>>>,
+}
+
+impl Letter {
+    fn new(msg: ServerMsg) -> Letter {
+        Letter {
+            msg: Arc::new(msg),
+            text: None,
+        }
+    }
+
+    fn text(&mut self) -> Option<Arc<str>> {
+        self.text.get_or_insert_with(|| json(&*self.msg)).clone()
+    }
+}
+
+impl Line {
+    /// false: they cannot keep up, or are gone.
+    fn send(&self, letter: &mut Letter) -> bool {
+        match self {
+            Line::Far(tx) => letter.text().is_none_or(|t| tx.try_send(t).is_ok()),
+            Line::Near(tx) => tx.try_send(letter.msg.clone()).is_ok(),
+        }
+    }
+}
+
+type Clients = HashMap<ClientId, Line>;
+
 pub enum Event {
     Join {
         name: String,
@@ -183,7 +227,7 @@ pub enum Event {
         spectate: bool,
         /// Played by an AI (ai/), which everyone is told.
         ai: bool,
-        tx: mpsc::Sender<Arc<str>>,
+        tx: Line,
         /// Who they are now, and what they are called: names are cleaned, and
         /// no two are alike.
         reply: oneshot::Sender<Result<(ClientId, String), String>>,
@@ -267,6 +311,8 @@ pub fn run(args: HostArgs) -> i32 {
     {
         crate::firewall::settle(state, &program);
     }
+    #[cfg(unix)]
+    more_files();
     let rt = match tokio::runtime::Runtime::new() {
         Ok(rt) => rt,
         Err(e) => {
@@ -275,6 +321,24 @@ pub fn run(args: HostArgs) -> i32 {
         }
     };
     rt.block_on(host(args))
+}
+
+/// Everybody connected is an open file, and a program may have only so many
+/// (often 256, until it asks for more): then nobody else gets in.
+#[cfg(unix)]
+fn more_files() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    /// macOS gives no more than this.
+    const WANTED: u64 = 10_240;
+    let now = getrlimit(Resource::Nofile);
+    let most = now.maximum.map_or(WANTED, |m| m.min(WANTED));
+    if now.current.is_some_and(|n| n < most) {
+        let more = Rlimit {
+            current: Some(most),
+            ..now
+        };
+        let _ = setrlimit(Resource::Nofile, more);
+    }
 }
 
 async fn host(args: HostArgs) -> i32 {
@@ -394,6 +458,7 @@ async fn host(args: HostArgs) -> i32 {
     let join = Join::default();
     let ai = Arc::new(crate::ai::Terms::new(
         if args.no_ai { 0 } else { args.ai_skill },
+        args.max_ai,
         args.ai_range,
         crate::ai::See::parse(&args.ai_see).unwrap_or(crate::ai::See::Both),
     ));
@@ -807,6 +872,8 @@ async fn ws_handler(
 /// else needs its place.
 async fn first_word(socket: &mut WebSocket, mut waiting: Waiting) -> Option<Utf8Bytes> {
     tokio::select! {
+        // (What has been said counts, even if it is time to go.)
+        biased;
         said = socket.recv() => match said {
             Some(Ok(Message::Text(text))) => Some(text),
             _ => None,
@@ -941,7 +1008,7 @@ async fn client(mut socket: WebSocket, st: AppState, who: Visitor, waiting: Wait
             protocol,
             spectate,
             ai: false,
-            tx,
+            tx: Line::Far(tx),
             reply: reply_tx,
         })
         .await
@@ -1027,18 +1094,10 @@ fn admin_state(room: &Room, pings: &HashMap<ClientId, f32>) -> vimfps_core::prot
 
 /// Disconnects a player (the admin's kick): a last word, then the socket
 /// closes once its queue is sent.
-fn kick(
-    room: &mut Room,
-    clients: &mut HashMap<ClientId, mpsc::Sender<Arc<str>>>,
-    pings: &mut HashMap<ClientId, f32>,
-    id: ClientId,
-) {
-    if let Some(tx) = clients.remove(&id)
-        && let Some(msg) = json(&ServerMsg::Sys {
-            text: "管理者によって退出させられました".into(),
-        })
-    {
-        let _ = tx.try_send(msg);
+fn kick(room: &mut Room, clients: &mut Clients, pings: &mut HashMap<ClientId, f32>, id: ClientId) {
+    if let Some(line) = clients.remove(&id) {
+        let text = "管理者によって退出させられました".into();
+        line.send(&mut Letter::new(ServerMsg::Sys { text }));
     }
     pings.remove(&id);
     room.leave(id);
@@ -1055,7 +1114,7 @@ struct Around {
 /// One admin command line (the terminal's, or `:` on the admin page).
 fn run_line(
     room: &mut Room,
-    clients: &mut HashMap<ClientId, mpsc::Sender<Arc<str>>>,
+    clients: &mut Clients,
     pings: &mut HashMap<ClientId, f32>,
     around: &Around,
     who: &str,
@@ -1106,7 +1165,7 @@ pub async fn game_loop(
         join: join.clone(),
     };
     let mut room = Room::new(cfg);
-    let mut clients: HashMap<ClientId, mpsc::Sender<Arc<str>>> = HashMap::new();
+    let mut clients = Clients::new();
     let mut admins: HashMap<u32, AdminConn> = HashMap::new();
     let mut next_admin = 1u32;
     let mut pings: HashMap<ClientId, f32> = HashMap::new();
@@ -1209,25 +1268,26 @@ pub async fn game_loop(
                 let mut slow = Vec::new();
                 let mut gone = Vec::new();
                 for (to, msg) in room.drain() {
-                    let Some(json) = json(&msg) else { continue };
+                    let mut letter = Letter::new(msg);
                     match to {
                         Target::All => {
-                            for (id, tx) in &clients {
-                                if tx.try_send(json.clone()).is_err() {
+                            for (id, line) in &clients {
+                                if !line.send(&mut letter) {
                                     slow.push(*id);
                                 }
                             }
                             // Admins see all that happens (a full queue
                             // only loses a message).
                             for (aid, a) in &admins {
-                                if let Err(mpsc::error::TrySendError::Closed(_)) = a.tx.try_send(json.clone()) {
+                                let Some(json) = letter.text() else { continue };
+                                if let Err(mpsc::error::TrySendError::Closed(_)) = a.tx.try_send(json) {
                                     gone.push(*aid);
                                 }
                             }
                         }
                         Target::One(id) => {
-                            if let Some(tx) = clients.get(&id)
-                                && tx.try_send(json).is_err() {
+                            if let Some(line) = clients.get(&id)
+                                && !line.send(&mut letter) {
                                     slow.push(id);
                                 }
                         }

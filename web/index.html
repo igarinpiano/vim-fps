@@ -97,6 +97,34 @@ try {
     <div class="body"><pre id="msg-body"></pre><div class="hint">j / k でスクロール · Ctrl-d / Ctrl-u 半ページ · gg / G 先頭・末尾 · h / l 横 · Enter / Esc / q で閉じる</div></div>
   </div>
 
+  <!-- The benchmark (:bench): the match while it is measured, then the score -->
+  <div id="benchwin" class="window hidden" data-phase="runs">
+    <div class="titlebar"><span>ベンチマーク</span><span class="tb-btns"><i class="x">×</i></span></div>
+    <div class="body">
+      <div class="bench-top">
+        <div id="bench-view"></div>
+        <div class="bench-now">
+          <p id="bench-bots"></p>
+          <p id="bench-fps"></p>
+          <p class="note">bot を増やしながら、試合の計算と描画を全力で繰り返しています。1 秒に 60 回できなくなるところが、このブラウザーの限界です。</p>
+        </div>
+        <div class="bench-end">
+          <div class="bench-score"><span>総合スコア</span><b id="bench-score"></b></div>
+          <dl>
+            <div><dt>60 fps を保てる bot</dt><dd id="bench-n60"></dd></div>
+            <div><dt>遅い時でも 60 fps</dt><dd id="bench-n60s"></dd></div>
+            <div><dt>bot 100 体のとき</dt><dd id="bench-n100"></dd></div>
+          </dl>
+          <p class="note">1000 = 練習の上限の bot 100 体が、遅い時 (遅いほうの 1 割) でも 60 fps。3 つの (相乗) 平均です。</p>
+        </div>
+      </div>
+      <div id="bench-graph"></div>
+      <p id="bench-read"></p>
+      <p class="hint" id="bench-on"></p>
+      <p class="hint" id="bench-hint"></p>
+    </div>
+  </div>
+
   <!-- Death: a blue stop screen, then a reboot into the respawn -->
   <div id="bsod" class="hidden" aria-live="assertive">
     <pre id="bsod-text"></pre>

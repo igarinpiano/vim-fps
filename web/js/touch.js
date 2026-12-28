@@ -114,6 +114,15 @@ export const SCENES = {
     right: [['Escape', 'Enter']],
     hint: { Escape: '戻す', Enter: '決定' },
   },
+  // The benchmark (:bench).
+  bench: {
+    left: [['h', null, 'l']],
+    right: [
+      ['r', 't', 'Escape'],
+      [null, null, 'y'],
+    ],
+    hint: { h: '左', l: '右', r: 'もう一度', t: '表', y: 'コピー', Escape: '閉じる' },
+  },
   map: {
     left: [],
     right: [['Escape']],

@@ -469,8 +469,10 @@ const FACE_AXES = [
 ];
 
 export class Renderer {
-  constructor(canvas, settings) {
+  /// `fixed`: { w, h } to draw at, whatever the canvas is shown at.
+  constructor(canvas, settings, fixed = null) {
     this.s = settings;
+    this.fixed = fixed;
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
     this.scene = new THREE.Scene();
     this.scene.fog = new THREE.Fog(PLAIN.fog, 70, 230);
@@ -522,7 +524,14 @@ export class Renderer {
     this.buildViewmodel();
     this.setLook(null);
     this.resize();
-    window.addEventListener('resize', () => this.resize());
+    if (!fixed) window.addEventListener('resize', () => this.resize());
+  }
+
+  /// Gives everything back, the graphics context too.
+  dispose() {
+    this.clear();
+    this.renderer.dispose();
+    this.renderer.forceContextLoss();
   }
 
   /// Draws at the size the canvas is shown at: what is left of the window
@@ -530,9 +539,9 @@ export class Renderer {
   resize() {
     const r = this.renderer;
     const el = r.domElement;
-    const w = Math.max(1, el.clientWidth);
-    const h = Math.max(1, el.clientHeight);
-    const ratio = Math.min(2, window.devicePixelRatio || 1);
+    const w = this.fixed ? this.fixed.w : Math.max(1, el.clientWidth);
+    const h = this.fixed ? this.fixed.h : Math.max(1, el.clientHeight);
+    const ratio = this.fixed ? 1 : Math.min(2, window.devicePixelRatio || 1);
     const size = `${w} ${h} ${ratio}`;
     if (size === this.size) return;
     this.size = size;

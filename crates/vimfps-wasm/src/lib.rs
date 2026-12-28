@@ -110,6 +110,31 @@ pub extern "C" fn vf_new_custom(
     });
 }
 
+/// A match to measure the browser with (`:bench`): it never ends, and has no
+/// bots until `vf_crowd`.
+#[unsafe(no_mangle)]
+pub extern "C" fn vf_bench(seed: u32) {
+    STATE.with(|s| {
+        *s.borrow_mut() = Some(State {
+            room: Room::bench(seed as u64),
+            me: None,
+            pending: Vec::new(),
+            inbuf: Vec::new(),
+            outbuf: Vec::new(),
+        })
+    });
+}
+
+/// So many bots in it from now on (past what a match may have, too).
+#[unsafe(no_mangle)]
+pub extern "C" fn vf_crowd(bots: u32) {
+    STATE.with(|s| {
+        if let Some(st) = s.borrow_mut().as_mut() {
+            st.room.crowd(bots);
+        }
+    });
+}
+
 /// Buffer of `len` bytes for the next `vf_send`.
 #[unsafe(no_mangle)]
 pub extern "C" fn vf_in(len: usize) -> *mut u8 {
@@ -224,6 +249,22 @@ mod tests {
         let n = vf_tick(1.0 / 60.0);
         let out = unsafe { std::slice::from_raw_parts(vf_out(), n) };
         serde_json::from_slice(out).unwrap()
+    }
+
+    #[test]
+    fn a_crowd_to_measure_with() {
+        vf_bench(7);
+        send(&format!(
+            r#"{{"t":"join","name":"eye","spectate":true,"protocol":{}}}"#,
+            vimfps_core::PROTOCOL
+        ));
+        assert!(tick().iter().any(|m| m["t"] == "welcome"));
+        for n in [130, 40] {
+            vf_crowd(n);
+            let all: Vec<_> = (0..4).flat_map(|_| tick()).collect();
+            let snap = all.iter().rfind(|m| m["t"] == "snap").unwrap();
+            assert_eq!(snap["players"].as_array().unwrap().len(), n as usize);
+        }
     }
 
     #[test]

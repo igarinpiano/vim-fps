@@ -92,6 +92,14 @@ export class LocalConnection {
     return new LocalConnection(ex, seed, bots, mode);
   }
 
+  /// A match to measure with (bench.js): it goes on only when told to (step),
+  /// with as many bots as crowd() says.
+  static async bench(seed) {
+    const ex = await loadWasm();
+    if (!ex.vf_bench) throw new Error('練習モードのデータ (pkg/vimfps.wasm) が古い版です。ページを読み込み直してください');
+    return new LocalConnection(ex, seed, 0, { bench: true });
+  }
+
   constructor(ex, seed, bots, mode = {}) {
     // (The wasm takes unsigned numbers: -1 would be four billion bots.)
     bots = Math.max(0, Math.min(MAX_BOTS_BROWSER, Math.floor(bots) || 0));
@@ -103,6 +111,10 @@ export class LocalConnection {
     this.enc = new TextEncoder();
     this.dec = new TextDecoder();
     this.stats = { bytesIn: 0, bytesOut: 0, msgsIn: 0, msgsOut: 0, kind: 'ブラウザ内 (wasm)', url: null };
+    if (mode.bench) {
+      ex.vf_bench(seed >>> 0);
+      return;
+    }
     const bits = (mode.range ? 1 : 0) | (mode.noRespawn ? 2 : 0) | (mode.noRing ? 4 : 0) | (mode.noTanks ? 8 : 0);
     if (mode.custom && ex.vf_new_custom) ex.vf_new_custom(seed >>> 0, bots, bits, mode.skill || 3, mode.time || 600, mode.frags || 0);
     else if (bits && ex.vf_new_mode) ex.vf_new_mode(seed >>> 0, bots, bits);
@@ -120,6 +132,10 @@ export class LocalConnection {
     const ptr = this.ex.vf_in(bytes.length);
     new Uint8Array(this.ex.memory.buffer, ptr, bytes.length).set(bytes);
     this.ex.vf_send(bytes.length);
+  }
+
+  crowd(bots) {
+    this.ex.vf_crowd(bots);
   }
 
   tick() {

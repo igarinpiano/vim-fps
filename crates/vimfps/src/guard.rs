@@ -7,7 +7,7 @@ use axum::http::HeaderMap;
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -209,16 +209,32 @@ pub struct Guard {
 struct Hall {
     next: u64,
     by: HashMap<Place, VecDeque<u64>>,
-    /// What each is counted under, and its bell: dropped, it has to go.
-    who: HashMap<u64, (Vec<Place>, oneshot::Sender<()>)>,
+    who: HashMap<u64, Silent>,
+}
+
+struct Silent {
+    since: Instant,
+    /// What it is counted under.
+    places: Vec<Place>,
+    /// Dropped, it has to go.
+    _bell: oneshot::Sender<()>,
 }
 
 impl Hall {
+    /// Who has to go before one more may come in from there.
+    fn must_go(&self, p: Place, now: Instant) -> Option<u64> {
+        let line = self.by.get(&p)?;
+        let oldest = *line.front()?;
+        let waits = now.saturating_duration_since(self.who.get(&oldest)?.since);
+        let most = if waits < MOMENT { CROWD } else { HALL };
+        (line.len() >= most.of(p) as usize).then_some(oldest)
+    }
+
     fn remove(&mut self, id: u64) {
-        let Some((places, _)) = self.who.remove(&id) else {
+        let Some(gone) = self.who.remove(&id) else {
             return;
         };
-        for p in places {
+        for p in gone.places {
             if let Some(line) = self.by.get_mut(&p) {
                 line.retain(|i| *i != id);
                 if line.is_empty() {
@@ -229,12 +245,23 @@ impl Hall {
     }
 }
 
-/// How many may wait at a time.
+/// How many may wait at a time once they have had the time to say who they are.
 const HALL: Most = Most {
     one: 32,
     area: 64,
     through: 128,
     all: 200,
+};
+/// That time: a round trip on a slow line, and more. (A whole school, behind
+/// one address, may come in at the same moment, and nobody has said anything
+/// yet.)
+const MOMENT: Duration = Duration::from_secs(2);
+/// How many may wait however short a time they have been here.
+const CROWD: Most = Most {
+    one: 400,
+    area: 400,
+    through: 800,
+    all: 1000,
 };
 
 impl Guard {
@@ -243,10 +270,10 @@ impl Guard {
             password,
             guesses: Guesses::new(),
             ai: Tally::new(Most {
-                one: 20,
-                area: 40,
-                through: 60,
-                all: 240,
+                one: 100,
+                area: 200,
+                through: 500,
+                all: 500,
             }),
             lines: Tally::new(Most {
                 one: 5,
@@ -286,13 +313,14 @@ impl Guard {
 
     /// Room for a connection until it says who it is.
     pub fn enter(self: &Arc<Guard>, who: Visitor) -> Waiting {
+        self.enter_at(who, Instant::now())
+    }
+
+    fn enter_at(self: &Arc<Guard>, who: Visitor, now: Instant) -> Waiting {
         let mut hall = lock(&self.hall);
         let places = who.places();
         for p in &places {
-            while let Some(line) = hall.by.get(p)
-                && line.len() >= HALL.of(*p) as usize
-                && let Some(oldest) = line.front().copied()
-            {
+            while let Some(oldest) = hall.must_go(*p, now) {
                 hall.remove(oldest);
             }
         }
@@ -302,7 +330,12 @@ impl Guard {
             hall.by.entry(*p).or_default().push_back(id);
         }
         let (tx, bell) = oneshot::channel();
-        hall.who.insert(id, (places, tx));
+        let silent = Silent {
+            since: now,
+            places,
+            _bell: tx,
+        };
+        hall.who.insert(id, silent);
         Waiting {
             guard: self.clone(),
             id,
@@ -334,7 +367,6 @@ impl Drop for Waiting {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     pub fn from(ip: &str) -> Visitor {
         Visitor::new(ip.parse().unwrap(), &HeaderMap::new(), false)
@@ -412,9 +444,9 @@ mod tests {
     fn whoever_joins_again_and_again_keeps_nobody_out() {
         let g = Guard::new(None);
         let (one, other) = (from("203.0.113.9"), from("203.0.113.10"));
-        let n = (0..100).filter(|_| g.ai_may_join(one).is_ok()).count();
-        assert_eq!(n, 20);
-        assert!((1..=3).contains(&g.ai_may_join(one).unwrap_err()));
+        let n = (0..300).filter(|_| g.ai_may_join(one).is_ok()).count();
+        assert_eq!(n, 100);
+        assert_eq!(g.ai_may_join(one), Err(1));
         assert!(g.ai_may_join(other).is_ok());
     }
 
@@ -486,31 +518,73 @@ mod tests {
         assert_eq!((0..200).filter(wrong).count(), 30);
     }
 
+    /// Which of them may stay.
+    fn still(all: &mut [Waiting]) -> Vec<bool> {
+        let empty = Err(oneshot::error::TryRecvError::Empty);
+        let stays = |w: &mut Waiting| w.bell.try_recv() == empty;
+        all.iter_mut().map(stays).collect()
+    }
+
+    fn count(all: &mut [Waiting]) -> usize {
+        still(all).iter().filter(|s| **s).count()
+    }
+
     /// Whoever leaves connections lying about loses the oldest of them, and
     /// nobody else has to go for them.
     #[test]
     fn the_hall_is_not_for_staying() {
         let g = Arc::new(Guard::new(None));
-        let still = |all: &mut Vec<Waiting>| -> Vec<bool> {
-            let bell = |w: &mut Waiting| w.bell.try_recv();
-            let empty = Err(oneshot::error::TryRecvError::Empty);
-            all.iter_mut().map(|w| bell(w) == empty).collect()
-        };
-        let mut friend = vec![g.enter(from("203.0.113.10"))];
-        let mut all: Vec<Waiting> = (0..400).map(|_| g.enter(from("203.0.113.9"))).collect();
+        let (t0, bad) = (Instant::now(), from("203.0.113.9"));
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut friend = vec![g.enter_at(from("203.0.113.10"), t0)];
+        let mut all: Vec<Waiting> = (0..400).map(|i| g.enter_at(bad, at(i * 100))).collect();
         let s = still(&mut all);
         assert_eq!(s.iter().filter(|s| **s).count(), 32);
         assert!(s[368..].iter().all(|s| *s), "the last ones stay");
         assert_eq!(still(&mut friend), [true]);
         // Many from many places: at some point somebody has to.
-        for i in 0..100 {
-            let who = format!("198.51.100.{i}");
-            all.extend((0..9).map(|_| g.enter(from(&who))));
+        for i in 0..900 {
+            let who = format!("198.51.100.{}", i / 9);
+            all.push(g.enter_at(from(&who), at(40_000 + i * 100)));
         }
-        let n = still(&mut all).iter().filter(|s| **s).count();
-        assert_eq!(n, 200);
+        assert_eq!(count(&mut all), 200);
         drop((all, friend));
         let hall = lock(&g.hall);
         assert!(hall.by.is_empty() && hall.who.is_empty());
+    }
+
+    /// A whole school comes in at the same moment, from one address: nobody is
+    /// sent away before they could say who they are. Those who have been silent
+    /// for long go first.
+    #[test]
+    fn a_school_comes_at_once() {
+        let g = Arc::new(Guard::new(None));
+        let (t0, school) = (Instant::now(), from("203.0.113.9"));
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut bad: Vec<Waiting> = (0..32).map(|_| g.enter_at(school, t0)).collect();
+        let mut all: Vec<Waiting> = (0..300).map(|i| g.enter_at(school, at(5000 + i))).collect();
+        assert_eq!((count(&mut bad), count(&mut all)), (0, 300));
+        // All but a few have said it when the next ones come.
+        all.truncate(10);
+        let mut more: Vec<Waiting> = (0..100).map(|i| g.enter_at(school, at(8000 + i))).collect();
+        assert_eq!((count(&mut all), count(&mut more)), (0, 100));
+    }
+
+    /// There is an end to a crowd, too, however fast it comes.
+    #[test]
+    fn a_crowd_has_an_end() {
+        let g = Arc::new(Guard::new(None));
+        let now = Instant::now();
+        let many = |ip: &str, n: usize| -> Vec<Waiting> {
+            (0..n).map(|_| g.enter_at(from(ip), now)).collect()
+        };
+        let mut friend = many("203.0.113.10", 1);
+        let mut one = many("203.0.113.9", 3000);
+        assert_eq!((count(&mut one), count(&mut friend)), (400, 1));
+        let mut here = many("127.0.0.1", 3000);
+        assert_eq!(count(&mut here), 800);
+        let mut rest = many("198.51.100.1", 300);
+        let all = count(&mut one) + count(&mut friend) + count(&mut here);
+        assert_eq!((all, count(&mut rest)), (700, 300));
     }
 }
