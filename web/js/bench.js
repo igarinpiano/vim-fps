@@ -5,6 +5,9 @@
 // 1/60 s a frame, the camera flies the same way round, the picture has the
 // same size and the settings are the defaults. It is not held up by the
 // screen's refresh rate, so that a fast machine shows how fast it is.
+//
+// Whatever else the machine does at the same time only ever makes it slower.
+// So all of it is done twice, and of the same frames the faster time counts.
 
 import { OPTIONS } from './settings.js';
 import { World, wrapAngle } from './world.js';
@@ -18,11 +21,13 @@ export const SIZE = { w: 1280, h: 720 };
 /// Frames measured for each number of bots, so many at a time (a picture is
 /// only finished once somebody asks for a pixel of it), after so many steps
 /// for the new ones to find their way.
-const FRAMES = 90;
+const FRAMES = 60;
 const BATCH = 3;
 const WARM = 30;
-/// It is over once frames take this many times too long, or with so many bots.
+/// It is over once frames take this many times too long, or with so many bots;
+/// but there are so many steps to see at the least.
 const OVER = 2.5;
+const LEAST = 5;
 const MOST = 3000;
 /// The rest of the page gets a turn after so long (ms).
 const TURN = 45;
@@ -45,8 +50,16 @@ export function sumUp(bots, took) {
   return { bots, ms: mean(all), slow: mean(slowest), sim: mean(took.map((t) => t.sim)) };
 }
 
-/// More bots never take less time: evens out what says otherwise (each run of
-/// falling values becomes their mean).
+/// Without the bumps: each value the middle one of the five around it.
+export function evened(values) {
+  return values.map((_, i) => {
+    const k = Math.min(2, i, values.length - 1 - i);
+    return values.slice(i - k, i + k + 1).sort((a, b) => a - b)[k];
+  });
+}
+
+/// More bots never take less time: what still says otherwise is averaged (each
+/// run of falling values becomes their mean).
 export function rising(values) {
   const runs = [];
   for (const x of values) {
@@ -65,7 +78,7 @@ export function rising(values) {
 /// has gone.
 export function carries(levels, of, budget = BUDGET) {
   if (!levels.length) return 0;
-  const v = rising(levels.map((l) => l[of]));
+  const v = rising(evened(levels.map((l) => l[of])));
   const i = v.findIndex((ms) => ms > budget);
   if (i < 0) return (levels[v.length - 1].bots * budget) / v[v.length - 1];
   if (i === 0) return (levels[0].bots * budget) / v[0];
@@ -76,7 +89,7 @@ export function carries(levels, of, budget = BUDGET) {
 /// Frames a second with so many bots.
 export function fpsAt(levels, bots) {
   if (!levels.length) return 0;
-  const v = rising(levels.map((l) => l.ms));
+  const v = rising(evened(levels.map((l) => l.ms)));
   const i = levels.findIndex((l) => l.bots >= bots);
   if (i < 0) return (1000 * levels[levels.length - 1].bots) / Math.max(1e-6, v[v.length - 1] * bots);
   if (i === 0) return 1000 / v[0];
@@ -163,14 +176,17 @@ class Scene {
   }
 }
 
-/// Runs it on a canvas. `make(canvas, settings, size)` gives a Renderer,
-/// `room` a LocalConnection.bench; `clock` and `rest` (a turn for the page)
-/// are for the tests.
+/// Of the same frames, measured twice, the faster ones.
+export function faster(a, b) {
+  return a.map((t, i) => (b[i].ms < t.ms ? b[i] : t));
+}
+
+/// Runs it on a canvas. `room` makes a match (LocalConnection.bench); `clock`
+/// and `rest` (a turn for the page) are for the tests.
 export class Bench {
   constructor(room, renderer, { clock = () => performance.now(), rest = aTurn } = {}) {
     Object.assign(this, { room, renderer, clock, rest });
     this.stopped = false;
-    this.scene = new Scene(renderer);
     const gl = renderer.renderer.getContext();
     const pixel = new Uint8Array(4);
     this.finish = () => gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
@@ -180,60 +196,78 @@ export class Bench {
     this.stopped = true;
   }
 
-  /// `at(bots)`: these come now; `each(level)`: how they did. Returns the
+  /// `at(bots, round)`: these come now, in the first round or the second;
+  /// `each(levels, i)`: how they did (the i-th of all so far). Returns the
   /// levels, or null when it was stopped.
   async run({ at, each }) {
-    const { room, scene, clock } = this;
+    const levels = [];
+    const took = [];
+    const tooLong = () => levels.length >= LEAST && levels.slice(-2).every((l) => l.ms > BUDGET * OVER);
+    for (const round of [1, 2]) {
+      const match = await this.begin();
+      for (let i = 0, n = 0; round === 1 ? n <= MOST && !tooLong() : i < levels.length; i++, n = nextLevel(n)) {
+        at(n, round);
+        const now = await this.measure(match, n);
+        if (!now) return null;
+        took[i] = round === 1 ? now : faster(took[i], now);
+        levels[i] = sumUp(n, took[i]);
+        each(levels, i);
+      }
+      match.room.close();
+    }
+    return levels;
+  }
+
+  async begin() {
+    const room = await this.room();
+    const scene = new Scene(this.renderer);
     room.send({ t: 'join', name: 'bench', password: null, protocol: this.protocol, spectate: true });
     scene.take(room.step(DT));
     if (!scene.world) throw new Error('試合を始められません');
-    const levels = [];
+    return { room, scene };
+  }
+
+  /// What the frames take with so many bots: [{ ms, sim }], or null when it
+  /// was stopped.
+  async measure({ room, scene }, bots) {
+    const { clock } = this;
+    const step = () => {
+      scene.now += DT;
+      scene.take(room.step(DT));
+    };
+    room.crowd(bots);
+    await this.rest();
     let turn = clock();
     const pause = async () => {
       if (clock() - turn < TURN) return;
       await this.rest();
       turn = clock();
     };
-    const step = () => {
-      scene.now += DT;
-      scene.take(room.step(DT));
-    };
-    for (let n = 0; n <= MOST; n = nextLevel(n)) {
-      room.crowd(n);
-      at(n);
-      await this.rest();
-      turn = clock();
-      for (let i = 0; i < WARM; i++) {
-        step();
-        await pause();
-        if (this.stopped) return null;
-      }
-      // (What was put off meanwhile, such as the pictures of new names, is
-      // not counted.)
-      scene.draw();
-      this.finish();
-      const took = [];
-      for (let i = 0; i < FRAMES; i += BATCH) {
-        await pause();
-        if (this.stopped) return null;
-        const from = clock();
-        let sim = 0;
-        for (let k = 0; k < BATCH; k++) {
-          const t = clock();
-          step();
-          sim += clock() - t;
-          scene.draw();
-        }
-        this.finish();
-        took.push({ ms: (clock() - from) / BATCH, sim: sim / BATCH });
-      }
-      const level = sumUp(n, took);
-      levels.push(level);
-      each(level);
-      // (Twice in a row: once may be somebody else's doing.)
-      if (levels.length > 1 && levels.slice(-2).every((l) => l.ms > BUDGET * OVER)) break;
+    for (let i = 0; i < WARM; i++) {
+      step();
+      await pause();
+      if (this.stopped) return null;
     }
-    return levels;
+    // (What was put off meanwhile, such as the pictures of new names, is not
+    // counted.)
+    scene.draw();
+    this.finish();
+    const took = [];
+    for (let i = 0; i < FRAMES; i += BATCH) {
+      await pause();
+      if (this.stopped) return null;
+      const from = clock();
+      let sim = 0;
+      for (let k = 0; k < BATCH; k++) {
+        const t = clock();
+        step();
+        sim += clock() - t;
+        scene.draw();
+      }
+      this.finish();
+      took.push({ ms: (clock() - from) / BATCH, sim: sim / BATCH });
+    }
+    return took;
   }
 }
 
@@ -251,9 +285,8 @@ function aTurn() {
 /// All it takes: a match, and a canvas to draw it on.
 export async function prepare(canvas) {
   const [{ LocalConnection, PROTOCOL }, { Renderer }] = await Promise.all([import('./net.js'), import('./render.js')]);
-  const room = await LocalConnection.bench(SEED);
   const renderer = new Renderer(canvas, defaults, SIZE);
-  const bench = new Bench(room, renderer);
+  const bench = new Bench(() => LocalConnection.bench(SEED), renderer);
   bench.protocol = PROTOCOL;
   return bench;
 }

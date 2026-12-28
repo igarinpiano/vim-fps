@@ -23,6 +23,7 @@ const CLEAR: f32 = PLAYER_RADIUS + 0.05;
 /// takes well under this).
 pub const BUDGET: usize = 200_000;
 
+#[derive(Clone)]
 pub struct NavGrid {
     n: usize,
     half: f32,

@@ -2,9 +2,14 @@
 //! as a host does it, with more and more bots in it; and how many pictures for
 //! AI players it draws in a second. The same work everywhere: the match has a
 //! fixed seed and goes on by fixed steps, as fast as the machine can.
+//!
+//! Whatever else the machine does at the same time only ever makes it slower.
+//! So each stretch of the match is played twice, some seconds apart, and of
+//! each tick the faster time counts.
 
 use crate::ai::{field::Field, film, pilot::Pilot, world::World};
 use serde::Serialize;
+use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,7 +29,9 @@ const DT: f32 = 1.0 / TICK_RATE;
 const BUDGET: f64 = 1000.0 / TICK_RATE as f64;
 /// Ticks before measuring, for the new ones to find their way, and measured.
 const WARM: usize = 45;
-const TICKS: usize = 120;
+const TICKS: usize = 90;
+/// So long at the least until they are measured again.
+const APART: Duration = Duration::from_secs(5);
 /// It is over once ticks take this many times too long, or with so many bots.
 const OVER: f64 = 1.5;
 const MOST: u32 = 5000;
@@ -76,33 +83,40 @@ fn sum_up(bots: u32, mut took: Vec<f64>) -> Level {
     }
 }
 
-/// More bots never take less time: evens out what says otherwise (each run of
-/// falling values becomes their mean).
+/// Without the bumps: each value the middle one of the five around it.
+fn evened(v: &[f64]) -> Vec<f64> {
+    let around = |i: usize| {
+        let k = i.min(v.len() - 1 - i).min(2);
+        let mut five = v[i - k..=i + k].to_vec();
+        five.sort_by(f64::total_cmp);
+        five[k]
+    };
+    (0..v.len()).map(around).collect()
+}
+
+/// More bots never take less time: what still says otherwise is averaged (each
+/// run of falling values becomes their mean).
 fn rising(v: &[f64]) -> Vec<f64> {
     let mut runs: Vec<(f64, usize)> = Vec::new();
     for x in v {
         let mut run = (*x, 1);
-        while let Some(prev) = runs.last().copied()
-            && prev.0 > run.0
+        while let Some((x, n)) = runs.last().copied()
+            && x > run.0
         {
-            let n = prev.1 + run.1;
-            run = (
-                (prev.0 * prev.1 as f64 + run.0 * run.1 as f64) / n as f64,
-                n,
-            );
+            let all = n + run.1;
+            run = ((x * n as f64 + run.0 * run.1 as f64) / all as f64, all);
             runs.pop();
         }
         runs.push(run);
     }
-    runs.into_iter()
-        .flat_map(|(x, n)| std::iter::repeat_n(x, n))
-        .collect()
+    let long = |(x, n)| std::iter::repeat_n(x, n);
+    runs.into_iter().flat_map(long).collect()
 }
 
 /// With how many bots the time reaches the budget: between two levels in
 /// proportion, past the last one by the way it has gone.
 fn carries(levels: &[Level], of: impl Fn(&Level) -> f64) -> f64 {
-    let v = rising(&levels.iter().map(of).collect::<Vec<_>>());
+    let v = rising(&evened(&levels.iter().map(of).collect::<Vec<_>>()));
     let at = |i: usize| levels[i].bots as f64;
     let Some(i) = v.iter().position(|ms| *ms > BUDGET) else {
         return match v.last() {
@@ -126,6 +140,15 @@ fn score(bots: f64, smooth: f64, pictures: f64) -> u32 {
     (1000.0 * product.cbrt()).round() as u32
 }
 
+/// A stretch of the match that is to be measured once more: how it stood
+/// before, and what its ticks took.
+struct Once {
+    at: Instant,
+    bots: u32,
+    room: Room,
+    took: Vec<f64>,
+}
+
 /// The match with more and more bots, with one who watches it. What it has to
 /// say is written down as for a player at the other end of a connection.
 fn levels(mut each: impl FnMut(&Level)) -> Vec<Level> {
@@ -140,22 +163,42 @@ fn levels(mut each: impl FnMut(&Level)) -> Vec<Level> {
         }
         from.elapsed().as_secs_f64() * 1000.0
     };
+    let mut again = |mut o: Once| {
+        for t in &mut o.took {
+            *t = t.min(tick(&mut o.room));
+        }
+        let l = sum_up(o.bots, o.took);
+        each(&l);
+        l
+    };
     let mut out: Vec<Level> = Vec::new();
+    let mut waiting: VecDeque<Once> = VecDeque::new();
     let mut n = 10;
     while n <= MOST {
         room.crowd(n);
         for _ in 0..WARM {
             tick(&mut room);
         }
-        let l = sum_up(n, (0..TICKS).map(|_| tick(&mut room)).collect());
-        each(&l);
-        out.push(l);
-        // (Twice in a row: once may be somebody else's doing.)
+        let before = room.clone();
+        let took = (0..TICKS).map(|_| tick(&mut room)).collect();
+        waiting.push_back(Once {
+            at: Instant::now(),
+            bots: n,
+            room: before,
+            took,
+        });
+        while waiting.front().is_some_and(|o| o.at.elapsed() >= APART)
+            && let Some(o) = waiting.pop_front()
+        {
+            out.push(again(o));
+        }
+        // (Twice in a row: they may take less with a few more.)
         if out.len() > 1 && out[out.len() - 2..].iter().all(|l| l.ms > BUDGET * OVER) {
             break;
         }
         n = next(n);
     }
+    out.extend(waiting.into_iter().map(again));
     out
 }
 
@@ -309,9 +352,7 @@ pub fn run(args: &BenchArgs) -> i32 {
         "vim-fps ベンチマーク  v{} · {cpu} · {cores} コア · {os}",
         vimfps_core::VERSION
     ));
-    say(
-        "bot を増やしながら、同じ試合を全力で計算します (1 分ほど。ほかのアプリは閉じてください)。",
-    );
+    say("bot を増やしながら、同じ試合を全力で計算します (1〜2 分。ほかのアプリは閉じてください)。");
     say("試合は 1 秒に 60 回計算します。1 回が 16.7 ms (│ の線) を超えると、試合が遅れます。");
     if cfg!(debug_assertions) {
         say("注意: 開発用のビルドです。公開版よりずっと遅い結果になります。");
@@ -323,7 +364,7 @@ pub fn run(args: &BenchArgs) -> i32 {
     let levels = levels(|l| say(&row(l)));
     say("");
     say("AI に渡す画像を描いています…");
-    let pictures = pictures(3.0);
+    let pictures = (0..3).map(|_| pictures(1.5)).fold(0.0, f64::max);
     let bots = carries(&levels, |l| l.ms);
     let smooth = carries(&levels, |l| l.slow);
     let r = Report {
@@ -409,7 +450,7 @@ mod tests {
         // One level that was slow by chance does not end it.
         let mut odd = l.clone();
         odd[3].ms = 40.0;
-        assert!(carries(&odd, |l| l.ms) > 150.0);
+        assert!((carries(&odd, |l| l.ms) - 333.3).abs() < 0.5);
         // One that is never too slow: by the way it goes.
         let fast = line(|n| n / 100.0);
         assert!((carries(&fast, |l| l.ms) - 1666.7).abs() < 1.0);
@@ -424,6 +465,9 @@ mod tests {
         assert_eq!(rising(&[1.0, 2.0, 3.0]), [1.0, 2.0, 3.0]);
         assert_eq!(rising(&[1.0, 4.0, 2.0, 5.0]), [1.0, 3.0, 3.0, 5.0]);
         assert_eq!(rising(&[3.0, 2.0, 1.0]), [2.0, 2.0, 2.0]);
+        let bumps = [1.0, 2.0, 9.0, 4.0, 5.0, 1.0, 7.0];
+        assert_eq!(evened(&bumps), [1.0, 2.0, 4.0, 4.0, 5.0, 5.0, 7.0]);
+        assert_eq!(evened(&rising(&[])), [0.0; 0]);
     }
 
     #[test]
