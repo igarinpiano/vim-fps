@@ -6,14 +6,16 @@
 //! Quick Tunnels do not carry those.
 
 use super::tools;
-use super::{Answer, Hub};
+use super::{Answer, Caller, Hub};
+use crate::guard::Visitor;
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 pub const MODERN: &str = "2026-07-28";
@@ -341,7 +343,7 @@ fn plain(v: &str) -> Option<String> {
     String::from_utf8(unbase64(b)?).ok()
 }
 
-fn unbase64(s: &str) -> Option<Vec<u8>> {
+pub fn unbase64(s: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len() * 3 / 4);
     let (mut acc, mut bits) = (0u32, 0);
     for c in s.trim_end_matches('=').bytes() {
@@ -371,18 +373,20 @@ pub struct Door {
     pub hub: Arc<Hub>,
     /// The addresses people join at: pages from there may call, too.
     pub join: crate::server::Join,
+    /// `--tunnel`: who calls is in a header.
+    pub tunnel: bool,
 }
 
 struct Here {
     hub: Arc<Hub>,
-    password: Option<String>,
+    caller: Caller,
     /// The address it was called at: files of this host are found there.
     base: String,
 }
 
 impl Backend for Here {
     async fn call(&self, tool: String, args: Value) -> Answer {
-        let mut a = self.hub.call(&tool, args, self.password.clone()).await;
+        let mut a = self.hub.call(&tool, args, &self.caller).await;
         for (what, name) in a.links.drain(..) {
             a.text += &format!("\n{what}: {}/clip/{name}", self.base);
         }
@@ -465,6 +469,7 @@ fn answer(r: Reply, headers: HeaderMap) -> Response {
 
 pub async fn post(
     State(door): State<Door>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
     body: Bytes,
@@ -489,7 +494,10 @@ pub async fn post(
     };
     let here = Here {
         hub: door.hub.clone(),
-        password: query.get("pw").filter(|p| !p.is_empty()).cloned(),
+        caller: Caller {
+            who: Visitor::new(peer.ip(), &headers, door.tunnel),
+            password: query.get("pw").filter(|p| !p.is_empty()).cloned(),
+        },
         base: base(&headers),
     };
     answer(handle(&msg, Some(&head), &here).await, extra)

@@ -6,13 +6,10 @@
 //! from the terminal `vimfps host` runs in. Players have no way to start,
 //! end or change a match.
 
+use crate::guard::{Guesses, No, Visitor};
 use crate::shared::Catalog;
-use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
-use std::net::IpAddr;
-use std::sync::Mutex;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
 use vimfps_core::protocol::{AdminMsg, AdminState, BotOrder, MatchSettings, Phase};
 use vimfps_core::sim::{BOT_SKILL_NAMES, MAX_BOTS, MAX_TIME_LIMIT};
 use vimfps_core::{ClientId, Room};
@@ -97,7 +94,7 @@ pub fn new_key() -> String {
 }
 
 /// Compares in time that does not depend on where the strings differ.
-fn same(a: &str, b: &str) -> bool {
+pub fn same(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     if a.len() != b.len() {
         return false;
@@ -105,21 +102,17 @@ fn same(a: &str, b: &str) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// Wrong keys allowed from one address before it is shut out.
-const MAX_FAILS: u32 = 5;
-const LOCKOUT: Duration = Duration::from_secs(60);
-
-/// The admins, and the addresses that guessed wrong too often.
+/// The admins, and who has guessed at their keys.
 pub struct Gate {
     admins: Vec<Admin>,
-    fails: Mutex<HashMap<IpAddr, (u32, Instant)>>,
+    guesses: Guesses,
 }
 
 impl Gate {
     pub fn new(admins: Vec<Admin>) -> Gate {
         Gate {
             admins,
-            fails: Mutex::new(HashMap::new()),
+            guesses: Guesses::new(),
         }
     }
 
@@ -128,29 +121,19 @@ impl Gate {
     }
 
     /// The admin this key belongs to. Err: why not.
-    pub fn check(&self, ip: IpAddr, key: &str) -> Result<String, String> {
-        let now = Instant::now();
-        let mut fails = self.fails.lock().unwrap_or_else(|e| e.into_inner());
-        fails.retain(|_, (_, at)| now.duration_since(*at) < LOCKOUT);
-        if fails.get(&ip).is_some_and(|(n, _)| *n >= MAX_FAILS) {
-            return Err("鍵の間違いが続いたため、1 分間は入れません".into());
-        }
+    pub fn check(&self, who: Visitor, key: &str) -> Result<String, String> {
         // Every key is compared, so the time does not tell which matched.
-        let found = self
-            .admins
-            .iter()
-            .fold(None, |hit, a| if same(&a.key, key) { Some(a) } else { hit });
-        match found {
-            Some(a) => {
-                fails.remove(&ip);
-                Ok(a.name.clone())
-            }
-            None => {
-                let e = fails.entry(ip).or_insert((0, now));
-                e.0 += 1;
-                e.1 = now;
-                Err("管理者の鍵が違います".into())
-            }
+        let find = || {
+            self.admins
+                .iter()
+                .fold(None, |hit, a| if same(&a.key, key) { Some(a) } else { hit })
+        };
+        match self.guesses.look(who, find) {
+            Ok(a) => Ok(a.name.clone()),
+            Err(No::Wrong) => Err("管理者の鍵が違います".into()),
+            Err(No::Wait(secs)) => Err(format!(
+                "鍵の間違いが続いたため、あと {secs} 秒は入れません"
+            )),
         }
     }
 }
@@ -639,7 +622,6 @@ fn pad(s: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
     use vimfps_core::Config;
 
     #[test]
@@ -707,14 +689,18 @@ mod tests {
     #[test]
     fn wrong_keys_lock_out() {
         let gate = Gate::new(parse_admins(&["igarin:rightkey1".into()]).unwrap());
-        let ip = IpAddr::from(Ipv4Addr::new(10, 0, 0, 2));
-        let other = IpAddr::from(Ipv4Addr::new(10, 0, 0, 3));
-        assert_eq!(gate.check(ip, "rightkey1").unwrap(), "igarin");
-        for _ in 0..MAX_FAILS {
-            assert!(gate.check(ip, "wrongkey").is_err());
+        let from = |ip: &str| Visitor::new(ip.parse().unwrap(), &Default::default(), false);
+        let (one, other) = (from("10.0.0.2"), from("10.0.0.3"));
+        assert_eq!(gate.check(one, "rightkey1").unwrap(), "igarin");
+        for _ in 0..5 {
+            assert!(
+                gate.check(one, "wrongkey")
+                    .unwrap_err()
+                    .contains("違います")
+            );
         }
         // Even the right key is refused for a while.
-        assert!(gate.check(ip, "rightkey1").is_err());
+        assert!(gate.check(one, "rightkey1").unwrap_err().contains("秒は"));
         assert!(gate.check(other, "rightkey1").is_ok());
     }
 
