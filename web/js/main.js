@@ -2334,6 +2334,9 @@ function joinMsg(password, spectate = false) {
 let dialing = null;
 /// How long it has to pick up, and then to answer (ms).
 const DIAL_TIMEOUT = 15000;
+/// How often it is called again when it hangs up before its first word: too
+/// many came at the same moment.
+const REDIALS = 4;
 
 /// Gives up on the server being called. Returns whether there was one.
 function hangUp() {
@@ -2364,14 +2367,19 @@ function connect(input, spectate = false) {
     return;
   }
   hangUp();
+  balloon('接続中…', target.ws);
+  dial(target, password, spectate, REDIALS);
+}
+
+function dial(target, password, spectate, redials) {
   let conn;
   try {
     conn = new WsConnection(target.ws);
   } catch (e) {
+    dialing = null;
     connectFailed([String(e.message || e)]);
     return;
   }
-  balloon('接続中…', target.ws);
   const failed = (lines) => {
     if (!dialing || dialing.conn !== conn) return;
     hangUp();
@@ -2384,7 +2392,16 @@ function connect(input, spectate = false) {
     dialing.timer = wait();
     conn.send(joinMsg(password, spectate));
   };
-  conn.onclose = (reason) => failed([target.ws, reason]);
+  conn.onclose = (reason) => {
+    if (!dialing || dialing.conn !== conn) return;
+    if (!conn.opened || !redials) {
+      failed([target.ws, reason]);
+      return;
+    }
+    // (Each at a moment of its own.)
+    clearTimeout(dialing.timer);
+    dialing.timer = setTimeout(() => dial(target, password, spectate, redials - 1), 200 + Math.random() * 1300);
+  };
   // The server's first word is the welcome, or why not.
   conn.onmessage = (m) => {
     if (m.t === 'error') failed([m.text, '', '合言葉は URL の末尾に #pw=合言葉 を付けて開くか、:connect URL#pw=合言葉']);

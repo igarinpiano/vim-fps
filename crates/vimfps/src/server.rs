@@ -267,6 +267,8 @@ pub fn run(args: HostArgs) -> i32 {
     {
         crate::firewall::settle(state, &program);
     }
+    #[cfg(unix)]
+    more_files();
     let rt = match tokio::runtime::Runtime::new() {
         Ok(rt) => rt,
         Err(e) => {
@@ -275,6 +277,24 @@ pub fn run(args: HostArgs) -> i32 {
         }
     };
     rt.block_on(host(args))
+}
+
+/// Everybody connected is an open file, and a program may have only so many
+/// (often 256, until it asks for more): then nobody else gets in.
+#[cfg(unix)]
+fn more_files() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    /// macOS gives no more than this.
+    const WANTED: u64 = 10_240;
+    let now = getrlimit(Resource::Nofile);
+    let most = now.maximum.map_or(WANTED, |m| m.min(WANTED));
+    if now.current.is_some_and(|n| n < most) {
+        let more = Rlimit {
+            current: Some(most),
+            ..now
+        };
+        let _ = setrlimit(Resource::Nofile, more);
+    }
 }
 
 async fn host(args: HostArgs) -> i32 {
@@ -807,6 +827,8 @@ async fn ws_handler(
 /// else needs its place.
 async fn first_word(socket: &mut WebSocket, mut waiting: Waiting) -> Option<Utf8Bytes> {
     tokio::select! {
+        // (What has been said counts, even if it is time to go.)
+        biased;
         said = socket.recv() => match said {
             Some(Ok(Message::Text(text))) => Some(text),
             _ => None,
