@@ -10,7 +10,7 @@ import { applyRc, buildRc, parseRc, CUSTOM_DEFAULTS } from '../../web/js/rc.js';
 import { EVENT_SOUNDS } from '../../web/js/audio.js';
 import { TEXTURE_SLOTS } from '../../web/js/textures.js';
 import { PAINTER_NAMES, paint } from '../../web/js/worldart.js';
-import { PLAIN, LABELS, CROWNS, trunkTop } from '../../web/js/render.js';
+import { PLAIN, LABELS, CROWNS, trunkTop, DRAWN, drawnWhen } from '../../web/js/render.js';
 import { MODES as POST_MODES } from '../../web/js/post.js';
 import { MAP_COLORS, mapColors, mapLegend } from '../../web/js/mapview.js';
 import { KINDS as HUD_KINDS } from '../../web/js/themehud.js';
@@ -424,4 +424,32 @@ test('trees: a trunk ends inside its crown', () => {
       }
     }
   }
+});
+
+test('what is see-through is drawn in its place among the ring\'s wall', () => {
+  const ring = { x: 100, z: -50, r: 40 };
+  const at = (x, y = 5, z = 0) => ({ x: ring.x + x, y, z: ring.z + z });
+  const when = (eye, there) => drawnWhen(ring, eye, there);
+  const { behind, far, inside, near, before } = DRAWN;
+  assert.ok(behind < far && far < inside && inside < near && near < before);
+  // From inside the circle the wall is behind who is in it, and in front of
+  // who is out of it.
+  assert.equal(when(at(-20), at(-10)), before);
+  assert.equal(when(at(-20), at(39)), before);
+  assert.equal(when(at(-20), at(41)), behind);
+  assert.equal(when(at(0), at(0, 5, 90)), behind);
+  // From outside: between the halves, behind both, this side of both.
+  assert.equal(when(at(-60), at(0)), inside);
+  assert.equal(when(at(-60), at(60)), behind);
+  assert.equal(when(at(-60), at(-45)), before);
+  assert.equal(when(at(-60), at(-90)), before);
+  // Past it, where no wall is on the way.
+  assert.equal(when(at(-60, 5, 50), at(60, 5, 50)), before);
+  // Over the wall, from high up: in through the open top, and out below it.
+  assert.equal(when(at(-60, 300), at(30)), before);
+  assert.equal(when(at(-60, 300), at(45)), behind);
+  assert.equal(when(at(0, 300), at(0)), before);
+  // No ring; and the eye itself.
+  assert.equal(drawnWhen(null, at(-60), at(60)), before);
+  assert.equal(when(at(0), at(0)), before);
 });

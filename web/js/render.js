@@ -82,6 +82,35 @@ const IN_HANDS = 0.45;
 /// they are drawn last, as they are, so that they can be read.
 const LABEL_LAYER = 1;
 
+/// The ring's wall: how high its middle is, and how tall it is: from below
+/// the ground to far over everyone's head.
+const WALL = { middle: 30, height: 160 };
+
+/// What is see-through is drawn from the back to the front, with the two
+/// halves of the ring's wall in their places among it: what is behind the
+/// far half first, and what is in front of all of it last. (None of it goes
+/// into the depth buffer: a name plate would leave a hole in the wall as
+/// large as its box, the clear part too.)
+export const DRAWN = { behind: 1, far: 2, inside: 3, near: 4, before: 5 };
+
+/// When a see-through thing at `at` is drawn (DRAWN), seen from `eye`.
+/// ring: {x, z, r}, or null.
+export function drawnWhen(ring, eye, at) {
+  if (!ring) return DRAWN.before;
+  const [dx, dz] = [at.x - eye.x, at.z - eye.z];
+  const [ex, ez] = [eye.x - ring.x, eye.z - ring.z];
+  const a = dx * dx + dz * dz;
+  const b = ex * dx + ez * dz;
+  const d = b * b - a * (ex * ex + ez * ez - ring.r * ring.r);
+  if (a < 1e-9 || d <= 0) return DRAWN.before;
+  // Whether the way there goes through the wall at t (0: the eye, 1: there),
+  // and not over it.
+  const through = (t) => t > 0 && t < 1 && Math.abs(eye.y + (at.y - eye.y) * t - WALL.middle) < WALL.height / 2;
+  const half = Math.sqrt(d);
+  if (through((half - b) / a)) return DRAWN.behind;
+  return through((-half - b) / a) ? DRAWN.inside : DRAWN.before;
+}
+
 /// Surfaces a user texture can go on (textures.js): the solids by kind,
 /// the ground, tree crowns, tanks. (`sky` is the scene's background.)
 const TILED = ['ground', 'wall', 'roof', 'rock', 'cover', 'crate', 'trunk', 'fence'];
@@ -207,12 +236,12 @@ function playerColor(id) {
   return new THREE.Color().setHSL(hues[id % hues.length], 0.65, 0.5);
 }
 
-/// A label's material. Over a processed picture the canvas has no depth of
-/// the world to go by: the label looks it up in the small picture's. `over`:
-/// in front of everything.
+/// A label's material: see-through (DRAWN). Over a processed picture the
+/// canvas has no depth of the world to go by: the label looks it up in the
+/// small picture's. `over`: in front of everything.
 const behind = { depth: { value: null }, box: { value: new THREE.Vector4() }, on: { value: 0 } };
 function labelMaterial(tex, over = false) {
-  const mat = new THREE.SpriteMaterial({ map: tex, depthTest: !over, transparent: true, fog: false });
+  const mat = new THREE.SpriteMaterial({ map: tex, depthTest: !over, depthWrite: false, transparent: true, fog: false });
   if (over) return mat;
   mat.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, { behindDepth: behind.depth, behindBox: behind.box, behindOn: behind.on });
@@ -513,14 +542,28 @@ export class Renderer {
     this.mats.leaves = new THREE.MeshLambertMaterial();
     this.mats.tank = new THREE.MeshLambertMaterial();
     for (const mat of Object.values(this.mats)) shared(mat);
-    // The ring: a wall of light around the circle.
-    this.ring = new THREE.Mesh(
-      new THREE.CylinderGeometry(1, 1, 1, 128, 1, true),
-      new THREE.MeshBasicMaterial({ transparent: true, side: THREE.DoubleSide, depthWrite: false, fog: false }),
-    );
+    // The ring: a wall of light around the circle, in two halves (DRAWN):
+    // the far one shows its inside, the near one (seen from outside the
+    // circle) its outside.
+    this.ring = new THREE.Group();
+    this.circle = null;
+    const wall = new THREE.CylinderGeometry(1, 1, 1, 128, 1, true);
+    for (const [side, order] of [[THREE.BackSide, DRAWN.far], [THREE.FrontSide, DRAWN.near]]) {
+      const half = new THREE.Mesh(wall, new THREE.MeshBasicMaterial({ transparent: true, side, depthWrite: false, fog: false }));
+      half.renderOrder = order;
+      this.ring.add(half);
+    }
     this.ring.visible = false;
-    this.ring.renderOrder = 5;
     this.scene.add(this.ring);
+    // The see-through things whose place among it changes. (Looked at for
+    // every view that is drawn, the small one and each side of a wide one.)
+    this.seeThrough = new Set();
+    const eye = new THREE.Vector3();
+    const at = new THREE.Vector3();
+    this.scene.onBeforeRender = (r, scene, camera) => {
+      eye.setFromMatrixPosition(camera.matrixWorld);
+      for (const o of this.seeThrough) o.renderOrder = drawnWhen(this.circle, eye, at.setFromMatrixPosition(o.matrixWorld));
+    };
     this.buildViewmodel();
     this.setLook(null);
     this.resize();
@@ -570,8 +613,10 @@ export class Renderer {
     this.sun.color.setHex(look.sun[0]);
     this.sun.intensity = look.sun[1];
     this.sun.position.set(look.sun[2], look.sun[3], look.sun[4]);
-    this.ring.material.color.setHex(look.ring);
-    this.ring.material.opacity = look.ringOpacity;
+    for (const { material } of this.ring.children) {
+      material.color.setHex(look.ring);
+      material.opacity = look.ringOpacity;
+    }
     this.mats.leaves.side = look.crown === 'palm' ? THREE.DoubleSide : THREE.FrontSide;
     for (const slot of [...Object.keys(this.mats), 'sky']) this.applyTexture(slot);
     if (this.post) this.post.dispose();
@@ -588,12 +633,16 @@ export class Renderer {
   /// Takes an object off the scene for good.
   drop(obj) {
     this.scene.remove(obj);
+    obj.traverse((o) => this.seeThrough.delete(o));
     free(obj);
   }
 
   /// Takes the field away.
   dropField() {
-    for (const o of this.mapGroup.children) free(o);
+    for (const o of this.mapGroup.children) {
+      this.seeThrough.delete(o);
+      free(o);
+    }
     this.mapGroup.clear();
     this.tinted = [];
   }
@@ -611,7 +660,7 @@ export class Renderer {
     this.grenades.clear();
     for (const t of this.tanks.values()) this.drop(t.group);
     this.tanks.clear();
-    this.ring.visible = false;
+    this.setRing(null);
     for (const e of this.effects) this.drop(e.obj);
     this.effects = [];
   }
@@ -722,6 +771,7 @@ export class Renderer {
       const s = labelSprite(l.text, look.labels, { paper: look.labels.edge ? look.labels.paper : 'rgba(20,40,120,0.8)', scale: 2.2 });
       s.position.set(l.pos.x, this.ground.height(l.pos.x, l.pos.z) + l.pos.y, l.pos.z);
       this.mapGroup.add(s);
+      this.seeThrough.add(s);
     }
     const leaves = this.mats.leaves;
     const crown = (CROWNS[look.crown] || CROWNS.cone)();
@@ -874,15 +924,17 @@ export class Renderer {
     const plate = makePlate();
     plate.position.y = 3.5;
     group.add(hull, turret, plate);
+    this.seeThrough.add(plate);
     return { group, hull, turret, body: turretBody, gun, plate };
   }
 
   /// The ring's wall: {x, z, r}, or null for none.
   setRing(ring) {
+    this.circle = ring || null;
     this.ring.visible = !!ring;
     if (!ring) return;
-    this.ring.position.set(ring.x, 30, ring.z);
-    this.ring.scale.set(ring.r, 160, ring.r);
+    this.ring.position.set(ring.x, WALL.middle, ring.z);
+    this.ring.scale.set(ring.r, WALL.height, ring.r);
   }
 
   /// A tank shell: a glowing ball flying its arc until it reaches `to`.
@@ -955,7 +1007,9 @@ export class Renderer {
       // Holo frame: two posts and a hood around a window.
       g.add(B(0.006, 0.05, 0.05, black, -0.026, 0.075, -0.05), B(0.006, 0.05, 0.05, black, 0.026, 0.075, -0.05));
       g.add(B(0.058, 0.006, 0.05, black, 0, 0.1, -0.05), B(0.058, 0.012, 0.07, black, 0, 0.048, -0.05));
-      g.add(B(0.046, 0.04, 0.002, glass, 0, 0.075, -0.05));
+      const pane = B(0.046, 0.04, 0.002, glass, 0, 0.075, -0.05);
+      pane.renderOrder = DRAWN.before;
+      g.add(pane);
       models.ar = { group: g, sight: 0.075, ads: 'holo' };
     }
     // SMG: short, ring sight and a front post.
@@ -1087,6 +1141,7 @@ export class Renderer {
     const label = makePlate();
     label.position.y = 2.15;
     group.add(label);
+    this.seeThrough.add(label);
     const marker = makeMarker();
     marker.position.y = 3.0;
     marker.visible = false;
@@ -1190,6 +1245,7 @@ export class Renderer {
       const label = labelSprite(text, this.look.labels, { scale: 0.9 });
       label.position.y = 0.85;
       g.add(label);
+      this.seeThrough.add(label);
       g.position.set(pk.x, this.ground ? this.ground.height(pk.x, pk.z) : 0, pk.z);
       this.scene.add(g);
       this.pickups.set(pk.id, g);
@@ -1253,9 +1309,10 @@ export class Renderer {
   explosion(pos) {
     const m = new THREE.Mesh(
       new THREE.SphereGeometry(1, 16, 10),
-      new THREE.MeshBasicMaterial({ color: this.look.explosion, transparent: true, opacity: 0.8 }),
+      new THREE.MeshBasicMaterial({ color: this.look.explosion, transparent: true, opacity: 0.8, depthWrite: false }),
     );
     m.position.set(pos.x, pos.y + 0.5, pos.z);
+    this.seeThrough.add(m);
     const anim = this.s.get('uianim');
     m.scale.setScalar(anim ? 0.5 : 4);
     this.scene.add(m);

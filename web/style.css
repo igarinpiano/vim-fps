@@ -377,8 +377,12 @@ body.dead #balloons:not(:has(.balloon:not(.kill))) { visibility: hidden; }
   box-shadow: 0 0 0 1px #0a246a, 0 2px 10px rgba(0,0,0,0.5); }
 #pip-name { position: absolute; left: 0; top: 0; max-width: 100%; box-sizing: border-box; padding: 2px 8px; font-size: 12px; color: #fff;
   background: linear-gradient(180deg, #2b71e0, #0a3fb8); border-radius: 0 0 4px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#netstat { position: absolute; right: 12px; top: calc(var(--bar-top) + 44px); z-index: 4; margin: 0; padding: 4px 8px; font: 11px/1.4 var(--mono);
-  color: #fff; background: rgba(0,0,0,0.55); border-radius: 4px; pointer-events: none; white-space: pre-wrap; max-width: calc(100vw - var(--bar-left) - 24px); }
+/* In front of the notices and the boxes along the top (which it is placed
+   below: main.js, layoutHud), and dark enough to be read over them. */
+#netstat { position: absolute; right: 12px; top: calc(var(--bar-top) + 44px); z-index: 31; margin: 0; padding: 4px 8px; font: 11px/1.4 var(--mono);
+  color: #fff; background: rgba(0,0,0,0.85); border-radius: 4px; pointer-events: none; white-space: pre-wrap; max-width: calc(100vw - var(--bar-left) - 24px); }
+/* (But not in front of a window opened over the game.) */
+body:has(.window:not(.hidden, .small, #lobbywin)) #netstat { z-index: 4; }
 @media (max-width: 640px) { #netstat { top: calc(var(--bar-top) + 128px); font-size: 10px; } }
 @media (max-width: 640px) { #followcard { width: min(260px, calc(100vw - 24px)); } }
 #followcard .row { flex-wrap: wrap; }
