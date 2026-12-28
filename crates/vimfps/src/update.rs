@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const REPO: &str = "igarinpiano/vim-fps";
@@ -252,22 +253,25 @@ fn bundles(data: &[u8]) -> Vec<Value> {
 }
 
 /// A program of our own in the folder for temporary files, where others may
-/// write, too: under a name that cannot be guessed, new for certain (nothing
-/// laid there beforehand is followed or written to), and nobody else's to
-/// change.
-fn own_file(program: &[u8]) -> std::io::Result<std::path::PathBuf> {
+/// write, too: under a name that cannot be guessed.
+fn own_file(program: &[u8]) -> std::io::Result<PathBuf> {
     let name = format!("vimfps-update-{}", crate::admin::new_key());
     let path = std::env::temp_dir().join(name);
+    new_file(&path, program)?;
+    Ok(path)
+}
+
+/// A file that was not there before (nothing laid there beforehand is followed
+/// or written to), and that nobody else may change.
+fn new_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let mut how = std::fs::OpenOptions::new();
     how.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut how, 0o700);
-    let mut f = how.open(&path)?;
-    if let Err(e) = f.write_all(program) {
-        let _ = std::fs::remove_file(&path);
-        return Err(e);
-    }
-    Ok(path)
+    let mut f = how.open(path)?;
+    f.write_all(data).inspect_err(|_| {
+        let _ = std::fs::remove_file(path);
+    })
 }
 
 pub fn confirm(prompt: &str) -> bool {
@@ -351,7 +355,21 @@ mod tests {
             let mode = std::fs::metadata(&a).unwrap().permissions().mode();
             assert_eq!(mode & 0o077, 0, "{mode:o}");
         }
-        for f in [a, b] {
+        // What is there already is left alone; so is what a link leads to.
+        let mut taken = vec![a.clone()];
+        #[cfg(unix)]
+        {
+            let link = a.with_extension("link");
+            std::os::unix::fs::symlink(&b, &link).unwrap();
+            taken.push(link);
+        }
+        for path in &taken {
+            let e = new_file(path, b"three").unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+        }
+        assert_eq!(std::fs::read(&a).unwrap(), b"one");
+        assert_eq!(std::fs::read(&b).unwrap(), b"two");
+        for f in taken.into_iter().chain([b]) {
             std::fs::remove_file(f).unwrap();
         }
     }

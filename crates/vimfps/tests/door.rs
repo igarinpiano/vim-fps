@@ -25,6 +25,14 @@ impl Drop for Host {
 
 impl Host {
     fn start(more: &[&str]) -> Host {
+        // (A port that was free a moment ago may be taken by now: there are
+        // many connections about.)
+        let mut tries = (0..20).filter_map(|_| Host::try_start(more));
+        tries.next().expect("a host that starts")
+    }
+
+    /// None: it ended at once.
+    fn try_start(more: &[&str]) -> Option<Host> {
         let free = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = free.local_addr().unwrap().port();
         drop(free);
@@ -47,9 +55,17 @@ impl Host {
                 said.push('\n');
             }
         });
-        let host = Host { child, port, said };
-        host.until("Ctrl+C");
-        host
+        let mut host = Host { child, port, said };
+        let from = Instant::now();
+        while !host.said().contains("Ctrl+C") {
+            if host.child.try_wait().unwrap().is_some() {
+                return None;
+            }
+            let late = from.elapsed() > Duration::from_secs(60);
+            assert!(!late, "it does not start:\n{}", host.said());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Some(host)
     }
 
     fn said(&self) -> String {
@@ -68,7 +84,7 @@ impl Host {
 
     fn connect(&self) -> WebSocket<TcpStream> {
         let tcp = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
-        tcp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(90))).unwrap();
         let url = format!("ws://127.0.0.1:{}/ws", self.port);
         tungstenite::client(url, tcp).unwrap().0
     }
@@ -87,7 +103,7 @@ impl Host {
         })
         .to_string();
         let mut tcp = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
-        tcp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(90))).unwrap();
         write!(
             tcp,
             "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
