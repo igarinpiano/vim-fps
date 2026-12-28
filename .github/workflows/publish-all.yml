@@ -120,10 +120,17 @@ jobs:
         with:
           subject-path: release/*
       - name: Put the attestation next to the files
+        # (`vimfps update` asks GitHub for it when it is not there: no reason
+        # to stop.)
         env:
           BUNDLE: ${{ steps.attest.outputs.bundle-path }}
           VERSION: ${{ needs.check-version.outputs.version }}
-        run: cp "$BUNDLE" "release/$BIN-$VERSION.sigstore.json"
+        run: |
+          if [ -s "$BUNDLE" ]; then
+            cp "$BUNDLE" "release/$BIN-$VERSION.sigstore.json"
+          else
+            echo "::warning::no attestation to put next to the files"
+          fi
       - name: Create the GitHub Release (or update its assets)
         env:
           GH_TOKEN: ${{ github.token }}
