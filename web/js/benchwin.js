@@ -2,7 +2,7 @@
 // the graph. Keys: h / l along the graph, t the numbers, y copies the result,
 // r once more, Esc closes (or stops it).
 
-import { graph, machine, prepare, report, result, rough, table, told } from './bench.js';
+import { graph, layout, machine, prepare, report, result, rough, table, told } from './bench.js';
 import { VERSION } from './version.js';
 
 const HINT = {
@@ -53,6 +53,7 @@ export class BenchWindow {
       this.bench = bench;
       this.on = machine(bench.renderer.renderer.getContext());
       this.$('on').textContent = this.on;
+      this.draw();
       const levels = await bench.run({
         at: (n) => {
           this.$('bots').textContent = `bot ${n} 体`;
@@ -110,34 +111,39 @@ export class BenchWindow {
     this.$('hint').textContent = HINT[name];
   }
 
+  /// How high the graph may be: what the rest of the window leaves of it.
+  room() {
+    const win = document.getElementById('benchwin');
+    const body = win.querySelector('.body');
+    const rest = win.offsetHeight - body.clientHeight + body.scrollHeight - this.$('graph').offsetHeight;
+    return parseFloat(getComputedStyle(win).maxHeight) - rest;
+  }
+
   draw() {
     const box = this.$('graph');
     if (!box.clientWidth) return;
+    // (The words first: they may take room.)
+    const l = this.at == null ? null : this.levels[this.at];
+    this.$('read').textContent = l ? told(l) : '';
     box.classList.toggle('rows', this.asTable);
     if (this.asTable) {
       box.replaceChildren(this.rows(table(this.levels)));
     } else {
-      const w = Math.max(300, box.clientWidth);
-      box.innerHTML = graph(this.levels, { w, h: Math.round(Math.min(300, Math.max(190, w * 0.42), Math.max(120, window.innerHeight * 0.42))), at: this.at, end: this.end });
+      const w = Math.max(280, box.clientWidth);
+      const h = Math.floor(Math.max(88, Math.min(300, Math.max(190, w * 0.42), this.room())));
+      box.innerHTML = graph(this.levels, { w, h, at: this.at, end: this.end });
     }
-    const l = this.at == null ? null : this.levels[this.at];
-    this.$('read').textContent = l ? told(l) : '';
   }
 
   touch(e) {
     if (!this.end || this.asTable) return;
     const box = this.$('graph').getBoundingClientRect();
-    const near = (l) => Math.abs(this.x(l) - (e.clientX - box.left));
+    const { x } = layout(this.levels, box.width, box.height);
+    const near = (l) => Math.abs(x(l.bots) - (e.clientX - box.left));
     let best = 0;
     for (const [i, l] of this.levels.entries()) if (near(l) < near(this.levels[best])) best = i;
     this.at = best;
     this.draw();
-  }
-
-  /// Where a level is across the graph (px).
-  x(l) {
-    const most = Math.max(20, this.levels[this.levels.length - 1].bots);
-    return 44 + ((this.$('graph').clientWidth - 106) * l.bots) / most;
   }
 
   move(n) {

@@ -94,11 +94,17 @@ test('bench: the graph', () => {
   const g = layout(l, 700, 300);
   // Twice as many frames, the same way up.
   near(g.y(30) - g.y(60), g.y(60) - g.y(120), 0.01);
-  assert.ok(g.up.includes(60) && g.x(l.at(-1).bots) <= 700 - 60);
+  assert.ok(g.up.includes(60) && g.x(l.at(-1).bots) <= 700 - 50);
   const end = result(l);
   const svg = graph(l, { w: 700, h: 300, at: 3, end });
   assert.ok(svg.includes('60 fps') && svg.includes(`${Math.floor(end.bots)} 体`) && svg.includes('class="cursor"'));
   assert.ok(!/NaN|Infinity|undefined/.test(svg));
+  // The names stand clear of each other, wherever the lines end.
+  for (const slow of [16.7, 20, 60, 2000]) {
+    const s = graph([...l, { bots: 400, ms: 15, slow, sim: 1 }], { w: 700, h: 200 });
+    const y = (name) => Number(s.match(new RegExp(`y="([\\d.]+)"[^>]*>${name}<`))[1]);
+    assert.ok(y('遅い時') - y('平均') >= 14 && y('遅い時') <= 200 - 30, `${slow}: ${y('平均')} ${y('遅い時')}`);
+  }
   for (const few of [[], l.slice(0, 1), levels((n) => 200 + n, undefined, 11)]) assert.ok(!/NaN|Infinity|undefined/.test(graph(few, { end: result(few) })));
   assert.equal(table(l).length, l.length + 1);
   assert.match(told(l[2]), /^bot 10 体: 平均 250 fps/);
@@ -109,6 +115,11 @@ test('bench: what it ran on', () => {
   assert.equal(chip('ANGLE (Apple, ANGLE Metal Renderer: Apple M2, Unspecified Version)'), 'Apple M2');
   assert.equal(chip('ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 (0x00002504) Direct3D11 vs_5_0 ps_5_0, D3D11)'), 'NVIDIA GeForce RTX 3060');
   assert.equal(chip('Apple GPU'), 'Apple GPU');
+  assert.equal(chip('ANGLE (Apple, ANGLE Metal Renderer: Apple M1), or similar'), 'Apple Silicon');
+  assert.equal(chip('ANGLE (Intel Inc., ANGLE Metal Renderer: Intel(R) HD Graphics 400), or similar'), 'Intel');
+  assert.equal(chip('Apple, or similar'), 'Apple GPU');
+  assert.equal(chip('GeForce GTX 980, or similar'), 'NVIDIA');
+  assert.equal(chip(''), '');
   const gl = { RENDERER: 1, getExtension: () => null, getParameter: () => 'Apple GPU' };
   const ua = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/19.1 Safari/605.1.15';
   assert.equal(machine(gl, { userAgent: ua, hardwareConcurrency: 8 }), 'Safari 19 · Apple GPU · 8 コア');

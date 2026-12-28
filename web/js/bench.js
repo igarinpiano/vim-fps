@@ -284,6 +284,12 @@ export function machine(gl, nav = navigator) {
 /// Apple M2.
 export function chip(name) {
   const s = String(name || '');
+  // Firefox keeps it to itself: every chip of Apple's is an "Apple M1, or
+  // similar" there, an M4 too. Then only of what kind it is.
+  if (/, or similar$/.test(s)) {
+    const kinds = [[/Apple M\d/, 'Apple Silicon'], [/Intel/, 'Intel'], [/NVIDIA|GeForce/, 'NVIDIA'], [/AMD|Radeon/, 'AMD'], [/Apple/, 'Apple GPU']];
+    return (kinds.find(([re]) => re.test(s)) || [])[1] || '';
+  }
   const m = s.match(/^ANGLE \((.*)\)$/);
   if (!m) return s;
   const part = m[1].split(', ')[1] || m[1];
@@ -297,7 +303,7 @@ export function chip(name) {
 // ---------------------------------------------------------------- the graph
 
 const LINES = [7.5, 15, 30, 60, 120, 240, 480, 960, 1920];
-const M = { left: 44, right: 62, top: 14, bottom: 34 };
+const M = { left: 54, right: 52, top: 14, bottom: 34 };
 
 /// Where things are in a graph of w by h: frames a second (each line is twice
 /// the one below) over the number of bots.
@@ -327,23 +333,27 @@ export function graph(levels, { w = 640, h = 300, at = null, end = null } = {}) 
   const [l, r, b] = [M.left, w - M.right, h - M.bottom];
   const text = (x, y, s, cls = '', anchor = 'start') => `<text x="${f1(x)}" y="${f1(y)}" class="${cls}" text-anchor="${anchor}">${s}</text>`;
   let out = '';
+  // (Low as it is, only every other line has its number.)
+  const tight = g.y(30) - g.y(60) < 14;
   for (const v of g.up) {
     if (v !== 60) out += `<path class="grid" d="M${l} ${f1(g.y(v))}H${r}"/>`;
-    if (Number.isInteger(v)) out += text(l - 8, g.y(v) + 4, v, 'tick', 'end');
+    // (What matters is where it comes under 60.)
+    if (v === 60) out += `<path class="limit" d="M${l} ${f1(g.y(v))}H${r}"/>${text(l - 8, g.y(v) + 4, '60 fps', 'name', 'end')}`;
+    else if (Number.isInteger(v) && !(tight && Math.log2(v / 60) % 2)) out += text(l - 8, g.y(v) + 4, v, 'tick', 'end');
   }
   for (const n of g.across) out += text(g.x(n), b + 16, n, 'tick', 'middle');
   out += text((l + r) / 2, h - 2, 'bot の数', 'tick', 'middle');
-  // What matters is where it comes under this one.
-  out += `<path class="limit" d="M${l} ${f1(g.y(60))}H${r}"/>${text(r + 6, g.y(60) + 4, '60 fps', 'name')}`;
   if (levels.length) {
     const line = (of) => levels.map((v) => `${f1(g.x(v.bots))} ${f1(g.y(1000 / v[of]))}`);
     const [mid, slow] = [line('ms'), line('slow')];
     out += `<path class="band" d="M${mid.join('L')}L${[...slow].reverse().join('L')}Z"/>`;
     out += `<path class="slow" d="M${slow.join('L')}"/><path class="line" d="M${mid.join('L')}"/>`;
     const last = levels[levels.length - 1];
-    const [ym, ys] = [g.y(1000 / last.ms), g.y(1000 / last.slow)];
-    const apart = Math.max(ys, ym + 14);
-    out += text(g.x(last.bots) + 6, ym + 2, '平均', 'name') + text(g.x(last.bots) + 6, apart + 4, '遅い時', 'name');
+    // Their names beside them: one under the other, and over the numbers
+    // along the bottom.
+    const ys = Math.min(b, Math.max(g.y(1000 / last.slow), g.y(1000 / last.ms) + 15));
+    const ym = Math.min(g.y(1000 / last.ms), ys - 15);
+    out += text(g.x(last.bots) + 6, ym + 3, '平均', 'name') + text(g.x(last.bots) + 6, ys + 3, '遅い時', 'name');
   }
   const cur = at == null ? null : levels[at];
   if (cur) {
