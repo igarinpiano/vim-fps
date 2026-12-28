@@ -4,14 +4,16 @@
 //! AI players' tools at `/mcp` (ai/), and runs one `Room` in a task at 60 Hz.
 //! Lines typed into the terminal are admin commands (`help`).
 
+use crate::guard::{Guard, No, Visitor, Waiting};
 use crate::shared::Catalog;
 use axum::Router;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use std::collections::HashMap;
+use std::io::BufRead;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -182,7 +184,9 @@ pub enum Event {
         /// Played by an AI (ai/), which everyone is told.
         ai: bool,
         tx: mpsc::Sender<Arc<str>>,
-        reply: oneshot::Sender<Result<ClientId, String>>,
+        /// Who they are now, and what they are called: names are cleaned, and
+        /// no two are alike.
+        reply: oneshot::Sender<Result<(ClientId, String), String>>,
     },
     Msg(ClientId, ClientMsg),
     Leave(ClientId),
@@ -211,6 +215,7 @@ struct AppState {
     /// edits show on the next reload).
     skin: Option<Arc<std::path::PathBuf>>,
     gate: Arc<crate::admin::Gate>,
+    guard: Arc<Guard>,
     /// Serves the admin page's connection (the players' port does unless
     /// --admin-port is given).
     admin: bool,
@@ -371,6 +376,7 @@ async fn host(args: HostArgs) -> i32 {
     };
     crate::webclient::spawn_refresh(args.web.clone(), web.clone());
     let gate = Arc::new(crate::admin::Gate::new(admins));
+    let guard = Arc::new(Guard::new(cfg.password.clone()));
     let status: Status = Arc::new(std::sync::RwLock::new(Arc::from("{}")));
     let state = AppState {
         web: web.clone(),
@@ -379,6 +385,7 @@ async fn host(args: HostArgs) -> i32 {
         tunnel: args.tunnel,
         skin: skin.as_ref().map(|(root, _)| Arc::new(root.clone())),
         gate: gate.clone(),
+        guard: guard.clone(),
         admin: admin_listener.is_none(),
         admin_root: false,
         status: status.clone(),
@@ -400,8 +407,9 @@ async fn host(args: HostArgs) -> i32 {
         ai.clone(),
     ));
     let door = crate::ai::mcp::Door {
-        hub: Arc::new(crate::ai::Hub::new(ev_tx.clone(), ai)),
+        hub: Arc::new(crate::ai::Hub::new(ev_tx.clone(), ai, guard)),
         join: join.clone(),
+        tunnel: args.tunnel,
     };
     let mcp = Router::new()
         .route(
@@ -621,17 +629,9 @@ fn spawn_terminal(events: mpsc::Sender<Event>, urls: Vec<String>) {
     let _ = std::thread::Builder::new()
         .name("terminal".into())
         .spawn(move || {
-            let stdin = std::io::stdin();
-            let mut line = String::new();
-            loop {
-                line.clear();
-                match stdin.read_line(&mut line) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        if tx.blocking_send(line.trim().to_string()).is_err() {
-                            break;
-                        }
-                    }
+            while let Some(line) = read_line() {
+                if tx.blocking_send(line.trim().to_string()).is_err() {
+                    break;
                 }
             }
         });
@@ -657,6 +657,16 @@ fn spawn_terminal(events: mpsc::Sender<Event>, urls: Vec<String>) {
             }
         }
     });
+}
+
+/// The next line of standard input; None: there are no more. (One that is not
+/// UTF-8 is a line, too, and not the end.)
+pub fn read_line() -> Option<String> {
+    let mut line = Vec::new();
+    match std::io::stdin().lock().read_until(b'\n', &mut line) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(String::from_utf8_lossy(&line).into_owned()),
+    }
 }
 
 pub fn url_encode(s: &str) -> String {
@@ -786,24 +796,23 @@ async fn ws_handler(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    let ip = real_ip(&st, peer, &headers);
+    let who = Visitor::new(peer.ip(), &headers, st.tunnel);
+    let waiting = st.guard.enter(who);
     ws.max_message_size(8 * 1024)
         .max_frame_size(8 * 1024)
-        .on_upgrade(move |socket| client(socket, st, ip))
+        .on_upgrade(move |socket| client(socket, st, who, waiting))
 }
 
-/// Behind the tunnel every connection comes from localhost; the real
-/// address is in CF-Connecting-IP. Only trusted in tunnel mode and only from
-/// loopback (on the LAN anyone could send the header).
-fn real_ip(st: &AppState, peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
-    if st.tunnel && peer.ip().is_loopback() {
-        headers
-            .get("cf-connecting-ip")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<IpAddr>().ok())
-            .unwrap_or(peer.ip())
-    } else {
-        peer.ip()
+/// What a new connection says first: within 10 seconds, or as long as nobody
+/// else needs its place.
+async fn first_word(socket: &mut WebSocket, mut waiting: Waiting) -> Option<Utf8Bytes> {
+    tokio::select! {
+        said = socket.recv() => match said {
+            Some(Ok(Message::Text(text))) => Some(text),
+            _ => None,
+        },
+        _ = tokio::time::sleep(Duration::from_secs(10)) => None,
+        _ = waiting.sent_away() => None,
     }
 }
 
@@ -816,23 +825,23 @@ async fn admin_ws_handler(
     if !st.admin {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     }
-    let ip = real_ip(&st, peer, &headers);
+    let who = Visitor::new(peer.ip(), &headers, st.tunnel);
+    let waiting = st.guard.enter(who);
     ws.max_message_size(8 * 1024)
         .max_frame_size(8 * 1024)
-        .on_upgrade(move |socket| admin_client(socket, st, ip))
+        .on_upgrade(move |socket| admin_client(socket, st, who, waiting))
 }
 
 /// An admin page: a key first, then commands; everything that happens
 /// comes back.
-async fn admin_client(mut socket: WebSocket, st: AppState, ip: IpAddr) {
-    let first = tokio::time::timeout(Duration::from_secs(10), socket.recv()).await;
-    let Ok(Some(Ok(Message::Text(text)))) = first else {
+async fn admin_client(mut socket: WebSocket, st: AppState, who: Visitor, waiting: Waiting) {
+    let Some(text) = first_word(&mut socket, waiting).await else {
         return;
     };
     let Ok(AdminMsg::Hello { key }) = serde_json::from_str::<AdminMsg>(&text) else {
         return;
     };
-    let name = match st.gate.check(ip, &key) {
+    let name = match st.gate.check(who, &key) {
         Ok(name) => name,
         Err(text) => {
             let msg = serde_json::to_string(&AdminOut::AdminReply {
@@ -841,7 +850,7 @@ async fn admin_client(mut socket: WebSocket, st: AppState, ip: IpAddr) {
             })
             .unwrap_or_default();
             let _ = socket.send(Message::Text(msg.into())).await;
-            println!("[管理 拒否] {ip}: {text}");
+            st.guard.turned_away(who, &format!("管理ページ: {text}"));
             return;
         }
     };
@@ -860,7 +869,7 @@ async fn admin_client(mut socket: WebSocket, st: AppState, ip: IpAddr) {
         return;
     }
     let Ok(aid) = reply_rx.await else { return };
-    println!("[管理] {name} が管理ページに入りました ({ip})");
+    println!("[管理] {name} が管理ページに入りました ({})", who.ip);
     let mut tokens = 20.0f32;
     let mut last = Instant::now();
     loop {
@@ -897,10 +906,8 @@ async fn admin_client(mut socket: WebSocket, st: AppState, ip: IpAddr) {
     println!("[管理] {name} が管理ページを閉じました");
 }
 
-async fn client(mut socket: WebSocket, st: AppState, ip: IpAddr) {
-    // First message: join, within 10 seconds.
-    let first = tokio::time::timeout(Duration::from_secs(10), socket.recv()).await;
-    let Ok(Some(Ok(Message::Text(text)))) = first else {
+async fn client(mut socket: WebSocket, st: AppState, who: Visitor, waiting: Waiting) {
+    let Some(text) = first_word(&mut socket, waiting).await else {
         return;
     };
     let Ok(ClientMsg::Join {
@@ -912,6 +919,16 @@ async fn client(mut socket: WebSocket, st: AppState, ip: IpAddr) {
     else {
         return;
     };
+    let no = match st.guard.password(who, password.as_deref()) {
+        Ok(()) => None,
+        Err(No::Wrong) => Some("合言葉が違います".to_string()),
+        Err(No::Wait(secs)) => Some(format!(
+            "合言葉の間違いが続いたため、あと {secs} 秒は入れません"
+        )),
+    };
+    if let Some(text) = no {
+        return turn_away(socket, &st, who, text).await;
+    }
     // Roomy: a crowded match sends many messages a tick (a client is
     // dropped only when this fills).
     let (tx, mut rx) = mpsc::channel::<Arc<str>>(4096);
@@ -919,7 +936,7 @@ async fn client(mut socket: WebSocket, st: AppState, ip: IpAddr) {
     if st
         .events
         .send(Event::Join {
-            name: name.clone(),
+            name,
             password,
             protocol,
             spectate,
@@ -932,20 +949,15 @@ async fn client(mut socket: WebSocket, st: AppState, ip: IpAddr) {
     {
         return;
     }
-    let id = match reply_rx.await {
-        Ok(Ok(id)) => id,
-        Ok(Err(text)) => {
-            let msg =
-                serde_json::to_string(&ServerMsg::Error { text: text.clone() }).unwrap_or_default();
-            let _ = socket.send(Message::Text(msg.into())).await;
-            println!("[拒否] {ip}: {text}");
-            return;
-        }
+    let (id, name) = match reply_rx.await {
+        Ok(Ok(is)) => is,
+        Ok(Err(text)) => return turn_away(socket, &st, who, text).await,
         Err(_) => return,
     };
     println!(
-        "[{}] #{id} {name} ({ip})",
-        if spectate { "観戦" } else { "参加" }
+        "[{}] #{id} {name} ({})",
+        if spectate { "観戦" } else { "参加" },
+        who.ip
     );
 
     // Token bucket: 120 messages per second, bursts of 240.
@@ -986,6 +998,13 @@ async fn client(mut socket: WebSocket, st: AppState, ip: IpAddr) {
     }
     let _ = st.events.send(Event::Leave(id)).await;
     println!("[退出] #{id} {name}");
+}
+
+/// Tells somebody why they do not get in, and the host.
+async fn turn_away(mut socket: WebSocket, st: &AppState, who: Visitor, text: String) {
+    st.guard.turned_away(who, &text);
+    let msg = serde_json::to_string(&ServerMsg::Error { text }).unwrap_or_default();
+    let _ = socket.send(Message::Text(msg.into())).await;
 }
 
 struct AdminConn {
@@ -1105,7 +1124,8 @@ pub async fn game_loop(
                         if let Ok(id) = r {
                             clients.insert(id, tx);
                         }
-                        let _ = reply.send(r);
+                        let called = |id| room.name_of(id).unwrap_or_default().to_string();
+                        let _ = reply.send(r.map(|id| (id, called(id))));
                     }
                     Event::Msg(id, m) => {
                         if let ClientMsg::Ping { rtt: Some(ms), .. } = &m
@@ -1164,7 +1184,9 @@ pub async fn game_loop(
                             Ok(t) => (true, t),
                             Err(t) => (false, t),
                         };
-                        println!("[管理] {name}: {text}");
+                        // (It may hold words of the admin's: line by line.)
+                        let shown: Vec<String> = text.lines().map(vimfps_core::sim::printable).collect();
+                        println!("[管理] {name}: {}", shown.join("\n"));
                         if let (Some(a), Some(m)) = (admins.get(&aid), json(&AdminOut::AdminReply { ok, text })) {
                             let _ = a.tx.try_send(m);
                         }

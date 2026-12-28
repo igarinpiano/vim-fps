@@ -697,10 +697,23 @@ fn pickup_of(gun: Gun) -> PickupKind {
     }
 }
 
-/// Removes control characters and trims to `max` characters.
+/// Whether a character only shows itself: it does not end the line, move the
+/// cursor, or turn around what stands before and after it.
+fn plain(c: char) -> bool {
+    !c.is_control()
+        && !matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// What somebody else has written, fit to be shown: control characters are
+/// left out.
+pub fn printable(text: &str) -> String {
+    text.chars().filter(|c| plain(*c)).collect()
+}
+
+/// The same, of `max` characters at most.
 pub fn sanitize(text: &str, max: usize) -> String {
     text.chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| plain(*c))
         .take(max)
         .collect::<String>()
         .trim()
@@ -6239,6 +6252,18 @@ mod caps {
         }
         assert!(r.join("one-too-many", None, PROTOCOL, false).is_err());
         assert!(r.join("watcher", None, PROTOCOL, true).is_ok());
+    }
+
+    #[test]
+    fn names_hold_nothing_but_what_shows() {
+        let bad = "x\r\n[管理] ホスト\u{1b}[31m\u{7}\u{9b}\u{202e}y\u{2066}z\u{2028}\u{200f}";
+        assert_eq!(printable(bad), "x[管理] ホスト[31myz");
+        assert_eq!(sanitize(bad, 5), "x[管理]");
+        // (A family of several is held together by U+200D.)
+        assert_eq!(printable("👨\u{200d}👩 é ﾊﾝｶｸ"), "👨\u{200d}👩 é ﾊﾝｶｸ");
+        let mut room = Room::new(Config::default());
+        let id = room.join(bad, None, PROTOCOL, false).unwrap();
+        assert_eq!(room.name_of(id), Some("x[管理] ホスト[31myz"));
     }
 }
 

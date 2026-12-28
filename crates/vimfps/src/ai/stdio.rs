@@ -9,7 +9,7 @@ use super::tools;
 use super::{Answer, Picture};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -291,8 +291,7 @@ async fn serve(far: Arc<Far>) {
     let _ = std::thread::Builder::new()
         .name("stdin".into())
         .spawn(move || {
-            for line in std::io::stdin().lock().lines() {
-                let Ok(line) = line else { break };
+            while let Some(line) = crate::server::read_line() {
                 if tx.blocking_send(line).is_err() {
                     break;
                 }

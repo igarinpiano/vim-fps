@@ -24,4 +24,10 @@ flate2 = "1"
 tar = "0.4"
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 self-replace = "1"
+# (Both come with ureq anyway: what `update` checks signatures with.)
+rustls-pki-types = "1"
+rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
 qrcode = { version = "0.14", default-features = false }
+
+[dev-dependencies]
+tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }

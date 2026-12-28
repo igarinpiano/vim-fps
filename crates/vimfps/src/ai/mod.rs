@@ -31,13 +31,14 @@ pub mod stdio;
 pub mod tools;
 pub mod world;
 
+use crate::guard::{Guard, No, Visitor};
 use crate::server::Event;
 use field::Field;
 use film::{Plan, Reel, Shelf};
 use pilot::Pilot;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
@@ -52,8 +53,6 @@ pub const DEFAULT_SKILL: u8 = 3;
 /// (m), and what the host says for: of everybody in sight.
 pub const DEFAULT_RANGE: u32 = 10;
 pub const ALL_IN_SIGHT: u32 = world::SIGHT as u32;
-/// Joins allowed in a minute, all callers together.
-const JOINS: usize = 20;
 /// Calls one player may make in a second.
 const CALLS: f32 = 30.0;
 /// A picture is work: it counts as so many.
@@ -242,16 +241,35 @@ struct Seat {
     at: Instant,
 }
 
+/// Who calls, and what came with the address they called at.
+#[derive(Clone)]
+pub struct Caller {
+    pub who: Visitor,
+    pub password: Option<String>,
+}
+
 /// The AI players of a host.
 pub struct Hub {
     events: mpsc::Sender<Event>,
     seats: Mutex<HashMap<String, Seat>>,
+    /// Those on their way in, who have no seat yet. (It changes only while
+    /// `seats` is held, or when one of them gives up.)
+    coming: AtomicUsize,
+    guard: Arc<Guard>,
     /// The field they play on, worked out once.
     field: Mutex<Option<Arc<Field>>>,
     terms: Arc<Terms>,
-    joins: Mutex<Vec<Instant>>,
     /// The pictures taken last, for people to open.
     pub shelf: Arc<Shelf>,
+}
+
+/// One of those on their way in; no more of them once this is dropped.
+struct Coming(Arc<Hub>);
+
+impl Drop for Coming {
+    fn drop(&mut self) {
+        self.0.coming.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -259,26 +277,22 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Hub {
-    pub fn new(events: mpsc::Sender<Event>, terms: Arc<Terms>) -> Hub {
+    pub fn new(events: mpsc::Sender<Event>, terms: Arc<Terms>, guard: Arc<Guard>) -> Hub {
         Hub {
             events,
             seats: Mutex::new(HashMap::new()),
+            coming: AtomicUsize::new(0),
+            guard,
             field: Mutex::new(None),
             terms,
-            joins: Mutex::new(Vec::new()),
             shelf: Arc::default(),
         }
     }
 
-    /// Calls a tool. `password`: one that came with the address.
-    pub async fn call(
-        self: &Arc<Self>,
-        tool: &str,
-        args: Value,
-        password: Option<String>,
-    ) -> Answer {
+    /// Calls a tool.
+    pub async fn call(self: &Arc<Self>, tool: &str, args: Value, caller: &Caller) -> Answer {
         if tool == "join" {
-            return self.join(&args, password).await;
+            return self.join(&args, caller).await;
         }
         let Some(key) = tools::text(&args, "player").filter(|k| !k.is_empty()) else {
             return Answer::err(
@@ -328,7 +342,8 @@ impl Hub {
             .unwrap_or_else(|_| Answer::err("this player has left the match. Call join again"))
     }
 
-    async fn join(self: &Arc<Self>, args: &Value, password: Option<String>) -> Answer {
+    async fn join(self: &Arc<Self>, args: &Value, caller: &Caller) -> Answer {
+        let who = caller.who;
         let level = self.terms.skill.load(Ordering::Relaxed);
         if level == 0 {
             return Answer::err("this host does not let AI players in (its owner can: ai on)");
@@ -341,30 +356,44 @@ impl Hub {
         if see.is_some_and(|s| !host.allows(s)) {
             return Answer::err(host.no());
         }
-        {
-            let mut joins = lock(&self.joins);
-            joins.retain(|t| t.elapsed() < Duration::from_secs(60));
-            if joins.len() >= JOINS {
-                return Answer::err("too many joins in the last minute: try again in a while");
-            }
-            joins.push(Instant::now());
-        }
-        {
-            let mut seats = lock(&self.seats);
-            seats.retain(|_, s| !s.asks.is_closed());
-            if seats.len() >= MAX_AI {
-                return Answer::err(format!("there are {MAX_AI} AI players here already"));
-            }
-        }
-        let name = tools::text(args, "name")
-            .filter(|n| !n.is_empty())
-            .unwrap_or("AI")
-            .to_string();
         // (As it stands in an address, or all of the address.)
         let password = tools::text(args, "password")
             .filter(|p| !p.is_empty())
             .map(|p| p.rsplit_once("#pw=").map_or(p, |(_, pw)| pw).to_string())
-            .or(password);
+            .or(caller.password.clone());
+        // Whoever does not have it takes no turn away from those who do.
+        match self.guard.password(who, password.as_deref()) {
+            Ok(()) => {}
+            Err(No::Wrong) => {
+                self.guard.turned_away(who, "AI: 合言葉が違います");
+                return Answer::err(refusal("合言葉"));
+            }
+            Err(No::Wait(secs)) => {
+                self.guard
+                    .turned_away(who, "AI: 合言葉の間違いが続いています");
+                return Answer::err(format!(
+                    "too many wrong passwords from where you are: ask the person who invited you for the 合言葉, and try again in {secs} s"
+                ));
+            }
+        }
+        if let Err(secs) = self.guard.ai_may_join(who) {
+            return Answer::err(format!(
+                "too many joins from where you are in the last minute: try again in {secs} s"
+            ));
+        }
+        let coming = {
+            let mut seats = lock(&self.seats);
+            seats.retain(|_, s| !s.asks.is_closed());
+            if seats.len() + self.coming.load(Ordering::Relaxed) >= MAX_AI {
+                return Answer::err(format!("there are {MAX_AI} AI players here already"));
+            }
+            self.coming.fetch_add(1, Ordering::Relaxed);
+            Coming(self.clone())
+        };
+        let name = tools::text(args, "name")
+            .filter(|n| !n.is_empty())
+            .unwrap_or("AI")
+            .to_string();
         let spectate = args
             .get("spectate")
             .and_then(Value::as_bool)
@@ -372,7 +401,7 @@ impl Hub {
         let (tx, rx) = mpsc::channel::<Arc<str>>(8192);
         let (reply, answer) = oneshot::channel();
         let ev = Event::Join {
-            name: name.clone(),
+            name,
             password,
             protocol: PROTOCOL,
             spectate,
@@ -383,28 +412,30 @@ impl Hub {
         if self.events.send(ev).await.is_err() {
             return Answer::err("the host is shutting down");
         }
-        let id = match answer.await {
-            Ok(Ok(id)) => id,
+        let (id, name) = match answer.await {
+            Ok(Ok(is)) => is,
             Ok(Err(why)) => {
-                println!("[拒否] AI {name}: {why}");
+                self.guard.turned_away(who, &format!("AI: {why}"));
                 return Answer::err(refusal(&why));
             }
             Err(_) => return Answer::err("the host is shutting down"),
         };
-        println!("[参加] #{id} {name} (AI)");
+        println!("[参加] #{id} {name} (AI, {})", who.ip);
         let mut key = crate::admin::new_key();
         key.truncate(12);
         let (asks, inbox) = mpsc::channel(16);
-        lock(&self.seats).insert(
-            key.clone(),
-            Seat {
-                asks,
-                id,
-                see,
-                tokens: CALLS,
-                at: Instant::now(),
-            },
-        );
+        let seat = Seat {
+            asks,
+            id,
+            see,
+            tokens: CALLS,
+            at: Instant::now(),
+        };
+        {
+            let mut seats = lock(&self.seats);
+            seats.insert(key.clone(), seat);
+            drop(coming);
+        }
         let (ready, first) = oneshot::channel();
         let hub = self.clone();
         tokio::spawn(async move {
@@ -1001,6 +1032,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(1024);
         let terms = Arc::new(Terms::new(skill, ALL_IN_SIGHT, See::Both));
         let web = Arc::new(RwLock::new(Arc::new(crate::webclient::Files::embedded())));
+        let guard = Arc::new(Guard::new(cfg.password.clone()));
         tokio::spawn(crate::server::game_loop(
             cfg,
             rx,
@@ -1010,7 +1042,7 @@ mod tests {
             Default::default(),
             terms.clone(),
         ));
-        (Arc::new(Hub::new(tx, terms.clone())), terms)
+        (Arc::new(Hub::new(tx, terms.clone(), guard)), terms)
     }
 
     fn quiet() -> Config {
@@ -1021,8 +1053,20 @@ mod tests {
         }
     }
 
+    /// Somebody who calls from there.
+    fn from(ip: &str, password: Option<&str>) -> Caller {
+        Caller {
+            who: Visitor::new(ip.parse().unwrap(), &Default::default(), false),
+            password: password.map(String::from),
+        }
+    }
+
+    fn here() -> Caller {
+        from("192.168.0.7", None)
+    }
+
     async fn enter(hub: &Arc<Hub>, args: Value) -> String {
-        let a = hub.call("join", args, None).await;
+        let a = hub.call("join", args, &here()).await;
         assert!(!a.error, "{}", a.text);
         key_in(&a.text).expect("a key").to_string()
     }
@@ -1033,7 +1077,7 @@ mod tests {
         let key = enter(&hub, json!({"name": "Claude", "see": "text"})).await;
         let call = async |tool: &str, mut args: Value| {
             args["player"] = json!(key);
-            hub.call(tool, args, None).await
+            hub.call(tool, args, &here()).await
         };
         let a = call("look", json!({})).await;
         assert!(
@@ -1108,7 +1152,7 @@ mod tests {
         let a = call("leave", json!({})).await;
         assert!(a.text.starts_with("you left"), "{}", a.text);
         assert!(call("look", json!({})).await.error);
-        assert!(hub.call("look", json!({}), None).await.error, "no key");
+        assert!(hub.call("look", json!({}), &here()).await.error, "no key");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1117,7 +1161,7 @@ mod tests {
         let key = enter(&hub, json!({"name": "Claude"})).await;
         let call = async |tool: &str, mut args: Value| {
             args["player"] = json!(key);
-            hub.call(tool, args, None).await
+            hub.call(tool, args, &here()).await
         };
         // With a report, now or after a while: the words first.
         for (tool, args, how) in [
@@ -1249,16 +1293,16 @@ mod tests {
         terms.range.store(15, Ordering::Relaxed);
         terms.set_see(See::Picture);
         // Who cannot look at pictures cannot play here, and is told so.
-        let a = hub.call("join", json!({"see": "text"}), None).await;
+        let a = hub.call("join", json!({"see": "text"}), &here()).await;
         assert!(a.error && a.text.contains("pictures only"), "{}", a.text);
-        let a = hub.call("join", json!({}), None).await;
+        let a = hub.call("join", json!({}), &here()).await;
         for part in ["PICTURES ONLY", "HINTS REACH 15 m", "fight=@412,230"] {
             assert!(a.text.contains(part), "{}", a.text);
         }
         let key = key_in(&a.text).unwrap().to_string();
         let call = async |tool: &str, mut args: Value| {
             args["player"] = json!(key);
-            hub.call(tool, args, None).await
+            hub.call(tool, args, &here()).await
         };
         let a = call("look", json!({})).await;
         assert!(a.pictures.len() == 1 && !a.text.contains("IN SIGHT"));
@@ -1310,29 +1354,86 @@ mod tests {
             },
             3,
         );
-        let a = hub.call("join", json!({}), None).await;
+        let a = hub.call("join", json!({}), &here()).await;
         assert!(a.error && a.text.contains("password"), "{}", a.text);
         // With the address, or as an argument, bare or in the address.
-        let a = hub.call("join", json!({}), Some("ひみつ".into())).await;
+        let a = hub
+            .call("join", json!({}), &from("192.168.0.7", Some("ひみつ")))
+            .await;
         assert!(!a.error && a.text.contains("LOBBY"), "{}", a.text);
-        let a = hub.call("join", json!({"password": "ひみつ"}), None).await;
+        let a = hub
+            .call("join", json!({"password": "ひみつ"}), &here())
+            .await;
         assert!(a.error && a.text.contains("full"), "{}", a.text);
         let all = json!({"password": "http://x/#pw=ひみつ", "spectate": true, "name": "実況"});
         let key = enter(&hub, all).await;
-        let a = hub
-            .call(
-                "control",
-                json!({"player": key, "steps": [{"turn": 9}]}),
-                None,
-            )
-            .await;
+        let steps = json!({"player": key, "steps": [{"turn": 9}]});
+        let a = hub.call("control", steps, &here()).await;
         assert!(a.error && a.text.contains("no body"), "{}", a.text);
         terms.skill.store(0, Ordering::Relaxed);
-        let a = hub.call("join", json!({"password": "ひみつ"}), None).await;
+        let a = hub
+            .call("join", json!({"password": "ひみつ"}), &here())
+            .await;
         assert!(
             a.error && a.text.contains("does not let AI players in"),
             "{}",
             a.text
+        );
+    }
+
+    /// Whoever guesses keeps nobody else out.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nobody_keeps_the_others_out() {
+        let cfg = Config {
+            password: Some("ひみつ".into()),
+            managed: true,
+            ..quiet()
+        };
+        let (hub, _) = host(cfg, 3);
+        let join = async |ip: &str, pw: &str| {
+            let args = json!({"password": pw, "spectate": true, "see": "text"});
+            hub.call("join", args, &from(ip, None)).await
+        };
+        for k in 0..30 {
+            let a = join("203.0.113.9", "ちがう").await;
+            let said = ["wrong password", "too many wrong passwords"][(k > 4) as usize];
+            assert!(a.error && a.text.starts_with(said), "{k}: {}", a.text);
+        }
+        // From there not even the right one helps now; elsewhere it does.
+        assert!(join("203.0.113.9", "ひみつ").await.error);
+        assert!(!join("203.0.113.10", "ひみつ").await.error);
+    }
+
+    /// Many at once are no more than one after the other.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sixteen_and_no_more() {
+        let (hub, _) = host(quiet(), 3);
+        let list = (0..40).map(|i| {
+            let (hub, who) = (hub.clone(), from(&format!("203.0.113.{i}"), None));
+            async move { hub.call("join", json!({"see": "text"}), &who).await }
+        });
+        let all = futures_all(list).await;
+        let keys: Vec<&str> = all.iter().filter_map(|a| key_in(&a.text)).collect();
+        assert_eq!(keys.len(), MAX_AI);
+        assert!(all.iter().all(|a| !a.error || a.text.contains("already")));
+        // One leaves: one can come.
+        let go = json!({"player": keys[0]});
+        hub.call("leave", go, &here()).await;
+        let mut left = 100;
+        while hub
+            .call("join", json!({"see": "text"}), &here())
+            .await
+            .error
+        {
+            left -= 1;
+            assert!(left > 0, "the seat is not free");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(hub.coming.load(Ordering::Relaxed), 0);
+        assert!(
+            hub.call("join", json!({"see": "text"}), &here())
+                .await
+                .error
         );
     }
 }

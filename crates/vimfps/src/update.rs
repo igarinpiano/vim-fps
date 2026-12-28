@@ -1,11 +1,15 @@
 //! Self-update from GitHub Releases. The release workflow uploads
-//! `vimfps-<version>-<target>.tar.gz` (or `.zip` on Windows) and
-//! `SHA256SUMS`; this downloads the archive for the target the running
-//! binary was built for, checks its SHA-256, and replaces the executable.
+//! `vimfps-<version>-<target>.tar.gz` (or `.zip` on Windows), `SHA256SUMS`
+//! and `vimfps-<version>.sigstore.json`, GitHub's signed statement of what it
+//! built; this downloads the archive for the target the running binary was
+//! built for, checks its SHA-256 and that statement (see provenance.rs), and
+//! replaces the executable.
 
 use serde::Deserialize;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const REPO: &str = "igarinpiano/vim-fps";
@@ -186,30 +190,88 @@ fn update(args: &UpdateArgs) -> Result<(), String> {
         return Err(format!("SHA-256 が一致しません (期待 {want}, 実際 {got})"));
     }
     println!("SHA-256 を確認しました");
+    let signed = rel
+        .assets
+        .iter()
+        .find(|a| a.name == format!("vimfps-{version}.sigstore.json"));
+    built_by_us(&asset.name, &got, signed).map_err(|e| {
+        format!(
+            "ダウンロードしたファイルが、vim-fps の公開の仕組みで作られたものか確かめられません: {e}\n更新を中止しました (いまの版はそのままです)。時間をおいて、もう一度試してください: {}",
+            rel.html_url
+        )
+    })?;
+    println!("署名を確認しました (GitHub Actions で {REPO} から作られたもの)");
 
     let bin = if asset.name.ends_with(".zip") {
         extract_zip(&archive)?
     } else {
         extract_tar_gz(&archive)?
     };
-    let tmp = std::env::temp_dir().join(format!("vimfps-update-{}", std::process::id()));
-    {
-        let mut f =
-            std::fs::File::create(&tmp).map_err(|e| format!("一時ファイルを作れません: {e}"))?;
-        f.write_all(&bin)
-            .map_err(|e| format!("一時ファイルに書けません: {e}"))?;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
-    }
+    let tmp = own_file(&bin).map_err(|e| format!("一時ファイルを作れません: {e}"))?;
     let r = self_replace::self_replace(&tmp)
         .map_err(|e| format!("実行ファイルを置き換えられません: {e}"));
     let _ = std::fs::remove_file(&tmp);
     r?;
     println!("{} に更新しました", rel.tag_name);
     Ok(())
+}
+
+/// Whether this very file was built by a workflow of this repository. The
+/// statement lies with the release; if not, GitHub has it, too.
+fn built_by_us(name: &str, sha256: &str, signed: Option<&Asset>) -> Result<(), String> {
+    let mut why = "署名がありません".to_string();
+    let mut check = |bundle: &Value| match crate::provenance::verify(bundle, REPO, name, sha256) {
+        Ok(()) => true,
+        Err(e) => {
+            why = e;
+            false
+        }
+    };
+    if let Some(a) = signed
+        && let Ok(data) = download(&a.browser_download_url)
+        && bundles(&data).iter().any(&mut check)
+    {
+        return Ok(());
+    }
+    let url = format!("https://api.github.com/repos/{REPO}/attestations/sha256:{sha256}");
+    let list = download(&url).map(|d| serde_json::from_slice::<Value>(&d).unwrap_or_default());
+    let list = list.unwrap_or_default();
+    let all = list["attestations"].as_array().map_or(&[][..], |l| l);
+    if all.iter().any(|a| check(&a["bundle"])) {
+        return Ok(());
+    }
+    Err(why)
+}
+
+/// The bundles in a file: one, or one in each line.
+fn bundles(data: &[u8]) -> Vec<Value> {
+    if let Ok(one) = serde_json::from_slice(data) {
+        return vec![one];
+    }
+    let line = |l: &[u8]| serde_json::from_slice(l).ok();
+    data.split(|b| *b == b'\n').filter_map(line).collect()
+}
+
+/// A program of our own in the folder for temporary files, where others may
+/// write, too: under a name that cannot be guessed.
+fn own_file(program: &[u8]) -> std::io::Result<PathBuf> {
+    let name = format!("vimfps-update-{}", crate::admin::new_key());
+    let path = std::env::temp_dir().join(name);
+    new_file(&path, program)?;
+    Ok(path)
+}
+
+/// A file that was not there before (nothing laid there beforehand is followed
+/// or written to), and that nobody else may change.
+fn new_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut how = std::fs::OpenOptions::new();
+    how.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut how, 0o700);
+    let mut f = how.open(path)?;
+    f.write_all(data).inspect_err(|_| {
+        let _ = std::fs::remove_file(path);
+    })
 }
 
 pub fn confirm(prompt: &str) -> bool {
@@ -276,6 +338,49 @@ mod tests {
         assert!(!is_newer("v0.9.0", "1.0.0"));
         assert!(!is_newer("garbage", "1.0.0"));
         assert_eq!(parse_version("v1.2.3-rc.1"), Some((1, 2, 3)));
+    }
+
+    #[test]
+    fn a_file_of_our_own() {
+        let (a, b) = (own_file(b"one").unwrap(), own_file(b"two").unwrap());
+        assert_ne!(a, b);
+        assert_eq!(std::fs::read(&a).unwrap(), b"one");
+        assert!(
+            !a.to_string_lossy()
+                .contains(&format!("-{}", std::process::id()))
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&a).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "{mode:o}");
+        }
+        // What is there already is left alone; so is what a link leads to.
+        let mut taken = vec![a.clone()];
+        #[cfg(unix)]
+        {
+            let link = a.with_extension("link");
+            std::os::unix::fs::symlink(&b, &link).unwrap();
+            taken.push(link);
+        }
+        for path in &taken {
+            let e = new_file(path, b"three").unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+        }
+        assert_eq!(std::fs::read(&a).unwrap(), b"one");
+        assert_eq!(std::fs::read(&b).unwrap(), b"two");
+        for f in taken.into_iter().chain([b]) {
+            std::fs::remove_file(f).unwrap();
+        }
+    }
+
+    #[test]
+    fn one_bundle_or_many() {
+        let n = |s: &str| bundles(s.as_bytes()).len();
+        assert_eq!(n("{\"a\": 1}\n"), 1);
+        assert_eq!(n("{\n  \"a\": 1\n}\n"), 1);
+        assert_eq!(n("{\"a\":1}\n{\"a\":2}\n"), 2);
+        assert_eq!(n("<html>"), 0);
     }
 
     #[test]

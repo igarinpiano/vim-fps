@@ -10,6 +10,8 @@ mod admin;
 mod ai;
 mod firewall;
 mod flow;
+mod guard;
+mod provenance;
 mod rc;
 mod server;
 mod shared;
