@@ -643,7 +643,7 @@ mod tests {
     #[test]
     fn terms_for_ai_players() {
         let room = Room::new(Config::default());
-        let terms = crate::ai::Terms::new(3, 25, crate::ai::See::Both);
+        let terms = crate::ai::Terms::new(3, 16, 25, crate::ai::See::Both);
         let say = |w: &str| ai(&room, &terms, &["http://x/mcp".into()], w);
         let now = || {
             let skill = terms.skill.load(Ordering::Relaxed);

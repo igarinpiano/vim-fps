@@ -60,6 +60,7 @@ const SCENE_MODES = {
   inventory: ['inventory'],
   map: ['map'],
   theme: ['theme'],
+  bench: ['bench'],
   typing: [],
   watch: ['spectate'],
   fly: ['spectate'],

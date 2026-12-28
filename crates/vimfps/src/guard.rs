@@ -270,10 +270,10 @@ impl Guard {
             password,
             guesses: Guesses::new(),
             ai: Tally::new(Most {
-                one: 20,
-                area: 40,
-                through: 60,
-                all: 240,
+                one: 100,
+                area: 200,
+                through: 500,
+                all: 500,
             }),
             lines: Tally::new(Most {
                 one: 5,
@@ -444,9 +444,9 @@ mod tests {
     fn whoever_joins_again_and_again_keeps_nobody_out() {
         let g = Guard::new(None);
         let (one, other) = (from("203.0.113.9"), from("203.0.113.10"));
-        let n = (0..100).filter(|_| g.ai_may_join(one).is_ok()).count();
-        assert_eq!(n, 20);
-        assert!((1..=3).contains(&g.ai_may_join(one).unwrap_err()));
+        let n = (0..300).filter(|_| g.ai_may_join(one).is_ok()).count();
+        assert_eq!(n, 100);
+        assert_eq!(g.ai_may_join(one), Err(1));
         assert!(g.ai_may_join(other).is_ok());
     }
 

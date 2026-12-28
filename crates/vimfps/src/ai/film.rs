@@ -23,8 +23,11 @@ use vimfps_core::weapons::Gun;
 /// How often a moment is kept (s), and for how long.
 const EVERY: f64 = 0.1;
 pub const KEPT: f64 = 45.0;
-/// In a crowd for less long: so many figures altogether.
+/// In a crowd for less long: so many figures altogether, and so many for all
+/// AI players of the host together (some 200 MB); but always BRIEFLY (s).
 const FIGURES: usize = 40_000;
+const FIGURES_ALL: usize = 4_000_000;
+const BRIEFLY: f64 = 3.0;
 /// An explosion stays in the picture for so long (s).
 const BLAST: f64 = 0.5;
 /// An image takes this much at most (bytes; a third more as text). Claude
@@ -117,6 +120,8 @@ pub struct Rerun {
 /// The last seconds, a moment every tenth of one.
 #[derive(Default)]
 pub struct Reel {
+    /// How many AI players there are to share the room with.
+    pub among: usize,
     moments: VecDeque<Moment>,
     next: f64,
     figures: usize,
@@ -133,8 +138,9 @@ impl Reel {
         let m = self.moment(p);
         self.figures += m.people.len();
         self.moments.push_back(m);
+        let room = FIGURES.min(FIGURES_ALL / self.among.max(1));
         while let Some(old) = self.moments.front()
-            && (now - old.now > KEPT || self.figures > FIGURES)
+            && (now - old.now > KEPT || self.figures > room && now - old.now > BRIEFLY)
         {
             self.figures -= old.people.len();
             self.moments.pop_front();
@@ -324,6 +330,7 @@ struct Card {
 
 /// Everything a picture takes, so that it can be drawn while the match goes
 /// on.
+#[derive(Clone)]
 pub struct Plan {
     field: Arc<Field>,
     cards: HashMap<ClientId, Card>,
@@ -350,6 +357,7 @@ enum Toward {
     Person(Vec3),
 }
 
+#[derive(Clone)]
 enum What {
     Out {
         m: Arc<Moment>,
@@ -865,7 +873,7 @@ impl Plan {
         })
     }
 
-    fn draw(self, shelf: &Shelf) -> Answer {
+    pub fn draw(self, shelf: &Shelf) -> Answer {
         let Plan {
             field,
             cards,
@@ -1026,7 +1034,7 @@ impl Plan {
 // ------------------------------------------------------------ the shelf
 
 /// Pictures kept, and moving ones at most.
-const STILLS: usize = 40;
+const STILLS: usize = 200;
 const FILMS: usize = 8;
 
 struct Moving {
@@ -1050,13 +1058,17 @@ pub struct Shelf {
     hands: Semaphore,
 }
 
+/// How many pictures are made at a time: one for every two cores.
+pub fn hands() -> usize {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    (cores / 2).max(1)
+}
+
 impl Default for Shelf {
     fn default() -> Shelf {
-        // (One for every four cores, at least one.)
-        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         Shelf {
             clips: Mutex::default(),
-            hands: Semaphore::new((cores / 4).clamp(1, 4)),
+            hands: Semaphore::new(hands()),
         }
     }
 }

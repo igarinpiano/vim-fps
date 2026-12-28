@@ -2,12 +2,14 @@
 //!
 //!   vimfps host [--port 7777] [--tunnel] [--bots N] [--password PW]
 //!   vimfps mcp [URL]
+//!   vimfps bench [--json FILE]
 //!   vimfps config [--init]
 //!   vimfps update [--check] [--yes]
 //!   vimfps uninstall [--yes]
 
 mod admin;
 mod ai;
+mod bench;
 mod firewall;
 mod flow;
 mod guard;
@@ -45,6 +47,9 @@ enum Cmd {
     /// AI に遊ばせる: Claude Code などの AI のプログラムが起動して使う MCP サーバー
     /// (登録: claude mcp add vimfps -- vimfps mcp)。AI に URL を渡すだけなら、これは要りません
     Mcp(ai::stdio::McpArgs),
+    /// ベンチマーク: このパソコンが bot 何体の試合まで耐えられるかを、bot を増やしながら測る
+    /// (グラフと総合スコア。1 分ほど)
+    Bench(bench::BenchArgs),
     /// 最新版に更新する (GitHub Releases から)
     Update(update::UpdateArgs),
     /// アンインストールする (この実行ファイルを削除。Windows ではインストール先のフォルダと PATH も)
@@ -63,6 +68,7 @@ fn main() {
     let cli = Cli::parse_from(argv);
     let code = match cli.cmd {
         Some(Cmd::Config(a)) => rc::run(&a),
+        Some(Cmd::Bench(a)) => bench::run(&a),
         Some(Cmd::Update(a)) => update::run(&a),
         Some(Cmd::Uninstall(a)) => uninstall::run(&a),
         Some(Cmd::Mcp(a)) => ai::stdio::run(&a),

@@ -791,6 +791,7 @@ impl World {
             }
         }
         let crowd = players.len() > CROWD;
+        let turns = (players.len() as u32 / 32).clamp(3, 12);
         let eye = self.eye();
         let all = self.me.watching;
         let blind = !all && !self.me.alive;
@@ -801,9 +802,9 @@ impl World {
             }
             let at = Vec3::new(p.x, p.y, p.z);
             let was = self.people.get(&p.id);
-            // In a crowd those far away are looked at every third time.
+            // In a crowd those far away are not looked at every time.
             let far = (at - eye).length() > 80.0;
-            let skip = crowd && far && (self.snaps + p.id) % 3 != 0;
+            let skip = crowd && far && !(self.snaps + p.id).is_multiple_of(turns);
             let (head, body) = if all {
                 (p.alive, p.alive)
             } else if blind || !p.alive {

@@ -8,6 +8,7 @@ import { completeTheme } from './themes.js';
 /// ones, such as :se and :h).
 export const COMMANDS = [
   'auto',
+  'bench',
   'bots',
   'botskill',
   'connect',

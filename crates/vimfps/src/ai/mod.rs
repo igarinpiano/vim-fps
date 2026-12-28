@@ -32,7 +32,7 @@ pub mod tools;
 pub mod world;
 
 use crate::guard::{Guard, No, Visitor};
-use crate::server::Event;
+use crate::server::{Event, Line};
 use field::Field;
 use film::{Plan, Reel, Shelf};
 use pilot::Pilot;
@@ -45,8 +45,9 @@ use tokio::sync::{mpsc, oneshot};
 use vimfps_core::{ClientId, ClientMsg, PROTOCOL, ServerMsg};
 use world::{Kind, Stage, World};
 
-/// AI players one host takes.
-pub const MAX_AI: usize = 16;
+/// Most AI players a host takes. (As many as bots: how many it carries is up
+/// to the machine, see `vimfps bench`.)
+pub const MAX_AI: u32 = 500;
 /// How good their hands are unless the host says otherwise (a bot's 1..=5).
 pub const DEFAULT_SKILL: u8 = 3;
 /// How far off there are hints of who is where unless the host says otherwise
@@ -110,6 +111,8 @@ impl See {
 
 /// What goes for AI players on a host. It may change while they play.
 pub struct Terms {
+    /// How many are let in.
+    pub most: u32,
     /// How good their hands are (a bot's 1..=5), 0: none are let in.
     pub skill: AtomicU8,
     /// How far off there are hints (m): whoever is nearer they are told of, is
@@ -121,8 +124,9 @@ pub struct Terms {
 }
 
 impl Terms {
-    pub fn new(skill: u8, range: u32, see: See) -> Terms {
+    pub fn new(skill: u8, most: u32, range: u32, see: See) -> Terms {
         Terms {
+            most,
             skill: AtomicU8::new(skill),
             range: AtomicU32::new(range),
             see: AtomicU8::new(see as u8),
@@ -255,6 +259,8 @@ pub struct Hub {
     /// Those on their way in, who have no seat yet. (It changes only while
     /// `seats` is held, or when one of them gives up.)
     coming: AtomicUsize,
+    /// How many have a seat.
+    playing: AtomicUsize,
     guard: Arc<Guard>,
     /// The field they play on, worked out once.
     field: Mutex<Option<Arc<Field>>>,
@@ -282,6 +288,7 @@ impl Hub {
             events,
             seats: Mutex::new(HashMap::new()),
             coming: AtomicUsize::new(0),
+            playing: AtomicUsize::new(0),
             guard,
             field: Mutex::new(None),
             terms,
@@ -384,8 +391,9 @@ impl Hub {
         let coming = {
             let mut seats = lock(&self.seats);
             seats.retain(|_, s| !s.asks.is_closed());
-            if seats.len() + self.coming.load(Ordering::Relaxed) >= MAX_AI {
-                return Answer::err(format!("there are {MAX_AI} AI players here already"));
+            let most = self.terms.most;
+            if seats.len() + self.coming.load(Ordering::Relaxed) >= most as usize {
+                return Answer::err(format!("there are {most} AI players here already"));
             }
             self.coming.fetch_add(1, Ordering::Relaxed);
             Coming(self.clone())
@@ -398,7 +406,7 @@ impl Hub {
             .get("spectate")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let (tx, rx) = mpsc::channel::<Arc<str>>(8192);
+        let (tx, rx) = mpsc::channel(8192);
         let (reply, answer) = oneshot::channel();
         let ev = Event::Join {
             name,
@@ -406,7 +414,7 @@ impl Hub {
             protocol: PROTOCOL,
             spectate,
             ai: true,
-            tx,
+            tx: Line::Near(tx),
             reply,
         };
         if self.events.send(ev).await.is_err() {
@@ -434,6 +442,7 @@ impl Hub {
         {
             let mut seats = lock(&self.seats);
             seats.insert(key.clone(), seat);
+            self.playing.store(seats.len(), Ordering::Relaxed);
             drop(coming);
         }
         let (ready, first) = oneshot::channel();
@@ -441,7 +450,11 @@ impl Hub {
         tokio::spawn(async move {
             hub.play(id, level, see, rx, inbox, ready).await;
             let _ = hub.events.send(Event::Leave(id)).await;
-            lock(&hub.seats).retain(|_, s| s.id != id);
+            {
+                let mut seats = lock(&hub.seats);
+                seats.retain(|_, s| s.id != id);
+                hub.playing.store(seats.len(), Ordering::Relaxed);
+            }
             println!("[退出] #{id} {name} (AI)");
         });
         let Ok(text) = first.await else {
@@ -459,16 +472,15 @@ impl Hub {
         id: ClientId,
         level: u8,
         see: Option<See>,
-        mut rx: mpsc::Receiver<Arc<str>>,
+        mut rx: mpsc::Receiver<Arc<ServerMsg>>,
         mut inbox: mpsc::Receiver<Ask>,
         ready: oneshot::Sender<String>,
     ) {
         // The welcome comes first.
         let welcome = loop {
-            let Some(text) = rx.recv().await else { return };
-            match serde_json::from_str::<ServerMsg>(&text) {
-                Ok(m @ ServerMsg::Welcome { .. }) => break m,
-                _ => continue,
+            let Some(msg) = rx.recv().await else { return };
+            if let ServerMsg::Welcome { .. } = &*msg {
+                break Arc::unwrap_or_clone(msg);
             }
         };
         let Some(world) = World::new(welcome, |map| {
@@ -507,9 +519,7 @@ impl Hub {
                 msg = rx.recv() => {
                     // (Closed: sent out by the host.)
                     let Some(msg) = msg else { break };
-                    if let Ok(m) = serde_json::from_str::<ServerMsg>(&msg) {
-                        desk.pilot.recv(m);
-                    }
+                    desk.pilot.recv(Arc::unwrap_or_clone(msg));
                 }
                 ask = inbox.recv() => {
                     let Some(ask) = ask else { break };
@@ -534,6 +544,7 @@ impl Hub {
                     }
                     let range = self.terms.range.load(Ordering::Relaxed) as f32;
                     desk.agree(range, self.terms.see());
+                    desk.reel.among = self.playing.load(Ordering::Relaxed);
                     let mut gone = false;
                     for m in desk.tick(dt) {
                         gone |= self.events.send(Event::Msg(id, m)).await.is_err();
@@ -1029,8 +1040,12 @@ mod tests {
 
     /// A host's match, with nothing but the ways in for AI players.
     fn host(cfg: Config, skill: u8) -> (Arc<Hub>, Arc<Terms>) {
+        host_for(16, cfg, skill)
+    }
+
+    fn host_for(most: u32, cfg: Config, skill: u8) -> (Arc<Hub>, Arc<Terms>) {
         let (tx, rx) = mpsc::channel(1024);
-        let terms = Arc::new(Terms::new(skill, ALL_IN_SIGHT, See::Both));
+        let terms = Arc::new(Terms::new(skill, most, ALL_IN_SIGHT, See::Both));
         let web = Arc::new(RwLock::new(Arc::new(crate::webclient::Files::embedded())));
         let guard = Arc::new(Guard::new(cfg.password.clone()));
         tokio::spawn(crate::server::game_loop(
@@ -1406,15 +1421,15 @@ mod tests {
 
     /// Many at once are no more than one after the other.
     #[tokio::test(flavor = "multi_thread")]
-    async fn sixteen_and_no_more() {
-        let (hub, _) = host(quiet(), 3);
+    async fn so_many_and_no_more() {
+        let (hub, _) = host_for(16, quiet(), 3);
         let list = (0..40).map(|i| {
             let (hub, who) = (hub.clone(), from(&format!("203.0.113.{i}"), None));
             async move { hub.call("join", json!({"see": "text"}), &who).await }
         });
         let all = futures_all(list).await;
         let keys: Vec<&str> = all.iter().filter_map(|a| key_in(&a.text)).collect();
-        assert_eq!(keys.len(), MAX_AI);
+        assert_eq!(keys.len(), 16);
         assert!(all.iter().all(|a| !a.error || a.text.contains("already")));
         // One leaves: one can come.
         let go = json!({"player": keys[0]});
