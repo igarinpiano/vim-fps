@@ -2821,11 +2821,11 @@ function opponentOf(id, view) {
 // the key line stay at the top and the card of whom you watch goes below:
 // the bars in the middle first step to the left of the box in the corner
 // (narrowing if they must), and anything that would still overlap a box
-// already placed goes down below it. (Semi-transparent read-outs such as
-// :set netstat may overlap.)
+// already placed goes down below it. The read-out of the connection (:set
+// netstat) comes last and lies in front of what it cannot get clear of.
 // (A theme's own read-outs, `th-…`, are placed by themes.css: the others
 // go around them.)
-const TOP_HUD = ['th-tl', 'th-tr', 'rank', 'compass', 'hull', 'watchbar', 'lobbywin', 'followcard', 'fps'];
+const TOP_HUD = ['th-tl', 'th-tr', 'rank', 'compass', 'hull', 'watchbar', 'lobbywin', 'followcard', 'fps', 'netstat'];
 /// In the corner: the bars in the middle step aside for these.
 const HUD_CORNER = new Set(['rank', 'th-tr']);
 /// Centred bars that step aside rather than go down (the key line goes
@@ -2856,6 +2856,8 @@ function layoutHud(force = false) {
   const hits = (r, top, p) => r.left < p.right + 4 && r.right > p.left - 4 && top < p.bottom + 4 && top + r.height > p.top - 4;
   const touching = document.body.classList.contains('touch');
   const radar = touching && !$('radar').classList.contains('hidden') ? $('radar').getBoundingClientRect() : null;
+  const frame = frameInsets();
+  const middle = (frame.top + window.innerHeight - frame.bottom) / 2;
   for (const id of TOP_HUD) {
     const el = $(id);
     if (!el) continue;
@@ -2889,11 +2891,15 @@ function layoutHud(force = false) {
       }
     }
     let top = r.top;
-    for (let i = 0; i < TOP_HUD.length; i++) {
-      const hit = placed.find((p) => hits(r, top, p));
+    // (The task bar is up there in some themes.)
+    const around = id === 'netstat' ? [...placed, radar, $('taskbar').getBoundingClientRect()].filter((p) => p && p.bottom > p.top) : placed;
+    for (let i = 0; i < around.length; i++) {
+      const hit = around.find((p) => hits(r, top, p));
       if (!hit) break;
       top = hit.bottom + 6;
     }
+    // Never over the middle of the view, where one aims.
+    if (id === 'netstat') top = Math.max(r.top, Math.min(top, middle - 24 - r.height));
     if (radar && HUD_SIDESTEP.has(id) && hits(r, top, radar)) {
       const keys = [...document.querySelectorAll('#touchpad button')].map((b) => b.getBoundingClientRect()).filter((q) => q.width);
       const to = besideRadar(radar, top, r.width, r.height, [...placed, ...keys], box.right - 12);
@@ -2919,8 +2925,6 @@ function layoutHud(force = false) {
       const keys = [...document.querySelectorAll('#touchpad button')].map((b) => b.getBoundingClientRect()).filter(beside);
       const ceil = placed.filter(beside).reduce((m, p) => Math.max(m, p.bottom), 0) + 8;
       const floor = keys.length ? Math.min(...keys.map((k) => k.top)) - 8 : r.bottom;
-      const frame = frameInsets();
-      const middle = (frame.top + window.innerHeight - frame.bottom) / 2;
       const over = middle - 40 - ceil;
       const under = floor - middle - 40;
       bal.style.bottom = over > under ? 'auto' : `${Math.round(window.innerHeight - floor)}px`;
