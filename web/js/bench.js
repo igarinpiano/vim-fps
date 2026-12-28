@@ -345,15 +345,18 @@ export function graph(levels, { w = 640, h = 300, at = null, end = null } = {}) 
     const apart = Math.max(ys, ym + 14);
     out += text(g.x(last.bots) + 6, ym + 2, '平均', 'name') + text(g.x(last.bots) + 6, apart + 4, '遅い時', 'name');
   }
-  if (end && end.bots >= 1 && end.bots <= (levels[levels.length - 1] || { bots: 0 }).bots) {
-    const [x, y] = [g.x(end.bots), g.y(60)];
-    const right = x < w * 0.7;
-    out += `<circle class="dot" cx="${f1(x)}" cy="${f1(y)}" r="5"/>${text(x + (right ? 9 : -9), y - 9, `${Math.floor(end.bots)} 体`, 'mark', right ? 'start' : 'end')}`;
-  }
   const cur = at == null ? null : levels[at];
   if (cur) {
     const x = f1(g.x(cur.bots));
     out += `<path class="cursor" d="M${x} ${M.top}V${b}"/><circle class="dot" cx="${x}" cy="${f1(g.y(1000 / cur.ms))}" r="4"/><circle class="dot thin" cx="${x}" cy="${f1(g.y(1000 / cur.slow))}" r="4"/>`;
+  }
+  if (end && end.bots >= 1 && end.bots <= (levels[levels.length - 1] || { bots: 0 }).bots) {
+    const [x, y] = [g.x(end.bots), g.y(60)];
+    const right = x < w * 0.7;
+    // (Beside the cursor, when that is just there.)
+    const c = cur ? g.x(cur.bots) : x;
+    const by = right && c >= x && c < x + 50 ? c - x + 7 : 9;
+    out += `<circle class="dot" cx="${f1(x)}" cy="${f1(y)}" r="5"/>${text(x + (right ? by : -9), y - 9, `${Math.floor(end.bots)} 体`, 'mark', right ? 'start' : 'end')}`;
   }
   return `<svg viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" role="img" aria-label="bot の数とフレームレート">${out}</svg>`;
 }
