@@ -42,6 +42,7 @@ export class BenchWindow {
     this.phase('runs');
     this.$('bots').textContent = '準備中';
     this.$('fps').textContent = '';
+    this.$('round').textContent = '';
     this.$('on').textContent = '';
     // (A new canvas each time: a graphics context cannot be had twice.)
     const canvas = document.createElement('canvas');
@@ -55,12 +56,13 @@ export class BenchWindow {
       this.$('on').textContent = this.on;
       this.draw();
       const levels = await bench.run({
-        at: (n) => {
+        at: (n, round) => {
           this.$('bots').textContent = `bot ${n} 体`;
+          this.$('round').textContent = round === 1 ? '1 回目' : '2 回目 (速いほうを採ります)';
         },
-        each: (l) => {
-          this.levels.push(l);
-          this.$('fps').textContent = `${Math.round(1000 / l.ms)} fps`;
+        each: (levels, i) => {
+          this.levels = [...levels];
+          this.$('fps').textContent = `${Math.round(1000 / levels[i].ms)} fps`;
           this.draw();
         },
       });
@@ -95,7 +97,6 @@ export class BenchWindow {
 
   /// Gives back what the measuring took.
   free(bench) {
-    bench.room.close();
     bench.renderer.dispose();
   }
 

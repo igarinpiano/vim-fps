@@ -48,7 +48,7 @@ enum Cmd {
     /// (登録: claude mcp add vimfps -- vimfps mcp)。AI に URL を渡すだけなら、これは要りません
     Mcp(ai::stdio::McpArgs),
     /// ベンチマーク: このパソコンが bot 何体の試合まで耐えられるかを、bot を増やしながら測る
-    /// (グラフと総合スコア。1 分ほど)
+    /// (グラフと総合スコア。1〜2 分)
     Bench(bench::BenchArgs),
     /// 最新版に更新する (GitHub Releases から)
     Update(update::UpdateArgs),

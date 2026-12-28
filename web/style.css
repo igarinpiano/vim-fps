@@ -266,6 +266,7 @@ body.dead :is(#cmdwin, #chatwin, #msgwin, #themewin, #customwin) { z-index: 110 
 #bench-view canvas { display: block; width: 100%; height: 100%; }
 #bench-bots { font-size: 26px; font-weight: 700; }
 #bench-fps { font-size: 18px; min-height: 1.5em; font-variant-numeric: tabular-nums; }
+#bench-round { color: var(--muted); font-size: 13px; min-height: 1.5em; }
 #benchwin[data-phase="done"] .bench-top { grid-template-columns: 1fr; }
 #benchwin[data-phase="done"] :is(#bench-view, .bench-now), #benchwin[data-phase="runs"] .bench-end { display: none; }
 .bench-end { display: grid; grid-template-columns: auto 1fr; gap: 2px 28px; align-items: end; }

@@ -547,6 +547,7 @@ struct Grenade {
     fuse: f32,
 }
 
+#[derive(Clone)]
 pub struct Room {
     pub cfg: Config,
     pub map: Map,
