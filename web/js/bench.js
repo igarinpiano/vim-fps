@@ -285,10 +285,10 @@ export function machine(gl, nav = navigator) {
 export function chip(name) {
   const s = String(name || '');
   // Firefox keeps it to itself: every chip of Apple's is an "Apple M1, or
-  // similar" there, an M4 too. Then only whose it is.
+  // similar" there, an M4 too. Then only of what kind it is.
   if (/, or similar$/.test(s)) {
-    const [, maker] = [[/Apple/, 'Apple'], [/NVIDIA|GeForce/, 'NVIDIA'], [/AMD|Radeon/, 'AMD'], [/Intel/, 'Intel']].find(([re]) => re.test(s)) || [];
-    return maker ? `${maker} の GPU (機種は非公開)` : '';
+    const kinds = [[/Apple M\d/, 'Apple Silicon'], [/Intel/, 'Intel'], [/NVIDIA|GeForce/, 'NVIDIA'], [/AMD|Radeon/, 'AMD'], [/Apple/, 'Apple GPU']];
+    return (kinds.find(([re]) => re.test(s)) || [])[1] || '';
   }
   const m = s.match(/^ANGLE \((.*)\)$/);
   if (!m) return s;

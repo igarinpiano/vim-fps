@@ -115,8 +115,10 @@ test('bench: what it ran on', () => {
   assert.equal(chip('ANGLE (Apple, ANGLE Metal Renderer: Apple M2, Unspecified Version)'), 'Apple M2');
   assert.equal(chip('ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 (0x00002504) Direct3D11 vs_5_0 ps_5_0, D3D11)'), 'NVIDIA GeForce RTX 3060');
   assert.equal(chip('Apple GPU'), 'Apple GPU');
-  assert.equal(chip('ANGLE (Apple, ANGLE Metal Renderer: Apple M1), or similar'), 'Apple の GPU (機種は非公開)');
-  assert.equal(chip('GeForce GTX 980, or similar'), 'NVIDIA の GPU (機種は非公開)');
+  assert.equal(chip('ANGLE (Apple, ANGLE Metal Renderer: Apple M1), or similar'), 'Apple Silicon');
+  assert.equal(chip('ANGLE (Intel Inc., ANGLE Metal Renderer: Intel(R) HD Graphics 400), or similar'), 'Intel');
+  assert.equal(chip('Apple, or similar'), 'Apple GPU');
+  assert.equal(chip('GeForce GTX 980, or similar'), 'NVIDIA');
   assert.equal(chip(''), '');
   const gl = { RENDERER: 1, getExtension: () => null, getParameter: () => 'Apple GPU' };
   const ua = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/19.1 Safari/605.1.15';
