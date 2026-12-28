@@ -742,7 +742,7 @@ node --test tests/web/*.test.mjs
 1. `Cargo.toml` の `version` と `web/js/version.js` を上げる (通信の形を変えたら `PROTOCOL` も、`crates/vimfps-core/src/protocol.rs` と `web/js/net.js` の両方)
 2. Actions → **publish-all** → Run workflow (GitHub Releases に全プラットフォームのバイナリと `SHA256SUMS`、署名の `vimfps-<版>.sigstore.json`)
    - `vimfps update` は署名を確かめます。ワークフローのファイルは `.github/workflows/` に置き、`main` などのブランチかタグから動かします (それ以外で作ったものには更新されません)
-   - Mac の機械が混んでいて割り当てられなかったときは、何も公開されません。失敗したジョブだけをやり直します
+   - 署名のファイルを並べられなかったときや、Mac の機械が混んでいて割り当てられなかったときは、何も公開されません。失敗したジョブだけをやり直します
 3. GitHub Pages は `main` への push で **pages** ワークフローが更新します (`scripts/build-site.sh` が `manifest.json` を作り、各ホストはそれを見て最新版を取得します)
 
 ## ライセンス
