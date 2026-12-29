@@ -17,6 +17,7 @@ import { places, placeText } from './ranks.js';
 import { SkinStore, mergeSkins, skinLayer, skinName, readBundle, readZip, writeZip, filesFromDrop, UI_VARS } from './skin.js';
 import { VERSION } from './version.js';
 import { halfWidth } from './lens.js';
+import { Callout, bodyBox, freeArea, project, windowSize, wire } from './callout.js';
 import { BOOT_TIME, deathScreen } from './death.js';
 import { EQ_PRESETS, EQ_TYPE_NAMES, parseEq, formatEq, eqGraph, apoToEq, looksLikeApo } from './eq.js';
 import { THEMES, DEFAULT_THEME, findTheme } from './themes.js';
@@ -168,7 +169,7 @@ function resetGame() {
   foes.clear();
   muzzleAt.clear();
   for (const id of ['ringwarn', 'prompt', 'hull']) show(id, false);
-  showPip(null);
+  placePips([], null, 0, false);
   resetTaskbar();
   game.roster = new Map();
   game.steps = new Map();
@@ -217,6 +218,7 @@ function balloon(head, body = '', cls = '') {
   const box = $('balloons');
   box.appendChild(b);
   while (box.children.length > 5) box.firstChild.remove();
+  wholeBalloons();
   const life = cls === 'err' ? 6000 : 3500;
   setTimeout(() => {
     if (settings.get('uianim')) {
@@ -224,6 +226,14 @@ function balloon(head, body = '', cls = '') {
       setTimeout(() => b.remove(), 400);
     } else b.remove();
   }, life);
+}
+
+/// Where there is little room for them (layoutHud), an older one that would
+/// be cut in two is not shown at all.
+function wholeBalloons() {
+  const all = [...$('balloons').children];
+  const cut = all.map((b, i) => i < all.length - 1 && b.offsetTop < 0);
+  all.forEach((b, i) => (b.style.visibility = cut[i] ? 'hidden' : ''));
 }
 
 function chatLine(html, cls = '') {
@@ -2638,23 +2648,25 @@ function onMessage(m) {
         foes.set(m.attacker, { id: m.victim, t });
         foes.set(m.victim, { id: m.attacker, t });
       }
-      if (m.attacker === eyesId() && m.victim !== m.attacker) {
-        const hm = $('hitmarker');
-        hm.classList.toggle('head', m.head);
-        show('hitmarker');
-        clearTimeout(hitTimer);
-        hitTimer = setTimeout(() => show('hitmarker', false), 160);
-        sound.hit(m.head);
+      if (m.victim !== m.attacker) pipMark(m.attacker, m.head ? 'head' : 'hit');
+      pipMark(m.victim, 'hurt');
+      if ((m.attacker === eyesId() || pips.has(m.attacker)) && m.victim !== m.attacker) {
+        if (m.attacker === eyesId()) {
+          hitMark(m.head ? 'head' : 'hit');
+          sound.hit(m.head);
+        }
         const snap = game.snaps[game.snaps.length - 1];
         const v = snap && snap.players.get(m.victim);
-        if (v && renderer && settings.get('dmgnum')) renderer.damageNumber({ x: v.x, y: v.y + (m.head ? 2.0 : 1.4), z: v.z }, m.dmg, m.head);
+        if (v && renderer && settings.get('dmgnum')) renderer.damageNumber({ x: v.x, y: v.y + (m.head ? 2.0 : 1.4), z: v.z }, m.dmg, m.head, m.victim);
       }
-      if (game.watching && m.victim === eyesId() && m.attacker !== m.victim) {
-        // The one you watch through was hit: the arc toward the shooter.
+      if (game.watching && m.victim === eyesId()) {
+        // The one you watch through was hit: the arc toward the shooter (or
+        // back into the ring).
         damageArc(m.from);
-        sound.hurt();
+        if (m.attacker === m.victim) sound.ringTick();
+        else sound.hurt();
       }
-      if (m.victim === game.myId) {
+      if (m.victim === game.myId && !game.watching) {
         damageArc(m.from);
         // Outside the ring (you "hit" yourself): a tick, and the arc points
         // back to the middle of the circle.
@@ -2678,6 +2690,8 @@ function onMessage(m) {
       ];
       balloon(head, body, `kill${mine ? ' mine' : ''}`);
       if (mine) game.streak += 1;
+      if (!self && m.killer === eyesId()) hitMark('kill');
+      if (!self) pipMark(m.killer, 'kill');
       if (m.victim === game.myId && !game.watching) {
         game.alive = false;
         sound.event('error');
@@ -2788,6 +2802,17 @@ function onMessage(m) {
 }
 
 let hitTimer = null;
+/// How long each mark stays (ms).
+const MARK_MS = { hit: 160, head: 160, kill: 500, hurt: 350 };
+/// The mark in the middle of the view: a hit ('hit'), one on the head
+/// ('head') or a kill ('kill', which the next hits do not take away).
+function hitMark(kind) {
+  const el = $('hitmarker');
+  if (kind !== 'kill' && el.className === 'mark kill') return;
+  el.className = `mark ${kind}`;
+  clearTimeout(hitTimer);
+  hitTimer = setTimeout(() => show('hitmarker', false), MARK_MS[kind]);
+}
 
 /// Whose eyes the screen shows: yours while playing, the followed
 /// player's while watching through them (not the automatic, free or sky
@@ -2831,7 +2856,14 @@ const HUD_CORNER = new Set(['rank', 'th-tr']);
 /// Centred bars that step aside rather than go down (the key line goes
 /// down: it is wide, and a narrower one wraps into more lines).
 const HUD_SIDESTEP = new Set(['compass']);
+const BARS = ['taskbar', 'start', 'tray'];
 let hudLaidAt = 0;
+/// Where they are (as laid out last), and where the notices come.
+let hudAt = [];
+/// Where the read-out of the connection is, and since when it could be
+/// higher: what is above it comes and goes, and it does not hop with that.
+const netstatAt = { top: 0, free: 0 };
+const NETSTAT_STAYS = 3000;
 
 /// The radar is at the top left on a touch screen: room for a bar beside it,
 /// from `top` down, `w` wide or as wide as what is on the right leaves (120
@@ -2858,6 +2890,8 @@ function layoutHud(force = false) {
   const radar = touching && !$('radar').classList.contains('hidden') ? $('radar').getBoundingClientRect() : null;
   const frame = frameInsets();
   const middle = (frame.top + window.innerHeight - frame.bottom) / 2;
+  // (The task bar, or what stands in for it, is up there in some themes.)
+  const bars = BARS.map((id) => $(id).getBoundingClientRect()).filter((p) => p.width && p.height && p.bottom < middle);
   for (const id of TOP_HUD) {
     const el = $(id);
     if (!el) continue;
@@ -2891,15 +2925,18 @@ function layoutHud(force = false) {
       }
     }
     let top = r.top;
-    // (The task bar is up there in some themes.)
-    const around = id === 'netstat' ? [...placed, radar, $('taskbar').getBoundingClientRect()].filter((p) => p && p.bottom > p.top) : placed;
+    const around = id === 'netstat' ? [...placed, ...bars, radar].filter(Boolean) : HUD_CORNER.has(id) || HUD_SIDESTEP.has(id) ? placed : [...placed, ...bars];
     for (let i = 0; i < around.length; i++) {
       const hit = around.find((p) => hits(r, top, p));
       if (!hit) break;
       top = hit.bottom + 6;
     }
-    // Never over the middle of the view, where one aims.
-    if (id === 'netstat') top = Math.max(r.top, Math.min(top, middle - 24 - r.height));
+    if (id === 'netstat') {
+      if (top >= netstatAt.top || now - netstatAt.free > NETSTAT_STAYS) netstatAt.top = top;
+      if (top >= netstatAt.top) netstatAt.free = now;
+      // Never over the middle of the view, where one aims.
+      top = Math.max(r.top, Math.min(netstatAt.top, middle - 24 - r.height));
+    }
     if (radar && HUD_SIDESTEP.has(id) && hits(r, top, radar)) {
       const keys = [...document.querySelectorAll('#touchpad button')].map((b) => b.getBoundingClientRect()).filter((q) => q.width);
       const to = besideRadar(radar, top, r.width, r.height, [...placed, ...keys], box.right - 12);
@@ -2911,7 +2948,7 @@ function layoutHud(force = false) {
       top = to ? to.top : radar.bottom + 6;
     }
     if (top !== r.top) el.style.top = `${Math.round(top - box.top)}px`;
-    placed.push({ left: r.left, right: r.right, top, bottom: top + r.height, corner: HUD_CORNER.has(id) });
+    placed.push({ id, left: r.left, right: r.right, top, bottom: top + r.height, corner: HUD_CORNER.has(id) });
   }
   // Notices (kills, items) on a touch screen: clear of the boxes along the
   // top, of the keys and of the middle of the view, over it or under it,
@@ -2931,7 +2968,15 @@ function layoutHud(force = false) {
       if (over > under) bal.style.top = `${Math.round(ceil)}px`;
       bal.style.maxHeight = `${Math.max(0, Math.round(Math.max(over, under)))}px`;
     }
+    wholeBalloons();
+    // (Room for four of them, there or not: the small view keeps clear.)
+    const r = bal.getBoundingClientRect();
+    const tall = Math.min(250, touching ? parseFloat(bal.style.maxHeight) : Infinity);
+    const down = bal.style.bottom === 'auto';
+    noticesAt = { left: r.right - Math.max(200, r.width), right: r.right, top: down ? r.top : r.bottom - tall, bottom: down ? r.top + tall : r.bottom };
   }
+  if (force || placed.some((p, i) => !hudAt[i] || hudAt[i].id !== p.id || Math.abs(hudAt[i].bottom - p.bottom) > 2 || Math.abs(hudAt[i].left - p.left) > 8)) boxes.at = -Infinity;
+  hudAt = placed;
   // The chat log grows up from the bottom: it stops short of the boxes
   // above it (older lines go first, and whole ones).
   const log = $('chatlog');
@@ -2945,7 +2990,33 @@ function layoutHud(force = false) {
     }
   }
 }
-window.addEventListener('resize', () => layoutHud(true));
+/// What the small view keeps clear of: the boxes along the top, the minimap,
+/// the keys, and the notices.
+let noticesAt = null;
+let boxes = { at: -Infinity, list: [] };
+function hudBoxes() {
+  const now = performance.now();
+  if (now - boxes.at < 150) return boxes.list;
+  const els = [$('radar'), ...BARS.map($), $('ringwarn-text'), ...document.querySelectorAll('#touchpad button, #themehud > *')];
+  const more = els.filter((e) => e && e.offsetParent).map((e) => e.getBoundingClientRect()).filter((r) => r.width && r.height);
+  if (noticesAt) more.push(noticesAt);
+  // (The card grows by the other side's health when a fight begins.)
+  const grown = (p) => (p.id === 'followcard' && !document.querySelector('#followcard .foe') ? { ...p, bottom: p.bottom + 44 } : p);
+  boxes = { at: now, list: [...hudAt.map(grown), ...more] };
+  return boxes.list;
+}
+
+window.addEventListener('resize', () => {
+  netstatAt.top = 0;
+  layoutHud(true);
+});
+// A box that grows (the card, when a fight begins) moves the others in the
+// same frame: they never lie on one another. (Not those layoutHud itself
+// makes narrower.)
+const hudSizes = new ResizeObserver(() => {
+  if (game.map) layoutHud(true);
+});
+for (const id of TOP_HUD) if ($(id) && !HUD_SIDESTEP.has(id)) hudSizes.observe($(id));
 
 /// A fresh start (a respawn, a new match): nothing carries over from the
 /// life before — not VIEW (aiming), not an open inventory or map, no key
@@ -4047,7 +4118,8 @@ function snapSummary(now) {
   return { rate: 1000 / mean, mean, sd, maxGap: Math.max(...gaps), age: now - t[t.length - 1] };
 }
 
-function netLines(now) {
+/// The rows of :net. `short`: for a narrow screen, each on a line of its own.
+function netLines(now, short = false) {
   const c = game.conn;
   if (!c || !c.stats) return ['(接続していません)'];
   const st = c.stats;
@@ -4058,7 +4130,7 @@ function netLines(now) {
   const rows = [
     ['接続', `${st.kind}${st.url ? `  ${st.url}` : ''}`],
     ['Ping', r ? `${f(r.last)} ms (平均 ${f(r.avg)} · 最小 ${f(r.min)} · 最大 ${f(r.max)} · ゆれ ${f(r.jitter)} ms)` : '(測定中)'],
-    ['受信', sn ? `${sn.rate.toFixed(1)} 回/秒 (サーバーの送信 ${sp ? sp.snap_rate : 20} Hz) · 間隔 ${f(sn.mean)} ± ${f(sn.sd)} ms · 最大の空き ${f(sn.maxGap)} ms` : '(測定中)'],
+    ['受信', sn ? `${sn.rate.toFixed(1)} 回/秒${short ? '' : ` (サーバーの送信 ${sp ? sp.snap_rate : 20} Hz)`} · 間隔 ${f(sn.mean)} ± ${f(sn.sd)} ms · 最大${short ? '' : 'の空き'} ${f(sn.maxGap)} ms` : '(測定中)'],
     ['通信量', `下り ${fmtBytes(Math.round(netStats.rateIn))}/s · 上り ${fmtBytes(Math.round(netStats.rateOut))}/s · ${netStats.msgRate.toFixed(0)} メッセージ/秒`],
     ['合計', `下り ${fmtBytes(st.bytesIn)} (${st.msgsIn}) · 上り ${fmtBytes(st.bytesOut)} (${st.msgsOut})`],
   ];
@@ -4082,7 +4154,7 @@ function updateNetStats(now) {
     }
     netStats.last = { ...c.stats };
     netStats.at = now;
-    if (on) el.textContent = netLines(now).slice(1, 4).map((row) => row.join('  ')).join('\n');
+    if (on) el.textContent = netLines(now, window.innerWidth <= 640).slice(1, 4).map((row) => row.join('  ')).join('\n');
   }
 }
 
@@ -4269,38 +4341,163 @@ function setAuto(on) {
   game.autoFree = false;
 }
 
-/// The wipe (the followed player's own view, small, bottom right) while the
-/// automatic camera is on: only where there is room for it.
-function pipRect() {
-  if (!settings.get('autopip') || touch.active || vim.mode === 'map') return null;
-  const W = window.innerWidth;
-  const H = window.innerHeight;
-  if (W < 900 || H < 540) return null;
-  const w = Math.round(Math.max(280, Math.min(440, W * 0.26)));
-  const h = Math.round((w * 9) / 16);
-  return { x: W - w - 14, y: H - h - frameInsets().bottom - 20, w, h };
+/// The small views (callout.js): what players shown from above see themselves,
+/// in windows beside them, with a line between. id → { at: the Callout, el,
+/// wire, marks, since }.
+const pips = new Map();
+
+/// Seen from the sky: the `n` nearest to the middle of the screen, not behind
+/// a box (and it stays with them until others are a good deal nearer).
+function underMiddle(players, cam, n) {
+  const area = viewArea();
+  const W = area.right - area.left;
+  const H = area.bottom - area.top;
+  const covered = hudBoxes();
+  return players
+    .map((p) => {
+      const at = project(cam, { x: p.x, y: p.y + 1, z: p.z }, W, H);
+      if (!at) return null;
+      const [x, y] = [at.x + area.left, at.y + area.top];
+      if (covered.some((b) => x > b.left - 9 && x < b.right + 9 && y > b.top - 9 && y < b.bottom + 9)) return null;
+      return { p, d: Math.hypot(at.x - W / 2, at.y - H / 2) - (pips.has(p.id) ? 50 : 0) };
+    })
+    .filter((q) => q && q.d < Math.max(W, H) * 0.45)
+    .sort((a, b) => a.d - b.d)
+    .slice(0, n)
+    .map((q) => q.p);
 }
 
-let pipKey = '';
-function showPip(rect, name = '') {
-  const key = rect ? `${rect.x},${rect.y},${rect.w},${rect.h}` : '';
-  if (rect) setText($('pip-name'), `${name} の視点`);
-  if (key === pipKey) return;
-  pipKey = key;
-  const el = $('pip');
-  show('pip', !!rect);
-  // Balloons stack above the wipe instead of over it.
-  document.body.style.setProperty('--pip', rect ? `${rect.h + 14}px` : '0px');
-  if (!rect) return;
-  el.style.left = `${rect.x}px`;
-  el.style.top = `${rect.y}px`;
-  el.style.width = `${rect.w}px`;
-  el.style.height = `${rect.h}px`;
+/// How many small views at once: as the screen has room for, and one when the
+/// page cannot keep up (each is another picture to draw).
+/// (`always`: whatever it costs, for ?debug.)
+const pipBudget = { ms: 16, few: false, always: false };
+function pipCount(dt) {
+  pipBudget.ms += (Math.min(0.2, dt) * 1000 - pipBudget.ms) * 0.02;
+  if (pipBudget.ms > 34) pipBudget.few = true;
+  else if (pipBudget.ms < 24) pipBudget.few = false;
+  if (pipBudget.few && !pipBudget.always) return 1;
+  if (!game.sky) return 2;
+  const { innerWidth: W, innerHeight: H } = window;
+  return Math.min(W, H) < 500 ? 2 : Math.min(W, H) < 900 ? 3 : 4;
+}
+
+/// Where in the view there is nothing over a player, from −1 to 1 across and
+/// down: for the one the automatic camera shows (less what the small view
+/// takes over them), and for whom they are up against, who is farther off and
+/// so higher up: over the notices and the keys.
+function freeView() {
+  const area = viewArea();
+  const wide = area.right - area.left;
+  const tall = area.bottom - area.top;
+  const near = freeArea(area, hudBoxes());
+  const middle = area.top + tall / 2;
+  const far = freeArea(area, hudBoxes().filter((b) => b.top < middle - tall * 0.05));
+  far.bottom = Math.min(far.bottom, noticesAt ? Math.max(noticesAt.top, middle) : far.bottom);
+  // (On an upright screen it has no room beside them.)
+  const over = wide < tall ? windowSize(wide, tall).h + 16 : 0;
+  if (settings.get('autopip') && near.bottom - near.top - over > tall * 0.32) near.top += over;
+  return [near, far].map((r) => ({
+    left: ((r.left - area.left) / wide) * 2 - 1,
+    right: ((r.right - area.left) / wide) * 2 - 1,
+    top: ((r.top - area.top) / tall) * 2 - 1,
+    bottom: ((r.bottom - area.top) / tall) * 2 - 1,
+  }));
+}
+
+/// The view on the page (px).
+function viewArea() {
+  const f = frameInsets();
+  return { left: f.left, right: window.innerWidth, top: f.top, bottom: window.innerHeight - f.bottom };
+}
+
+/// The windows for `players` (the first is the one that counts most) this
+/// frame. `away`: the camera is still on its way to them. Returns those shown:
+/// [{ p, rect }].
+function placePips(players, cam, dt, away) {
+  const wanted = settings.get('autopip') && vim.mode !== 'map' ? players : [];
+  const area = viewArea();
+  const spots = wanted.map((p) => {
+    const on = project(cam, { x: p.x, y: p.y + 1.1, z: p.z }, area.right - area.left, area.bottom - area.top);
+    const at = on && { x: on.x + area.left, y: on.y + area.top, scale: on.scale };
+    return { p, at: at && at.x > area.left && at.x < area.right && at.y > area.top && at.y < area.bottom ? at : null };
+  });
+  const taken = [];
+  const shown = [];
+  for (const { p, at } of spots) {
+    if (!at && !away) continue;
+    let pip = pips.get(p.id);
+    if (!pip) pips.set(p.id, (pip = makePip()));
+    // Nobody's body is covered: not theirs, nor another's who is shown.
+    const others = spots.filter((q) => q.p !== p && q.at).map((q) => bodyBox(q.at));
+    const rect = pip.callout.update(dt, { at: away ? null : at, area, boxes: [...hudBoxes(), ...taken], bodies: others, small: shown.length > 0 });
+    if (!rect) continue;
+    taken.push({ left: rect.x, right: rect.x + rect.w, top: rect.y, bottom: rect.y + rect.h });
+    // Around someone small a ring, else from their shoulder.
+    const ring = at && at.scale < 14 ? 9 : 0;
+    drawPip(pip, nameOf(p.id), rect, away ? null : at, ring);
+    shown.push({ p, rect });
+  }
+  for (const [id, pip] of pips) {
+    if (shown.some((q) => q.p.id === id)) continue;
+    pip.el.remove();
+    pip.wire.remove();
+    pips.delete(id);
+  }
+  return shown;
+}
+
+function makePip() {
+  const el = document.createElement('div');
+  el.className = 'pip';
+  el.innerHTML = '<span class="pip-name"></span><b class="pip-mark mark"></b>';
+  $('hud').insertBefore(el, $('netstat'));
+  const wire = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+  wire.innerHTML = '<path class="edge"/><circle class="edge"/><path/><circle/>';
+  $('wire').append(wire);
+  return { callout: new Callout(), el, wire, marks: new Map(), key: '' };
+}
+
+/// The frame of a small view, and its line from the player at `at` (null:
+/// not in sight), with a ring around them or from their shoulder.
+function drawPip(pip, name, rect, at, ring) {
+  const { el, wire: g } = pip;
+  setText(el.firstChild, name);
+  const line = at && wire(at, rect, ring || Math.min(40, at.scale * 0.34));
+  const key = JSON.stringify([rect, line]);
+  if (key === pip.key) return;
+  pip.key = key;
+  for (const [k, v] of Object.entries({ left: rect.x, top: rect.y, width: rect.w, height: rect.h })) el.style[k] = `${v}px`;
+  g.style.display = line ? '' : 'none';
+  if (!line) return;
+  const d = `M${line.map((q) => q.map((v) => v.toFixed(1)).join(' ')).join('L')}`;
+  for (const l of g.querySelectorAll('path')) l.setAttribute('d', d);
+  const [x, y] = ring ? [at.x, at.y] : line[0];
+  for (const c of g.querySelectorAll('circle')) {
+    c.setAttribute('cx', x.toFixed(1));
+    c.setAttribute('cy', y.toFixed(1));
+    c.setAttribute('r', ring || 3);
+    c.classList.toggle('ring', !!ring);
+  }
+}
+
+/// A mark in the small view of player `id`, if there is one: 'hit', 'head',
+/// 'kill' or 'hurt'.
+function pipMark(id, kind) {
+  const pip = pips.get(id);
+  if (!pip) return;
+  const { el, marks } = pip;
+  const group = kind === 'hurt' ? 'hurt' : 'hit';
+  // (The mark of a kill stays its time, as in hitMark.)
+  if (group === 'hit' && kind !== 'kill' && el.dataset.mark === 'kill' && el.classList.contains('hit')) return;
+  clearTimeout(marks.get(group));
+  if (group === 'hit') el.dataset.mark = kind;
+  el.classList.add(group);
+  marks.set(group, setTimeout(() => el.classList.remove(group), MARK_MS[kind]));
 }
 
 function stopWatching() {
   show('followcard', false);
-  showPip(null);
+  placePips([], null, 0, false);
   game.auto = false;
   game.watching = false;
   game.follow = null;
@@ -4360,7 +4557,7 @@ function watchFrame(now, dt) {
   let auto = null;
   if (game.auto) {
     const alive = [...view.values()].filter((p) => p.alive && p.id !== game.myId);
-    auto = director().update(now / 1000, dt, alive);
+    auto = director().update(now / 1000, dt, alive, renderer.camera.aspect, ...freeView());
     if (auto) {
       game.free = null;
       game.sky = null;
@@ -4389,9 +4586,15 @@ function watchFrame(now, dt) {
   renderer.labelScale = game.sky ? Math.max(1, game.sky.h / 22) : 1;
   for (const [id, p] of view) {
     if (id === game.myId) continue;
-    // The automatic camera marks the one it follows (yellow ▼).
-    const mark = auto ? (p.alive && id === auto.subject ? 'spotted' : null) : game.sky ? (p.alive ? 'seen' : null) : markOf(id, p, now);
-    renderer.setPlayer(id, p, nameOf(id), mark);
+    // The automatic camera marks the one it follows (yellow ▼) and whom they
+    // are up against (red), the others in sight smaller. From above with the
+    // free camera or from the sky: everyone, whatever is in between.
+    const pair = auto && p.alive && (id === auto.subject ? 'spotted' : id === auto.rival ? 'seen' : null);
+    const mark = pair || (game.sky || (game.free && !auto) ? (p.alive && settings.get('markers') ? 'seen' : null) : markOf(id, p, now));
+    // (Near the automatic camera a name is no larger than from 12 m: whom
+    // they are up against is behind it.)
+    const near = auto ? Math.max(0.3, Math.min(1, Math.hypot(p.x - auto.cam.x, p.y + 2 - auto.cam.y, p.z - auto.cam.z) / 12)) : 1;
+    renderer.setPlayer(id, p, nameOf(id), mark, auto && !pair ? 0.5 : 1, near);
   }
   renderer.setTanks(interpolatedTanks(now), game.specs && game.specs.tank_hp, null, tankLabel);
   renderer.setRing(game.ring);
@@ -4405,27 +4608,29 @@ function watchFrame(now, dt) {
       z: t.z,
       yaw: t.yaw,
       pitch: t.pitch,
-      fov: !t.ads ? settings.get('fov') : sightFov(inTank ? TANK.ads : gun ? gun.ads : 360),
+      fov: !t.ads ? settings.get('fov') : sightFov(inTank ? (t.scope ? TANK.scope : TANK.ads) : gun ? (t.scope ? gun.scope : gun.ads) : 360),
     };
   };
   let cam;
   let vm = { ads: 0, hide: true, bob: 0, kick: 0 };
   let scoped = false;
-  let inset = null;
+  let small = [];
+  // The small views: what those shown from above see, gun and all.
+  const insets = (players, away) =>
+    placePips(players, cam, dt, away).map(({ p, rect }) => {
+      const flash = performance.now() - (muzzleAt.get(p.id) || -1e9) < 50;
+      const inTank = p.tank != null;
+      const scope = p.ads && p.gun === 'sr';
+      // (The frame is placed on the page, the view in the canvas.)
+      const at = frameInsets();
+      return { cam: eyesOf(p), rect: { ...rect, x: rect.x - at.left, y: rect.y - at.top }, hide: p.id, vm: { held: inTank ? null : p.gun, ads: p.ads ? 1 : 0, kick: flash ? 0.04 : 0, flash, hide: inTank || scope } };
+    });
   if (auto) {
     cam = auto.cam;
     renderer.setHeld(null);
-    const rect = target && target.alive ? pipRect() : null;
-    if (rect) {
-      // The wipe: what the followed player sees, gun and all.
-      const flash = performance.now() - (muzzleAt.get(target.id) || -1e9) < 50;
-      const inTank = target.tank != null;
-      const scope = target.ads && target.gun === 'sr';
-      // (The frame is placed on the page, the view in the canvas.)
-      const at = frameInsets();
-      inset = { cam: eyesOf(target), rect: { ...rect, x: rect.x - at.left, y: rect.y - at.top }, hide: target.id, vm: { held: inTank ? null : target.gun, ads: target.ads ? 1 : 0, kick: flash ? 0.04 : 0, flash, hide: inTank || scope } };
-    }
-    showPip(rect, target ? nameOf(target.id) : '');
+    // The one it shows, and whom they are up against once the camera is there.
+    const other = !auto.flying && auto.rival != null && pipCount(dt) > 1 ? view.get(auto.rival) : null;
+    small = insets([target, other].filter((p) => p && p.alive), auto.flying);
   } else if (game.sky) {
     const k = game.sky;
     if (game.turnLeft) {
@@ -4453,6 +4658,7 @@ function watchFrame(now, dt) {
     const cy = Math.max(ground - k.h * Math.sin(k.pitch), game.world.height(cx, cz) + 2);
     cam = { x: cx, y: cy, z: cz, yaw: k.yaw, pitch: k.pitch, fov: settings.get('fov'), lift: cy - ground };
     renderer.setHeld(null);
+    small = insets(underMiddle([...view.values()].filter((p) => p.alive && p.id !== game.myId), cam, pipCount(dt)), false);
   } else if (game.free || !target) {
     const f = game.free;
     if (game.turnLeft) {
@@ -4485,7 +4691,7 @@ function watchFrame(now, dt) {
     // Their shots kick the gun as your own do (see 'shot').
     vm = { ads: target.ads ? 1 : 0, hide: scoped || inTank, bob: 0, kick: game.kick };
   }
-  if (!auto) showPip(null);
+  if (!auto && !game.sky) placePips([], null, 0, false);
   show('scope', scoped);
   // In their hands as in yours: the gun's own sight while they aim.
   const aiming = !!target && target.ads;
@@ -4500,7 +4706,7 @@ function watchFrame(now, dt) {
   game.fov = cam.fov;
   game.kick = settings.get('bob') ? Math.max(0, game.kick - dt * 0.6) : 0;
   renderer.updateEffects(dt);
-  renderer.render(cam, vm, inset);
+  renderer.render(cam, vm, small);
   sound.listener(cam.x, cam.y, cam.z, cam.yaw, cam.pitch || 0);
   if (vim.mode === 'map') drawMap();
 }
@@ -4621,8 +4827,9 @@ function markOf(id, p, now) {
   if (!settings.get('markers') || !game.world) return null;
   const dx = p.x - game.pos.x;
   const dz = p.z - game.pos.z;
-  const dist = Math.hypot(dx, dz);
-  if (dist > 150 || Math.abs(bearing(dx, dz, game.yaw)) > (game.fov * DEG) * 0.75) return null;
+  // (Those watching see them however far off, and looking down too, where
+  // someone behind the camera may be in the picture.)
+  if (!game.watching && (Math.hypot(dx, dz) > 150 || Math.abs(bearing(dx, dz, game.yaw)) > (game.fov * DEG) * 0.75)) return null;
   // Line of sight, checked a few times a second per enemy.
   const c = game.seen.get(id);
   if (c && now - c.t < 150) return c.v ? 'seen' : null;
@@ -4818,7 +5025,7 @@ for (const [id, fn] of Object.entries(CLOSERS)) {
 }
 
 // ?debug: expose the state for automated browser tests (nothing else changes).
-if (new URLSearchParams(location.search).has('debug')) window.vimfps = { game, settings, profile, sourceText, importBundle, skins, bench, onMessage: (m) => onMessage(m), startPractice, addTextures, touch: () => touch.scene, sound };
+if (new URLSearchParams(location.search).has('debug')) window.vimfps = { game, settings, profile, sourceText, importBundle, skins, bench, onMessage: (m) => onMessage(m), startPractice, addTextures, touch: () => touch.scene, sound, pipBudget };
 
 /// Asks the host whose page this is what it is, and what it has set for
 /// everyone. On any other page (GitHub Pages, file://) there is none: only

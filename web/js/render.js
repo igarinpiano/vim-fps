@@ -371,17 +371,20 @@ function triangle(fill, line) {
   return tex;
 }
 
+/// How large a ▼ is on the screen, at whatever distance.
+const MARKER = 0.035;
 function makeMarker() {
   const mat = new THREE.SpriteMaterial({ map: triangle('#ffffff', '#000000'), depthTest: false, transparent: true, sizeAttenuation: false, fog: false });
   const s = new THREE.Sprite(mat);
-  s.scale.set(0.035, 0.035, 1);
+  s.scale.set(MARKER, MARKER, 1);
   s.renderOrder = 10;
   s.layers.set(LABEL_LAYER);
   return s;
 }
 
 /// mark: a colour, or [fill, line].
-function paintMarker(s, mark) {
+function paintMarker(s, mark, size) {
+  s.scale.set(MARKER * size, MARKER * size, 1);
   const two = Array.isArray(mark);
   s.material.map = two ? triangle(...mark) : triangle('#ffffff', '#000000');
   s.material.color.setHex(two ? 0xffffff : mark);
@@ -950,7 +953,8 @@ export class Renderer {
   }
 
   /// A number rising from where a hit landed.
-  damageNumber(pos, dmg, head) {
+  /// `of`: who was hit (not shown in the small view through their eyes).
+  damageNumber(pos, dmg, head, of = null) {
     const text = String(Math.round(dmg));
     const style = this.look.labels;
     const s = labelSprite(text, style, { color: head ? style.head : style.damage, paper: null, edge: style.damageEdge, scale: head ? 1.6 : 1.2, over: true });
@@ -958,7 +962,7 @@ export class Renderer {
     s.position.set(pos.x + (Math.random() - 0.5) * 0.4, pos.y, pos.z);
     this.scene.add(s);
     const anim = this.s.get('uianim');
-    this.effects.push({ obj: s, t: 0, life: anim ? 0.9 : 0.6, kind: anim ? 'rise' : 'static', y: pos.y });
+    this.effects.push({ obj: s, t: 0, life: anim ? 0.9 : 0.6, kind: anim ? 'rise' : 'static', y: pos.y, of });
   }
 
   /// Hide one player's body (the one a spectator looks through).
@@ -1172,14 +1176,16 @@ export class Renderer {
   }
 
   /// mark: null, 'seen' (in view) or 'spotted' (marked with *, shows through walls).
-  setPlayer(id, st, name, mark = null) {
+  /// mark: 'spotted' or 'seen' for a ▼ over them, `size` times as large.
+  /// plate: how large their name and health are.
+  setPlayer(id, st, name, mark = null, size = 1, plate = 1) {
     const p = this.ensurePlayer(id, name);
     p.marker.visible = !!mark && st.alive;
     drawPlate(p.label, p.name, st.hp, this.s.get('nameplates'), this.s.get('hpbars'), this.look.labels);
-    const ls = this.labelScale || 1;
+    const ls = (this.labelScale || 1) * plate;
     if (!p.label.userData.base) p.label.userData.base = p.label.scale.clone();
     p.label.scale.copy(p.label.userData.base).multiplyScalar(ls);
-    if (mark) paintMarker(p.marker, this.look.marks[mark]);
+    if (mark) paintMarker(p.marker, this.look.marks[mark], size);
     // The cardboard gun of their kind (:set cardboard), or a box as long
     // as the gun.
     const key = this.s.get('cardboard') && this.muzzles[st.gun] != null ? st.gun : 'plain';
@@ -1368,10 +1374,10 @@ export class Renderer {
   }
 
   /// cam: {x,y,z,yaw,pitch,fov}, vm: {ads 0..1, hide, bob, kick}
-  /// inset (optional): a second, small view drawn over the first —
+  /// insets (optional): small views drawn over the first —
   /// {cam, rect: {x, y, w, h} in CSS pixels from the top left, hide: the id
   /// of the player whose eyes it looks through}.
-  render(cam, vm, inset = null) {
+  render(cam, vm, insets = []) {
     this.stale = false;
     // The fog starts farther away the higher the camera (the sky view).
     const lift = Math.max(0, cam.lift || 0);
@@ -1409,7 +1415,7 @@ export class Renderer {
       if (wide) this.renderFisheye(cam);
       else r.render(scene, camera);
     }
-    if (inset) this.renderInset(inset);
+    for (const inset of insets) this.renderInset(inset);
   }
 
   /// Only the labels, over a processed picture (`view`: what Post.frame
@@ -1580,6 +1586,9 @@ export class Renderer {
     const body = hide != null ? this.players.get(hide) : null;
     const shown = body && body.group.visible;
     if (body) body.group.visible = false;
+    // (And the numbers of the hits on them, right before their eyes.)
+    const numbers = hide != null ? this.effects.filter((e) => e.of === hide) : [];
+    for (const e of numbers) e.obj.visible = false;
     const shownVm = this.viewmodel.visible;
     const held = this.held;
     const flash = this.flash.visible;
@@ -1612,6 +1621,7 @@ export class Renderer {
       r.setViewport(0, 0, size.x, size.y);
     }
     if (body) body.group.visible = shown;
+    for (const e of numbers) e.obj.visible = true;
     if (pose) {
       this.camera.add(this.hands);
       this.setHeld(held);

@@ -74,7 +74,7 @@ export const OPTIONS = {
   killcam: { type: 'bool', def: true, desc: '復活なしで倒されたら、倒した相手の視点で観戦 (off: 自由視点)' },
   autojoin: { own: true, type: 'bool', def: true, desc: 'ホストのページでオフライン練習中に、管理者がサーバーの試合を始めたら自動で参加する (off: 知らせるだけ。:join で参加)' },
   autocam: { type: 'bool', def: true, desc: '観戦を自動カメラ (3D の中継視点。選手を自動で切り替え) で始める (観戦中は a で切り替え)' },
-  autopip: { type: 'bool', def: true, desc: '自動カメラ中、追っている選手の視点を小窓 (ワイプ) で表示 (画面が広いときだけ)' },
+  autopip: { type: 'bool', def: true, desc: '上から見ているとき (自動カメラ・空から)、選手と相手の視点を小窓で表示' },
   dmgnum: { type: 'bool', def: true, desc: '当てたダメージを数字で表示' },
   nameplates: { type: 'bool', def: true, desc: '頭上に名前を表示' },
   cardboard: { type: 'bool', def: true, desc: '段ボールの銃を、地面に落ちている銃と他の選手が持つ銃 (観戦や上から見下ろす視点で見えるもの) にも使う (off: 自分や観戦中の選手が手に持つ銃だけ)' },

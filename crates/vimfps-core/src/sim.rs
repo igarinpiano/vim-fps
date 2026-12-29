@@ -276,11 +276,24 @@ pub struct BotSkill {
     /// cover behind one when hurt, holds still to heal, throws grenades at
     /// tanks.
     pub tactics: bool,
+    /// Aims at far targets with the second stage, as people do.
+    pub scopes: bool,
     /// Sees that a wall stands between it and where it is going, and plans
     /// the way round (out through the door) before walking. Without this it
     /// walks straight at the goal and finds the way only after bumping into
     /// something for a while.
     pub plans: bool,
+}
+
+/// Farther than this (m) a bot that knows how goes on to the second stage, and
+/// back when it is nearer than the other.
+const BOT_SCOPE: (f32, f32) = (55.0, 45.0);
+
+/// The stage a bot aims at someone `dist` metres away with, having been at
+/// `now`.
+fn bot_stage(skill: &BotSkill, now: u8, dist: f32) -> u8 {
+    let from = if now == 2 { BOT_SCOPE.1 } else { BOT_SCOPE.0 };
+    if skill.scopes && dist > from { 2 } else { 1 }
 }
 
 pub fn bot_skill(level: u8) -> BotSkill {
@@ -294,6 +307,7 @@ pub fn bot_skill(level: u8) -> BotSkill {
             tank_reach: 30.0,
             tank_chance: 0.3,
             tactics: false,
+            scopes: false,
             plans: false,
         },
         2 => BotSkill {
@@ -305,6 +319,7 @@ pub fn bot_skill(level: u8) -> BotSkill {
             tank_reach: 30.0,
             tank_chance: 0.3,
             tactics: false,
+            scopes: false,
             plans: false,
         },
         3 => BotSkill {
@@ -316,6 +331,7 @@ pub fn bot_skill(level: u8) -> BotSkill {
             tank_reach: 30.0,
             tank_chance: 0.3,
             tactics: false,
+            scopes: true,
             plans: true,
         },
         4 => BotSkill {
@@ -327,6 +343,7 @@ pub fn bot_skill(level: u8) -> BotSkill {
             tank_reach: 60.0,
             tank_chance: 0.6,
             tactics: true,
+            scopes: true,
             plans: true,
         },
         _ => BotSkill {
@@ -338,6 +355,7 @@ pub fn bot_skill(level: u8) -> BotSkill {
             tank_reach: 90.0,
             tank_chance: 0.8,
             tactics: true,
+            scopes: true,
             plans: true,
         },
     }
@@ -353,6 +371,9 @@ pub const MAX_SPECTATORS: usize = 200;
 pub enum Target {
     All,
     One(ClientId),
+    /// Those who are watching (`Room::is_watching`), and whoever runs the
+    /// match.
+    Watchers,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1363,18 +1384,14 @@ impl Room {
             dmg: r2(dmg),
             from,
         };
-        if driver != Some(attacker) {
-            self.send(Target::One(attacker), hit.clone());
-        }
-        if let Some(d) = driver {
-            self.send(Target::One(d), hit);
-            if let Some(b) = self.players.get_mut(&d).and_then(|p| p.bot.as_mut())
-                && attacker != d
-                && b.target.is_none()
-            {
-                b.target = Some(attacker);
-                b.reaction = 0.35;
-            }
+        self.tell_hit(attacker, driver, hit);
+        if let Some(d) = driver
+            && attacker != d
+            && let Some(b) = self.players.get_mut(&d).and_then(|p| p.bot.as_mut())
+            && b.target.is_none()
+        {
+            b.target = Some(attacker);
+            b.reaction = 0.35;
         }
         if !dead {
             return;
@@ -1454,6 +1471,26 @@ impl Room {
 
     fn send(&mut self, to: Target, msg: ServerMsg) {
         self.out.push((to, msg));
+    }
+
+    /// A hit: for the two it is between, and for those watching (who may be
+    /// looking through the eyes of either).
+    fn tell_hit(&mut self, attacker: ClientId, victim: Option<ClientId>, hit: ServerMsg) {
+        for id in [Some(attacker), victim.filter(|v| *v != attacker)]
+            .into_iter()
+            .flatten()
+        {
+            // (Whoever is out, or the grenade of one who left: told below.)
+            if !self.is_watching(id) {
+                self.send(Target::One(id), hit.clone());
+            }
+        }
+        self.send(Target::Watchers, hit);
+    }
+
+    /// Whether this one only watches: as a spectator, or out of the round.
+    pub fn is_watching(&self, id: ClientId) -> bool {
+        self.players.get(&id).is_some_and(Player::watching)
     }
 
     fn sys(&mut self, text: String) {
@@ -3201,10 +3238,7 @@ impl Room {
             dmg,
             from,
         };
-        self.send(Target::One(attacker), hit.clone());
-        if attacker != victim {
-            self.send(Target::One(victim), hit);
-        }
+        self.tell_hit(attacker, Some(victim), hit);
         if let Some(b) = &mut self.players.get_mut(&victim).unwrap().bot {
             // Bots turn toward whoever shoots them.
             if attacker != victim && b.target.is_none() {
@@ -3419,15 +3453,20 @@ impl Room {
                 mv: p.vel.length_xz() > 0.5 && p.tank.is_none(),
                 gun: p.inv.held_gun(),
                 hp: None,
+                scope: false,
                 tank: p.tank,
             })
             .collect();
-        // Those watching also see everyone's health.
+        // Those watching also see everyone's health, and how far they zoom.
         let watched: Vec<PlayerState> = players
             .iter()
-            .map(|st| PlayerState {
-                hp: self.players.get(&st.id).map(|p| p.hp.max(0.0).ceil()),
-                ..st.clone()
+            .map(|st| {
+                let p = self.players.get(&st.id);
+                PlayerState {
+                    hp: p.map(|p| p.hp.max(0.0).ceil()),
+                    scope: p.is_some_and(|p| p.input.ads && p.input.zoom == 2),
+                    ..st.clone()
+                }
             })
             .collect();
         let grenades = self.grenade_states();
@@ -3905,7 +3944,7 @@ impl Room {
                         p.input = InputState {
                             sneak: true,
                             ads: true,
-                            zoom: 1,
+                            zoom: bot_stage(&skill, p.input.zoom, dist),
                             fire: ready && aimed,
                             ..Default::default()
                         };
@@ -3934,7 +3973,7 @@ impl Room {
                     let shoot = ready && aimed && !dry;
                     p.input = InputState {
                         ads: true,
-                        zoom: 1,
+                        zoom: bot_stage(&skill, p.input.zoom, dist),
                         fire: shoot,
                         ..Default::default()
                     };
@@ -4393,6 +4432,82 @@ mod tests {
         let drop = drop_at(dist, Gun::Sr.stats().muzzle_velocity);
         let (_, head) = long_shot(dist, (0.07 + drop).atan2(dist)).expect("hit");
         assert!(head, "aiming over by the drop should hit the head");
+    }
+
+    #[test]
+    fn bots_go_on_to_the_second_stage_for_far_targets() {
+        let (strong, weak) = (bot_skill(3), bot_skill(2));
+        assert_eq!(bot_stage(&strong, 0, 30.0), 1);
+        assert_eq!(bot_stage(&strong, 0, 80.0), 2);
+        assert_eq!(bot_stage(&weak, 0, 80.0), 1, "not for weak ones");
+        // Between the two it stays as it is: no going to and fro.
+        assert_eq!(bot_stage(&strong, 1, 50.0), 1);
+        assert_eq!(bot_stage(&strong, 2, 50.0), 2);
+    }
+
+    #[test]
+    fn those_watching_see_the_second_stage() {
+        let mut r = room();
+        let a = r.join("a", None, PROTOCOL, false).unwrap();
+        let b = r.join("b", None, PROTOCOL, false).unwrap();
+        let w = r.join("watcher", None, PROTOCOL, true).unwrap();
+        let mut seen = |id: ClientId, ads: bool, zoom: u8| {
+            let p = r.players.get_mut(&a).unwrap();
+            p.input = InputState {
+                ads,
+                zoom,
+                ..Default::default()
+            };
+            r.drain();
+            r.snapshot();
+            r.drain()
+                .into_iter()
+                .find_map(|(to, m)| match m {
+                    ServerMsg::Snap { players, .. } if to == Target::One(id) => {
+                        players.into_iter().find(|p| p.id == a).map(|p| p.scope)
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert!(seen(w, true, 2));
+        assert!(!seen(w, true, 1) && !seen(w, false, 2));
+        assert!(!seen(b, true, 2), "those playing are not told");
+    }
+
+    #[test]
+    fn those_watching_are_told_of_every_hit() {
+        let mut r = room();
+        let a = r.join("a", None, PROTOCOL, false).unwrap();
+        let b = r.join("b", None, PROTOCOL, false).unwrap();
+        let c = r.join("c", None, PROTOCOL, false).unwrap();
+        let w = r.join("watcher", None, PROTOCOL, true).unwrap();
+        assert!(r.is_watching(w) && !r.is_watching(a) && !r.is_watching(c));
+        for id in [a, b] {
+            r.players.get_mut(&id).unwrap().protect = 0.0;
+        }
+        r.drain();
+        let hits = |r: &mut Room| -> Vec<Target> {
+            r.drain()
+                .into_iter()
+                .filter(|(_, m)| matches!(m, ServerMsg::Hit { .. }))
+                .map(|(to, _)| to)
+                .collect()
+        };
+        let gun = Cause::Gun(Gun::Ar);
+        r.damage(b, a, 10.0, false, gun.clone(), Vec3::ZERO, None);
+        assert_eq!(
+            hits(&mut r),
+            [Target::One(a), Target::One(b), Target::Watchers],
+            "the two it is between, and those watching; not the third"
+        );
+        // The ring, or one's own grenade: once.
+        r.damage(b, b, 5.0, false, Cause::Ring, Vec3::ZERO, None);
+        assert_eq!(hits(&mut r), [Target::One(b), Target::Watchers]);
+        // Out of the round, one is among those watching: not told twice.
+        r.players.get_mut(&a).unwrap().out = true;
+        r.damage(b, a, 5.0, false, gun, Vec3::ZERO, None);
+        assert_eq!(hits(&mut r), [Target::One(b), Target::Watchers]);
     }
 
     #[test]

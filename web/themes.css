@@ -30,7 +30,7 @@ html[data-theme] svg.px { display: inline-block; height: 1em; max-width: 100%; v
 html[data-theme] body[data-scene="title"] :is(#tb-weapon, #tb-items, #tb-hp) { display: none; }
 
 /* What stands in for the task bar is seen through a scope as well (which is
-   at 4, over the rest). */
+   at 2: over what has no place of its own). */
 html[data-theme="gta6"] :is(#th-tl, #th-tr, #start, #tray, #tb-showcmd),
 html[data-theme="minecraft"] :is(#themehud, #start, #tray, #tb-showcmd),
 html[data-theme="rpg"] :is(#th-tl, #taskbar) { z-index: 5; }
@@ -148,8 +148,8 @@ html[data-theme="95"] {
   & body.uianim #ringwarn { animation: none; }
   & #ringwarn span { padding: 14px 18px 12px 54px; min-height: 48px; border-radius: 0; color: #000; font-weight: 400; font-size: 13px; text-align: left; box-shadow: var(--up);
     background: #c0c0c0 no-repeat 14px 8px url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='32' height='30' viewBox='0 0 32 30' shape-rendering='crispEdges'><path d='M14 1h4v1h1v2h1v2h1v2h1v2h1v2h1v2h1v2h1v2h1v2h1v2h1v3h-1v1H3v-1H2v-3h1v-2h1v-2h1v-2h1v-2h1v-2h1v-2h1V8h1V6h1V4h1V2h2z'/><path fill='%23ff0' d='M14 3h4v2h1v2h1v2h1v2h1v2h1v2h1v2h1v2h1v2h1v3H4v-3h1v-2h1v-2h1v-2h1v-2h1v-2h1V9h1V7h1V5h2z'/><path d='M14 8h4v6h-1v3h-2v-3h-1zM14 19h4v3h-4z'/></svg>"); }
-  & #pip { border: 3px solid #c0c0c0; border-radius: 0; box-shadow: 0 0 0 1px #808080, 1px 1px 0 1px #000; }
-  & #pip-name { border-radius: 0; background: #000080; font-weight: 700; }
+  & .pip { border: 3px solid #c0c0c0; border-radius: 0; box-shadow: 0 0 0 1px #808080, 1px 1px 0 1px #000; }
+  & .pip-name { border-radius: 0; background: #000080; font-weight: 700; }
   & #netstat { border-radius: 0; background: #000; color: #c0c0c0; }
   & #radar { border: 0; border-radius: 0; padding: 2px; background: #c0c0c0; box-shadow: var(--field), 0 0 0 1px #c0c0c0, 0 0 0 2px #000; }
   & #touchpad button { border: 0; border-radius: 0; background: rgba(192, 192, 192, 0.9); color: #000; box-shadow: var(--up); font-family: var(--mono); }
@@ -308,12 +308,12 @@ html[data-theme="gta6"] {
   & .balloon.err { box-shadow: inset 3px 0 0 #ff3b3b; }
   & #taskbar { display: contents; }
   & #taskbar > .tb:not(.grow) { display: none; }
-  & #start { position: absolute; right: 20px; bottom: calc(34px + var(--pip, 0px)); min-width: 0; padding: 0; background: none; box-shadow: none; color: #fff; font: 800 26px/1 var(--big); letter-spacing: 0.5px; text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9); }
+  & #start { position: absolute; right: 20px; bottom: 34px; min-width: 0; padding: 0; background: none; box-shadow: none; color: #fff; font: 800 26px/1 var(--big); letter-spacing: 0.5px; text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9); }
   & #start .flag { display: none; }
   & #start:is([data-mode="VIEW"]) { color: #ffc266; }
   & #start:is([data-mode="INSERT"], [data-mode="COMMAND"]) { color: #ff8fbb; }
-  & #tb-showcmd { position: absolute; right: 20px; bottom: calc(66px + var(--pip, 0px)); margin: 0; padding: 0; color: #fff; font-size: 20px; text-shadow: 0 1px 3px #000; }
-  & #tray { position: absolute; right: 20px; bottom: calc(14px + var(--pip, 0px)); padding: 0; background: none; border: 0; box-shadow: none; color: rgba(255, 255, 255, 0.85); font-size: 12px; text-shadow: 0 1px 2px #000; }
+  & #tb-showcmd { position: absolute; right: 20px; bottom: 66px; margin: 0; padding: 0; color: #fff; font-size: 20px; text-shadow: 0 1px 3px #000; }
+  & #tray { position: absolute; right: 20px; bottom: 14px; padding: 0; background: none; border: 0; box-shadow: none; color: rgba(255, 255, 255, 0.85); font-size: 12px; text-shadow: 0 1px 2px #000; }
   & #rank { right: 20px; padding: 4px 0; background: none; font-size: 12px; font-weight: 600; text-shadow: 0 1px 2px #000; }
   & #compass { top: 14px; height: 30px; width: min(440px, calc(100vw - 620px)); background: none; border: 0; border-radius: 0; text-shadow: 0 1px 2px #000; -webkit-mask: linear-gradient(90deg, rgba(0, 0, 0, 0.7), #000 25% 75%, rgba(0, 0, 0, 0.7)); mask: linear-gradient(90deg, rgba(0, 0, 0, 0.7), #000 25% 75%, rgba(0, 0, 0, 0.7)); }
   & #compass .tick { color: rgba(255, 255, 255, 0.85); }
@@ -332,15 +332,14 @@ html[data-theme="gta6"] {
   & .xpbar > div { background: var(--sunset); }
   & :is(.hpbar, .hpbar.big) { border: 0; border-radius: 5px; background: rgba(255, 255, 255, 0.18); overflow: hidden; }
   & .hpbar > div { background: var(--pink); }
-  & #hitmarker { font-size: 30px; font-weight: 400; }
-  & #hitmarker.head { color: #ff3b3b; }
+  & #hitmarker:is(.head, .kill) { color: #ff3b3b; }
   & #watchbar { top: 56px; border: 0; border-radius: 8px; background: rgba(10, 4, 18, 0.78); color: #fff; }
   & #followcard { left: 20px; top: 16px; }
   & #followcard .titlebar { height: 34px; font-size: 19px; }
   & #followcard .foe { border-color: rgba(255, 255, 255, 0.2); }
   & #followcard .foe .vsx { color: var(--peach); }
-  & #pip { border: 0; border-radius: 12px; box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.7), 0 6px 18px rgba(0, 0, 0, 0.55); overflow: hidden; }
-  & #pip-name { background: rgba(16, 6, 28, 0.8); }
+  & .pip { border: 0; border-radius: 12px; box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.7), 0 6px 18px rgba(0, 0, 0, 0.55); overflow: hidden; }
+  & .pip-name { background: rgba(16, 6, 28, 0.8); }
   & #ringwarn { box-shadow: inset 0 0 150px 36px rgba(255, 50, 150, 0.6); }
   & #ringwarn span { top: auto; bottom: 25%; background: none; font-size: 19px; text-shadow: 0 0 6px #000, 0 1px 2px #000; }
   & #imewarn { border: 0; border-radius: 8px; background: rgba(10, 4, 18, 0.9); color: #fff; }
@@ -547,8 +546,8 @@ html[data-theme="7"] {
   & #prompt { padding: 6px 14px; border-radius: 5px; background: var(--dark); box-shadow: var(--rim); text-shadow: 0 1px 2px #000; }
   & #ringwarn span { padding: 9px 16px 9px 40px; border-radius: 4px; border: 1px solid #a08a3a; color: #333; font-weight: 400; font-size: 14px;
     background: no-repeat 12px 50% url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='19' height='18' viewBox='0 0 19 18'><path fill='%23f7c51c' stroke='%239a6b00' stroke-linejoin='round' d='M9.5 1L18 16.5H1z'/><path d='M8.5 6h2l-.4 6H8.9zM8.5 13h2v2h-2z'/></svg>"), linear-gradient(180deg, #fffdf0, #f8eec0); box-shadow: 2px 3px 7px rgba(0, 0, 0, 0.45); }
-  & #pip { border: 6px solid rgba(150, 196, 232, 0.6); border-radius: 6px; box-shadow: var(--rim), inset 0 0 0 1px rgba(10, 24, 40, 0.6), 0 4px 16px rgba(0, 0, 0, 0.5); }
-  & #pip-name { color: #000; background: rgba(225, 240, 252, 0.9); }
+  & .pip { border: 6px solid rgba(150, 196, 232, 0.6); border-radius: 6px; box-shadow: var(--rim), inset 0 0 0 1px rgba(10, 24, 40, 0.6), 0 4px 16px rgba(0, 0, 0, 0.5); }
+  & .pip-name { color: #000; background: rgba(225, 240, 252, 0.9); }
   & #radar { border: 0; box-shadow: 0 0 0 1px rgba(10, 24, 40, 0.8), 0 0 0 6px rgba(150, 196, 232, 0.6), 0 0 0 7px rgba(10, 24, 40, 0.7), 0 4px 16px rgba(0, 0, 0, 0.5); }
   & #touchpad button { border-color: rgba(8, 22, 38, 0.75); background: var(--dark); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.4); text-shadow: 0 1px 2px #000; }
   & #touchpad button.fire { background: linear-gradient(180deg, #eab1a4, #d9705c 46%, #b8301a 50%, #d86a48); }
@@ -717,8 +716,8 @@ html[data-theme="vim"] {
   & #followcard .foe { border-color: var(--line); }
   & #followcard .foe .vsx { color: var(--red); }
   & #crosshair { --crosshair: #fff; }
-  & #pip { border: 1px solid var(--line); border-radius: 0; box-shadow: 0 0 0 1px var(--window); }
-  & #pip-name { border-radius: 0; background: #c4c8d0; color: #16181d; }
+  & .pip { border: 1px solid var(--line); border-radius: 0; box-shadow: 0 0 0 1px var(--window); }
+  & .pip-name { border-radius: 0; background: #c4c8d0; color: #16181d; }
   & #radar { border: 1px solid var(--line); border-radius: 0; box-shadow: none; }
   & #ringwarn { box-shadow: inset 0 0 120px 20px rgba(255, 40, 90, 0.4); }
   & #ringwarn span { border-radius: 0; background: #b3123f; font-weight: 400; font-size: 13px; }
@@ -828,7 +827,7 @@ html[data-theme="mac"] {
   & #followcard .foe .hpbar.big > div { background: var(--light); border-right: 1px solid #000; }
 
   /* ---- over the view ---- */
-  & #balloons { bottom: calc(10px + var(--pip, 0px)); }
+  & #balloons { bottom: 10px; }
   & .balloon { border: 1px solid #000; border-radius: 0; background: #fff; color: #000; box-shadow: inset 0 0 0 2px #fff, inset 0 0 0 3px #000, 1px 1px 0 #000; padding: 8px 14px; }
   & .balloon.kill .h, & .balloon .h { color: #000; }
   & #chatlog div { width: fit-content; padding: 0 5px; margin: 0; background: #fff; color: #000; text-shadow: none; }
@@ -846,14 +845,17 @@ html[data-theme="mac"] {
   & #compass b:is(.spot, .ring) { color: #000; text-shadow: none; }
   & #compass::after { background: #000; }
   & #crosshair::before { box-shadow: 0 0 0 1px #000, inset 0 0 0 1px #000; }
-  & #hitmarker { text-shadow: 1px 0 #000, -1px 0 #000, 0 1px #000, 0 -1px #000; }
-  & #hitmarker.head { color: #000; text-shadow: 1px 0 #fff, -1px 0 #fff, 0 1px #fff, 0 -1px #fff; }
+  & .mark { --thin: 2px; --edge: #000; filter: drop-shadow(0 0 0.5px var(--edge)) drop-shadow(0 0 0.5px var(--edge)); }
+  & #hitmarker:is(.head, .kill) { --edge: #fff; color: #000; }
   & #dmgdir .arc { background: radial-gradient(ellipse at 50% 100%, #000 55%, transparent 57%); }
   & #ringwarn { box-shadow: none; border: 8px solid; border-image: repeating-linear-gradient(135deg, #000 0 8px, #fff 8px 16px) 8; }
   & body.uianim #ringwarn { animation: none; }
   & #ringwarn span { border: 1px solid #000; border-radius: 0; background: #fff; color: #000; box-shadow: inset 0 0 0 2px #fff, inset 0 0 0 4px #000; padding: 10px 20px; }
-  & #pip { border: 1px solid #000; border-radius: 0; box-shadow: 1px 1px 0 #000, 2px 2px 0 #000; }
-  & #pip-name { left: -1px; top: -1px; border: 1px solid #000; border-radius: 0; background: #fff; color: #000; }
+  & .pip { border: 1px solid #000; border-radius: 0; box-shadow: 1px 1px 0 #000, 2px 2px 0 #000; }
+  & .pip-name { left: -1px; top: -1px; border: 1px solid #000; border-radius: 0; background: #fff; color: #000; }
+  & .pip.hurt::after { box-shadow: inset 0 0 0 5px #000; }
+  & .pip:is([data-mark="head"], [data-mark="kill"]) .pip-mark { --edge: #fff; color: #000; }
+  & #wire { --wire: #000; --wire-edge: #fff; }
   & #followcard .foe { border-color: #000; }
   & #followcard .foe .vsx { color: #000; }
   & #radar { border: 1px solid #000; box-shadow: inset 0 0 0 2px #fff, 1px 1px 0 #000; background: #fff; }
@@ -977,12 +979,16 @@ html[data-theme="gameboy"] {
   & #compass b:is(.spot, .ring) { color: var(--g0); text-shadow: none; }
   & #compass::after { width: 2px; background: var(--g0); }
   & #crosshair::before, & #crosshair::after { box-shadow: 0 0 0 2px var(--g3); }
-  & #hitmarker, & #hitmarker.head { color: var(--g0); text-shadow: 2px 0 var(--g3), -2px 0 var(--g3), 0 2px var(--g3), 0 -2px var(--g3); }
+  & .mark { --thin: 2px; --edge: var(--g3); filter: drop-shadow(0 0 0.5px var(--edge)) drop-shadow(0 0 0.5px var(--edge)); }
+  & #hitmarker, & #hitmarker:is(.head, .kill) { color: var(--g0); }
   & #dmgdir .arc { background: radial-gradient(ellipse at 50% 100%, var(--g0) 55%, transparent 57%); }
   & #ringwarn { box-shadow: none; border: 8px solid; border-image: repeating-linear-gradient(135deg, #0f380f 0 8px, #9bbc0f 8px 16px) 8; }
   & #ringwarn span { border-radius: 0; background: var(--g0); color: var(--g3); font-size: 16px; }
-  & #pip { border: 4px solid var(--g0); border-radius: 0; box-shadow: none; }
-  & #pip-name { border-radius: 0; background: var(--g0); color: var(--g3); }
+  & .pip { border: 4px solid var(--g0); border-radius: 0; box-shadow: none; }
+  & .pip-name { border-radius: 0; background: var(--g0); color: var(--g3); }
+  & .pip.hurt::after { box-shadow: inset 0 0 0 5px var(--g0); }
+  & .pip:is(.hit, [data-mark]) .pip-mark { color: var(--g0); }
+  & #wire { --wire: var(--g0); --wire-edge: var(--g3); }
   & #followcard .foe { border-color: var(--g1); }
   & #followcard .foe .vsx { color: var(--g0); }
   & #radar { border: 4px solid var(--g0); border-radius: 0; box-shadow: none; }
@@ -1118,9 +1124,9 @@ html[data-theme="minecraft"] {
   & #taskbar { display: contents; }
   & #taskbar > .tb:not(.grow) { display: none; }
   & :is(#start, #tb-showcmd, #tray) { position: absolute; right: 12px; min-width: 0; margin: 0; padding: 0; border: 0; background: none; box-shadow: none; color: #fff; font: 400 16px/20px var(--font); letter-spacing: 0; text-shadow: var(--drop); }
-  & #tray { bottom: calc(8px + var(--pip, 0px)); }
-  & #start { bottom: calc(30px + var(--pip, 0px)); }
-  & #tb-showcmd { bottom: calc(52px + var(--pip, 0px)); }
+  & #tray { bottom: 8px; }
+  & #start { bottom: 30px; }
+  & #tb-showcmd { bottom: 52px; }
   & #start .flag { display: none; }
   & #start[data-mode="VIEW"] { color: #ffff55; }
   & #start:is([data-mode="INSERT"], [data-mode="COMMAND"]) { color: #55ffff; }
@@ -1128,7 +1134,7 @@ html[data-theme="minecraft"] {
   & body.touch :is(#start, #tb-showcmd) { bottom: auto; right: auto; left: 12px; top: 56px; font-size: 14px; }
   & body.touch #tb-showcmd { top: 76px; }
   /* Something achieved: a slip of paper in the corner. */
-  & body:not(.touch) #balloons { bottom: calc(80px + var(--pip, 0px)); }
+  & body:not(.touch) #balloons { bottom: 80px; }
   & .balloon { padding: 7px 14px 9px; border: 2px solid #555; border-radius: 4px; background: #212121; color: #fff; font-size: 14px; box-shadow: 0 0 0 2px #000; }
   & #balloons { gap: 10px; }
   & :is(.balloon, .balloon.kill) .h { color: #ffff55; font-size: 16px; font-weight: 400; }
@@ -1172,9 +1178,8 @@ html[data-theme="minecraft"] {
   & #followcard .titlebar { height: 28px; }
   & #followcard .row, & #followcard .foe { font-size: 14px; }
   & #crosshair::before, & #crosshair::after { box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.35); }
-  & #hitmarker { font-weight: 400; text-shadow: 2px 2px 0 #3f3f3f; }
-  & #pip { border: 4px solid #e8e8e8; border-radius: 0; box-shadow: 0 0 0 2px #000; }
-  & #pip-name { border-radius: 0; background: rgba(0, 0, 0, 0.62); font-size: 14px; text-shadow: var(--drop); }
+  & .pip { border: 4px solid #e8e8e8; border-radius: 0; box-shadow: 0 0 0 2px #000; }
+  & .pip-name { border-radius: 0; background: rgba(0, 0, 0, 0.62); font-size: 14px; text-shadow: var(--drop); }
   & #radar { border: 3px solid #8a6a3c; border-radius: 0; box-shadow: 0 0 0 2px #5e4626; }
   & #netstat { border-radius: 0; }
   & #ringwarn { box-shadow: inset 0 0 130px 24px rgba(200, 20, 10, 0.55); }
@@ -1251,7 +1256,7 @@ html[data-theme="rpg"] {
 
   /* ---- windows: black, in a round white line, the name in the line ---- */
   & :is(.window, #th-tl, #rank, #watchbar, #prompt, #imewarn, #compass, #taskbar, #radar, #netstat, #ringwarn span, #balloons:not(:empty)) { border: 4px solid var(--ink); border-radius: 8px; background: #000; color: var(--ink); box-shadow: 0 0 0 4px #000; text-shadow: none; }
-  & #pip { border: 4px solid var(--ink); border-radius: 8px; box-shadow: 0 0 0 4px #000; }
+  & .pip { border: 4px solid var(--ink); border-radius: 8px; box-shadow: 0 0 0 4px #000; }
   & .titlebar { position: absolute; left: 0; right: 0; top: -14px; height: 22px; padding: 0 8px; justify-content: center; border-radius: 0; background: none; color: var(--ink); font-size: 16px; font-weight: 400; text-shadow: none; }
   & .titlebar > span:first-child { padding: 0 8px; background: #000; }
   & .tb-btns { position: absolute; right: 12px; background: #000; }
@@ -1319,7 +1324,7 @@ html[data-theme="rpg"] {
   & body.uianim .balloon > .h + div { animation-delay: 0.45s; }
   & body.uianim .balloon.out { opacity: 1; transition: none; }
   & body.touch #balloons { left: 12px; right: 12px; }
-  & #taskbar { left: auto; right: 16px; bottom: calc(16px + var(--pip, 0px)); height: auto; gap: 14px; padding: 6px 14px; font-size: 16px; }
+  & #taskbar { left: auto; right: 16px; bottom: 16px; height: auto; gap: 14px; padding: 6px 14px; font-size: 16px; }
   & #taskbar > .tb:not(.grow) { display: none; }
   & #start { min-width: 0; padding: 0; border-radius: 0; background: none; box-shadow: none; font: 400 16px var(--font); letter-spacing: 0; text-shadow: none; color: var(--ink); }
   & #start .flag { display: none; }
@@ -1363,8 +1368,7 @@ html[data-theme="rpg"] {
   & #followcard .foe { border-color: #7c7c7c; }
   & #followcard .foe .vsx { color: #fc7460; }
   & #crosshair::before, & #crosshair::after { box-shadow: 0 0 0 2px #000; }
-  & #hitmarker { text-shadow: 2px 2px 0 #000, -1px -1px 0 #000; }
-  & #pip-name { border-radius: 0; background: #000; font-size: 14px; }
+  & .pip-name { border-radius: 0; background: #000; font-size: 14px; }
   & #ringwarn { box-shadow: none; }
   & body.uianim #ringwarn { animation: none; }
   & #ringwarn::before { content: ""; position: absolute; inset: 0; border: 10px solid rgba(248, 56, 0, 0.75); }
@@ -1545,8 +1549,8 @@ html[data-theme="excel"] {
   /* The fat white cross. */
   & #crosshair[data-mode="view"]::before { width: 24px; height: 6px; left: -12px; top: -3px; background: #fff; box-shadow: 0 0 0 1px #000; }
   & #crosshair[data-mode="view"]::after { width: 6px; height: 24px; left: -3px; top: -12px; background: linear-gradient(#fff, #fff); clip-path: polygon(-2px -2px, 8px -2px, 8px 9px, 6px 9px, 6px 15px, 8px 15px, 8px 26px, -2px 26px, -2px 15px, 0 15px, 0 9px, -2px 9px); box-shadow: 0 0 0 1px #000; }
-  & #hitmarker { color: #c00000; text-shadow: 0 0 2px #fff, 0 0 2px #fff; }
-  & #hitmarker.head { color: #ff0000; }
+  & #hitmarker { --edge: #fff; color: #c00000; }
+  & #hitmarker:is(.head, .kill) { color: #ff0000; }
   /* The view is lower here: the circle too, or it would show more of it. */
   & #scope { --r: calc((100vh - var(--bar-top) - var(--bar)) * 0.355); background: radial-gradient(circle at 50% 50%, transparent var(--r), #000 calc(var(--r) + 2px)); }
   /* Notes on cells. */
@@ -1577,8 +1581,8 @@ html[data-theme="excel"] {
   & .hpbar.big > div.low { background: linear-gradient(90deg, #f8696b, #fbb4b5); }
   & #followcard .foe .hpbar.big > div { background: linear-gradient(90deg, #ff9b3d, #ffd0a0); }
   & #followcard .foe { border-color: var(--line); }
-  & #pip { border: 1px solid #7f7f7f; border-radius: 0; box-shadow: 0 0 0 1px #fff, 0 4px 14px rgba(0, 0, 0, 0.3); }
-  & #pip-name { border-radius: 0; background: #fff; color: #262626; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+  & .pip { border: 1px solid #7f7f7f; border-radius: 0; box-shadow: 0 0 0 1px #fff, 0 4px 14px rgba(0, 0, 0, 0.3); }
+  & .pip-name { border-radius: 0; background: #fff; color: #262626; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); }
   & #radar { border: 1px solid #7f7f7f; border-radius: 0; box-shadow: none; }
   & #netstat { border-radius: 0; background: rgba(255, 255, 255, 0.94); color: #262626; }
   & #ringwarn { inset: var(--bar-top) 0 var(--bar) var(--bar-left); box-shadow: inset 0 0 90px 12px rgba(255, 0, 0, 0.35); }

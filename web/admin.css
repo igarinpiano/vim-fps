@@ -285,7 +285,8 @@ html:not([data-theme]) .tile .ttl { text-shadow: 1px 1px 0 rgba(0, 0, 0, 0.45); 
 .tile.map canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 /* What the player sees on their own screen: a crosshair, the hit mark, red
    edges when hit, the scope's black ring. */
-.tile .xh, .tile .hm { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); pointer-events: none; font-style: normal; }
+.tile .xh, .tile .hm { position: absolute; left: 50%; top: 50%; pointer-events: none; }
+.tile .xh { transform: translate(-50%, -50%); }
 .tile .xh { width: 12px; height: 12px; }
 .tile .xh::before, .tile .xh::after { content: ""; position: absolute; background: #fff; box-shadow: 0 0 1px #000; }
 .tile .xh::before { left: 5px; top: 0; width: 2px; height: 12px; }
@@ -294,7 +295,7 @@ html:not([data-theme]) .tile .ttl { text-shadow: 1px 1px 0 rgba(0, 0, 0, 0.45); 
 .tile.aim .xh::before { left: 2px; height: 6px; }
 .tile.aim .xh::after { top: 2px; width: 6px; }
 .tile:is(.down, .scoped) .xh { display: none; }
-.tile .hm { display: none; color: #fff; font-size: 22px; font-weight: 700; text-shadow: 0 0 2px #000; }
+.tile .hm { display: none; color: #fff; }
 .tile:is(.hit, .hithead) .hm { display: block; }
 .tile.hithead .hm { color: #ff3030; }
 .tile.hurt .pic { box-shadow: inset 0 0 18px 4px rgba(220, 20, 20, 0.75); }

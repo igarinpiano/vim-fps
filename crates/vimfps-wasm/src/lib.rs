@@ -190,7 +190,12 @@ pub extern "C" fn vf_tick(dt: f32) -> usize {
         let me = st.me;
         let mut msgs = std::mem::take(&mut st.pending);
         for (to, m) in st.room.drain() {
-            if to == Target::All || Some(to) == me.map(Target::One) {
+            let for_me = match to {
+                Target::All => true,
+                Target::One(id) => Some(id) == me,
+                Target::Watchers => me.is_some_and(|m| st.room.is_watching(m)),
+            };
+            if for_me {
                 msgs.push(m);
             }
         }
