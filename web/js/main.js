@@ -5,7 +5,7 @@ import { Settings, OPTIONS, SMOOTH_GROUP, cutText } from './settings.js';
 import { Vim, Aim, MODES, plainKey } from './vim.js';
 import { frames } from './frames.js';
 import { WsConnection, LocalConnection, parseServerUrl, PROTOCOL } from './net.js';
-import { World, wantVelocity, eyeHeight, GUNS, ACCEL, RUN_SPEED, SNEAK_SPEED, wrapAngle, bearing, TANK, tankHold, pushOutOfTanks } from './world.js';
+import { World, wantVelocity, eyeHeight, GUNS, ITEMS, inHands, doing, ACCEL, RUN_SPEED, SNEAK_SPEED, wrapAngle, bearing, TANK, tankHold, pushOutOfTanks } from './world.js';
 import { TouchPad } from './touch.js';
 import { Director } from './director.js';
 import { Sound, EVENT_SOUNDS } from './audio.js';
@@ -2967,6 +2967,23 @@ function layoutHud(force = false) {
       bal.style.bottom = over > under ? 'auto' : `${Math.round(window.innerHeight - floor)}px`;
       if (over > under) bal.style.top = `${Math.round(ceil)}px`;
       bal.style.maxHeight = `${Math.max(0, Math.round(Math.max(over, under)))}px`;
+      wholeBalloons();
+      // A bar (a reload, a medkit) is over there too: when one of them would
+      // lie on it, only as many as there is room for under it.
+      const el = $('progress');
+      el.style.left = el.style.top = '';
+      let bar = el.getBoundingClientRect();
+      // (Itself, beside the card of whom one watches, or under it.)
+      const card = placed.find((p) => p.id === 'followcard');
+      if (bar.width && card && hits(bar, bar.top, card)) {
+        if (card.right + 8 + bar.width < window.innerWidth / 2 + 60) el.style.left = `${Math.round(card.right + 8)}px`;
+        else el.style.top = `${Math.round(card.bottom + 6)}px`;
+        bar = el.getBoundingClientRect();
+      }
+      const boxes = getComputedStyle(bal).borderTopStyle === 'none' ? [...bal.children] : [bal];
+      if (bar.width && over <= under && boxes.some((b) => hits(bar, bar.top, b.getBoundingClientRect()))) {
+        bal.style.maxHeight = `${Math.max(0, Math.round(floor - bar.bottom - 6))}px`;
+      }
     }
     wholeBalloons();
     // (Room for four of them, there or not: the small view keeps clear.)
@@ -4620,10 +4637,10 @@ function watchFrame(now, dt) {
     placePips(players, cam, dt, away).map(({ p, rect }) => {
       const flash = performance.now() - (muzzleAt.get(p.id) || -1e9) < 50;
       const inTank = p.tank != null;
-      const scope = p.ads && p.gun === 'sr';
+      const scope = p.ads && inHands(p) === 'sr';
       // (The frame is placed on the page, the view in the canvas.)
       const at = frameInsets();
-      return { cam: eyesOf(p), rect: { ...rect, x: rect.x - at.left, y: rect.y - at.top }, hide: p.id, vm: { held: inTank ? null : p.gun, ads: p.ads ? 1 : 0, kick: flash ? 0.04 : 0, flash, hide: inTank || scope } };
+      return { cam: eyesOf(p), rect: { ...rect, x: rect.x - at.left, y: rect.y - at.top }, hide: p.id, vm: { held: inHands(p), ads: p.ads ? 1 : 0, kick: flash ? 0.04 : 0, flash, hide: inTank || scope } };
     });
   if (auto) {
     cam = auto.cam;
@@ -4685,9 +4702,9 @@ function watchFrame(now, dt) {
   } else {
     renderer.hidePlayer(target.id);
     const inTank = target.tank != null;
-    scoped = target.ads && target.gun === 'sr' && !inTank;
+    scoped = target.ads && inHands(target) === 'sr';
     cam = eyesOf(target);
-    renderer.setHeld(inTank ? null : target.gun || null);
+    renderer.setHeld(inHands(target));
     // Their shots kick the gun as your own do (see 'shot').
     vm = { ads: target.ads ? 1 : 0, hide: scoped || inTank, bob: 0, kick: game.kick };
   }
@@ -4735,13 +4752,14 @@ function updateWatchHud() {
     const oid = t.alive ? opponentOf(t.id, view) : null;
     const o = oid != null ? view.get(oid) : null;
     const ohp = o && o.hp != null ? Math.max(0, Math.round(o.hp)) : null;
-    const key = `${t.id}|${hpv}|${t.gun}|${rr ? `${rr.kills}/${rr.deaths}` : ''}|${t.ads}|${oid}|${ohp}`;
+    const at = doing(t);
+    const key = `${t.id}|${hpv}|${at.what}|${at.how}|${rr ? `${rr.kills}/${rr.deaths}` : ''}|${oid}|${ohp}`;
     if (card.dataset.key !== key) {
       card.dataset.key = key;
       card.innerHTML =
         `<div class="titlebar"><span>${esc(nameOf(t.id))}${o ? ` vs ${esc(nameOf(oid))}` : ''}</span></div><div class="body">` +
         `<div class="hpbar big"><div style="width:${hpv ?? 0}%" class="${hpv != null && hpv <= 30 ? 'low' : ''}"></div></div>` +
-        `<div class="row"><span>HP ${hpv ?? '?'}</span><span>${esc(gunName(t.gun))}${t.ads ? ' · 構え' : ''}</span>` +
+        `<div class="row"><span>HP ${hpv ?? '?'}</span><span>${esc(at.what)}${at.how ? ` · ${at.how}` : ''}</span>` +
         `<span>${rr ? `${rr.kills} キル / ${rr.deaths} デス` : ''}</span></div>` +
         (o
           ? `<div class="foe"><span class="vsx">vs</span><b>${esc(nameOf(oid))}</b><span>HP ${ohp ?? '?'}</span>` +
@@ -4750,7 +4768,7 @@ function updateWatchHud() {
         `</div>`;
     }
   }
-  setText($('tb-weapon'), t && t.tank != null ? '戦車' : t && t.gun ? gunName(t.gun) : '観戦中');
+  setText($('tb-weapon'), t && (t.tank != null || t.gun) ? doing(t).what : '観戦中');
   setText($('tb-items'), t ? nameOf(t.id) : '—');
   const hp = t && t.hp != null ? Math.max(0, t.hp) : 0;
   $('hp-fill').style.width = `${hp}%`;
@@ -4760,7 +4778,10 @@ function updateWatchHud() {
   setText($('tb-ping'), pingLabel());
   setText($('clock'), clockText());
   if (game.intermission != null) setText($('result-next'), resultNext());
-  show('progress', false);
+  // (Through their eyes: as when one does it oneself.)
+  const eyes = t && t.alive && eyesId() === t.id;
+  const tank = eyes && t.tank != null ? game.tanks.find((q) => q.id === t.tank) : null;
+  showProgress(!eyes ? null : tank ? { shell: tank.reload } : t);
   const rows = [...game.roster.values()].filter((x) => !x.spectator);
   const alive = rows.filter((x) => !x.out).length;
   setText($('rank'), game.lobby ? `待機中 · ${rows.length} 人` : (game.respawnMode ? `観戦中 · ${rows.length} 人` : `残り ${alive} 人 / ${rows.length} 人`) + ringLine());
@@ -4880,6 +4901,17 @@ function updateCompass(now) {
   el.innerHTML = `<div class="strip">${html}</div><span class="hdg">${Math.round(heading)}°</span>`;
 }
 
+const PROGRESS = { shell: '砲弾を装填中', reload: 'リロード', heal: '回復中' };
+/// How far a reload or a medkit has got ({ shell, reload, heal }: 0 to 1
+/// each, less or left out when not at it; null: nothing).
+function showProgress(at) {
+  const kind = at && Object.keys(PROGRESS).find((k) => at[k] != null && at[k] >= 0);
+  show('progress', !!kind);
+  if (!kind) return;
+  setText($('progress-title'), (word('progress') || {})[kind] || PROGRESS[kind]);
+  $('progress-fill').style.width = `${Math.round(at[kind] * 100)}%`;
+}
+
 function updateHud() {
   const me = game.me;
   updateThemeHud(performance.now());
@@ -4893,8 +4925,8 @@ function updateHud() {
   const tank = myTank();
   let weapon = '素手';
   if (tank) weapon = tank.reload >= 0 ? `戦車砲  装填中 ${Math.round(tank.reload * 100)}%` : '戦車砲  装填済み';
-  else if (sel === 'medkit') weapon = `回復キット × ${me.inv.medkits}`;
-  else if (sel === 'grenade') weapon = `グレネード × ${me.inv.grenades}`;
+  else if (sel === 'medkit') weapon = `${ITEMS.medkit} × ${me.inv.medkits}`;
+  else if (sel === 'grenade') weapon = `${ITEMS.grenade} × ${me.inv.grenades}`;
   else if (gun) weapon = `${gunName(gun.gun)}  ${gun.ammo} / ${gun.reserve}`;
   setText($('tb-weapon'), weapon);
   setText($('tb-items'), tank ? `戦車 HP ${Math.max(0, tank.hp)}` : `+${me.inv.medkits}  G${me.inv.grenades}${game.sneak ? '  スニーク' : ''}`);
@@ -4908,13 +4940,7 @@ function updateHud() {
   setText($('clock'), game.range ? '∞' : clockText());
   if (game.intermission != null) setText($('result-next'), resultNext());
 
-  // Reload / heal progress.
-  const prog = tank ? (tank.reload >= 0 ? ['砲弾を装填中', tank.reload, 'shell'] : null) : me.reload >= 0 ? ['リロード', me.reload, 'reload'] : me.heal >= 0 ? ['回復中', me.heal, 'heal'] : null;
-  show('progress', !!prog && game.alive);
-  if (prog) {
-    setText($('progress-title'), (word('progress') || {})[prog[2]] || prog[0]);
-    $('progress-fill').style.width = `${Math.round(prog[1] * 100)}%`;
-  }
+  showProgress(!game.alive ? null : tank ? { shell: tank.reload } : me);
   if (!game.alive && game.respawnMode) updateDeath(me.respawn);
 
   // Outside the ring: a warning that cannot be missed.

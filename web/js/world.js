@@ -59,6 +59,22 @@ export const GUNS = {
   sr: { name: 'SR', ads: 28, scope: 12 },
 };
 
+/// What else there is to hold.
+export const ITEMS = { medkit: '回復キット', grenade: 'グレネード' };
+
+/// What is in a player's hands, as their state (the match's, or the admin's)
+/// says: an item, else their gun; in a tank nothing. (Hosts before 1.10.9 do
+/// not tell the items: the gun.)
+export const inHands = (p) => (p.tank != null ? null : p.item || p.gun || null);
+
+/// What they are at, for a line about them: { what, how }.
+export function doing(p) {
+  if (p.tank != null) return { what: '戦車', how: '' };
+  const what = ITEMS[p.item] || (p.gun ? (GUNS[p.gun] || { name: p.gun }).name : '—');
+  const how = p.heal != null ? '回復中' : p.reload != null ? 'リロード中' : p.ads ? (p.scope || p.zoom === 2 ? 'スコープ' : '構え') : '';
+  return { what, how };
+}
+
 export class World {
   constructor(map) {
     this.map = map;

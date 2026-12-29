@@ -156,7 +156,7 @@ const PICKUP_STYLE = {
 /// The cardboard guns seen in the world (other players' hands, the ground):
 /// how much smaller than the one in your hands, and from how far away they
 /// are a plain box.
-const WORLD_GUN = { hands: 0.6, ground: 0.85, far: 60 };
+const WORLD_GUN = { hands: 0.6, ground: 0.85, far: 60, item: 1.9 };
 
 /// Marks what several objects use, so that none of them takes it along
 /// (see free). Returns it.
@@ -1121,6 +1121,14 @@ export class Renderer {
     return lod;
   }
 
+  /// A medkit or a grenade in a player's hands, as others see it.
+  worldItem(kind) {
+    const m = this.worldGunInfo(kind).merged.clone();
+    m.scale.setScalar(WORLD_GUN.item);
+    m.position.set(-0.14, 0, -0.06);
+    return m;
+  }
+
   /// Sight style of what is held while aiming (for the HUD reticle).
   adsStyle() {
     const m = this.models[this.held];
@@ -1186,12 +1194,14 @@ export class Renderer {
     if (!p.label.userData.base) p.label.userData.base = p.label.scale.clone();
     p.label.scale.copy(p.label.userData.base).multiplyScalar(ls);
     if (mark) paintMarker(p.marker, this.look.marks[mark], size);
-    // The cardboard gun of their kind (:set cardboard), or a box as long
-    // as the gun.
-    const key = this.s.get('cardboard') && this.muzzles[st.gun] != null ? st.gun : 'plain';
+    // The item they are using, the cardboard gun of their kind (:set
+    // cardboard), or a box as long as the gun.
+    const item = st.tank == null && this.models[st.item] ? st.item : null;
+    const key = item || (this.s.get('cardboard') && this.muzzles[st.gun] != null ? st.gun : 'plain');
     if (p.gunKey !== key) {
       p.gun.clear();
-      if (key === 'plain') {
+      if (item) p.gun.add(this.worldItem(item));
+      else if (key === 'plain') {
         this.plainGun ||= { geo: shared(new THREE.BoxGeometry(0.08, 0.1, 0.6)), mat: shared(new THREE.MeshLambertMaterial({ color: 0x222222 })) };
         p.gun.add(new THREE.Mesh(this.plainGun.geo, this.plainGun.mat));
       } else {
@@ -1395,7 +1405,7 @@ export class Renderer {
       this.camera.updateProjectionMatrix();
     }
     this.viewmodel.visible = !vm.hide;
-    this.poseViewmodel(vm);
+    this.poseViewmodel(vm, this.camera.aspect);
     const wide = isFisheye(cam.fov);
     const { camera, scene, renderer: r } = this;
     if (this.post) {
@@ -1440,13 +1450,16 @@ export class Renderer {
 
   /// Where the gun in the hands sits: at the hip, or (ads 1) with its
   /// sight on the middle of the view; bob and kick move it.
-  poseViewmodel(vm) {
+  /// `aspect`: of the picture. An item is held out to the right; on an upright
+  /// screen, where that is outside, in front.
+  poseViewmodel(vm, aspect) {
     const m = this.models[this.held];
     // Aiming: the sight's centre sits exactly on the screen centre.
     const sight = m ? m.sight * this.viewmodel.scale.y : 0;
     const ads = m && m.ads ? vm.ads || 0 : 0;
     this.vmTarget.set(0, -sight, m && m.ads === 'scope' ? -0.22 : -0.32);
     this.viewmodel.position.lerpVectors(this.vmHip, this.vmTarget, ads);
+    if (m && !m.ads && aspect < 1) this.viewmodel.position.x = -0.035;
     this.viewmodel.position.y += vm.bob || 0;
     this.viewmodel.position.z += vm.kick || 0;
     this.viewmodel.rotation.z = (1 - ads) * 0.04;
@@ -1597,8 +1610,8 @@ export class Renderer {
       c.add(this.hands);
       c.updateMatrixWorld();
       this.setHeld(vm.held);
-      this.poseViewmodel(vm);
-      this.flash.visible = !!vm.flash;
+      this.poseViewmodel(vm, c.aspect);
+      this.flash.visible = !!vm.flash && this.muzzles[vm.held] != null;
     }
     this.viewmodel.visible = !!pose;
     const size = r.getSize(this.insetSize || (this.insetSize = new THREE.Vector2()));

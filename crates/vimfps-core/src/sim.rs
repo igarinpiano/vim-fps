@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 pub const TICK_RATE: f32 = 60.0;
 pub const SNAP_RATE: f32 = 20.0;
+const SNAP_EVERY: f32 = 1.0 / SNAP_RATE;
 pub const RUN_SPEED: f32 = 6.0;
 pub const SNEAK_SPEED: f32 = 2.6;
 pub const ACCEL: f32 = 40.0;
@@ -470,6 +471,23 @@ struct Player {
 impl Player {
     fn watching(&self) -> bool {
         self.spectator || self.out
+    }
+
+    /// A medkit or a grenade, when that is in their hands and not the gun. (In
+    /// a tank they are on its controls.)
+    fn item_in_hand(&self) -> Option<Slot> {
+        Some(self.inv.sel)
+            .filter(|s| matches!(s, Slot::Medkit | Slot::Grenade) && self.tank.is_none())
+    }
+
+    /// How far (0..1) a reload has got, and a medkit in use.
+    fn reloaded(&self) -> Option<f32> {
+        let (t, i) = self.reload.zip(self.inv.gun_index())?;
+        Some(r2(1.0 - t / self.inv.guns[i].gun.stats().reload))
+    }
+
+    fn healed(&self) -> Option<f32> {
+        self.heal.map(|t| r2(1.0 - t / MEDKIT_TIME))
     }
 }
 
@@ -2193,9 +2211,11 @@ impl Room {
         }
         self.update_pickups(dt);
 
+        // (What is left over counts for the next one, or they would come
+        // late by half a tick each time. Ones missed are left out.)
         self.snap_acc += dt;
-        if self.snap_acc >= 1.0 / SNAP_RATE {
-            self.snap_acc = 0.0;
+        if self.snap_acc >= SNAP_EVERY - 1e-4 {
+            self.snap_acc = (self.snap_acc - SNAP_EVERY).max(0.0) % SNAP_EVERY;
             self.snapshot();
         }
         // The roster and the pickups go whole. In a crowd they change on
@@ -2832,6 +2852,9 @@ impl Room {
                 yaw: r2(p.yaw),
                 pitch: r2(p.pitch),
                 sneak: p.input.sneak,
+                item: p.item_in_hand(),
+                reload: p.reloaded(),
+                heal: p.healed(),
                 ads: p.input.ads,
                 zoom: if p.input.ads { p.input.zoom.max(1) } else { 0 },
                 gun: p.inv.held_gun(),
@@ -3454,17 +3477,24 @@ impl Room {
                 gun: p.inv.held_gun(),
                 hp: None,
                 scope: false,
+                item: None,
+                reload: None,
+                heal: None,
                 tank: p.tank,
             })
             .collect();
-        // Those watching also see everyone's health, and how far they zoom.
+        // Those watching also see everyone's health, how far they zoom and
+        // what they are at.
         let watched: Vec<PlayerState> = players
             .iter()
             .map(|st| {
-                let p = self.players.get(&st.id);
+                let p = &self.players[&st.id];
                 PlayerState {
-                    hp: p.map(|p| p.hp.max(0.0).ceil()),
-                    scope: p.is_some_and(|p| p.input.ads && p.input.zoom == 2),
+                    hp: Some(p.hp.max(0.0).ceil()),
+                    scope: p.input.ads && p.input.zoom == 2,
+                    item: p.item_in_hand(),
+                    reload: p.reloaded(),
+                    heal: p.healed(),
                     ..st.clone()
                 }
             })
@@ -3499,15 +3529,11 @@ impl Room {
                 ));
                 continue;
             }
-            let reload = match (p.reload, p.inv.gun_index()) {
-                (Some(t), Some(i)) => 1.0 - t / p.inv.guns[i].gun.stats().reload,
-                _ => -1.0,
-            };
             let me = MeState {
                 hp: p.hp.max(0.0).ceil(),
                 inv: p.inv.clone(),
-                reload: r2(reload),
-                heal: p.heal.map(|t| r2(1.0 - t / MEDKIT_TIME)).unwrap_or(-1.0),
+                reload: p.reloaded().unwrap_or(-1.0),
+                heal: p.healed().unwrap_or(-1.0),
                 protect: p.protect > 0.0,
                 respawn: if p.alive { 0.0 } else { r2(p.respawn.max(0.0)) },
             };
@@ -4443,6 +4469,96 @@ mod tests {
         // Between the two it stays as it is: no going to and fro.
         assert_eq!(bot_stage(&strong, 1, 50.0), 1);
         assert_eq!(bot_stage(&strong, 2, 50.0), 2);
+    }
+
+    #[test]
+    fn the_state_goes_out_as_often_as_said() {
+        let mut r = room();
+        let id = r.join("a", None, PROTOCOL, false).unwrap();
+        let mut sent = |ticks: usize, dt: f32| {
+            r.drain();
+            (0..ticks)
+                .map(|_| {
+                    r.tick(dt);
+                    let snaps = r
+                        .drain()
+                        .into_iter()
+                        .filter(|(to, m)| {
+                            *to == Target::One(id) && matches!(m, ServerMsg::Snap { .. })
+                        })
+                        .count();
+                    assert!(snaps <= 1);
+                    snaps
+                })
+                .sum::<usize>()
+        };
+        let want = 10 * SNAP_RATE as usize;
+        // A host's ticks, a little longer ones, a page at 30 and at 144 frames
+        // a second: ten seconds of each.
+        for (ticks, dt) in [
+            (600, 1.0 / 60.0),
+            (595, 0.0168),
+            (300, 1.0 / 30.0),
+            (1440, 1.0 / 144.0),
+        ] {
+            let n = sent(ticks, dt);
+            assert!(n.abs_diff(want) <= 1, "{n} in 10 s, {ticks} ticks");
+        }
+        // After a stop: one, and then on as before; what was missed stays so.
+        assert_eq!(sent(1, 0.4), 1);
+        assert!(sent(6, 1.0 / 60.0) <= 3);
+        // Slower than that: with every tick.
+        assert_eq!(sent(20, 0.08), 20);
+    }
+
+    #[test]
+    fn those_watching_see_what_a_player_is_at() {
+        let mut r = room();
+        let a = r.join("a", None, PROTOCOL, false).unwrap();
+        let b = r.join("b", None, PROTOCOL, false).unwrap();
+        let w = r.join("watcher", None, PROTOCOL, true).unwrap();
+        let seen = |r: &mut Room, id: ClientId| {
+            r.drain();
+            r.snapshot();
+            r.drain()
+                .into_iter()
+                .find_map(|(to, m)| match m {
+                    ServerMsg::Snap { players, .. } if to == Target::One(id) => {
+                        players.into_iter().find(|p| p.id == a)
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let at = |p: PlayerState| (p.item, p.reload, p.heal);
+        assert_eq!(at(seen(&mut r, w)), (None, None, None));
+        let p = r.players.get_mut(&a).unwrap();
+        p.inv.medkits = 1;
+        assert!(p.inv.select(Slot::Medkit));
+        p.heal = Some(MEDKIT_TIME / 4.0);
+        let using = (Some(Slot::Medkit), None, Some(0.75));
+        assert_eq!(at(seen(&mut r, w)), using);
+        let told = &r.admin_state().players[0];
+        assert_eq!((told.item, told.reload, told.heal), using, "and the admin");
+        assert_eq!(at(seen(&mut r, b)), (None, None, None), "not those playing");
+        // As it goes over the wire: words of the player's own state.
+        let text = serde_json::to_string(&seen(&mut r, w)).unwrap();
+        assert!(text.contains(r#""item":"medkit","heal":0.75"#), "{text}");
+        assert!(
+            !serde_json::to_string(&seen(&mut r, b))
+                .unwrap()
+                .contains("item")
+        );
+        // Back to the gun, reloading; then in a tank, hands on its controls.
+        let p = r.players.get_mut(&a).unwrap();
+        p.inv.select(Slot::Gun0);
+        p.heal = None;
+        p.reload = Some(p.inv.guns[0].gun.stats().reload / 2.0);
+        assert_eq!(at(seen(&mut r, w)), (None, Some(0.5), None));
+        let p = r.players.get_mut(&a).unwrap();
+        p.inv.select(Slot::Medkit);
+        p.tank = Some(1);
+        assert_eq!(at(seen(&mut r, w)).0, None);
     }
 
     #[test]

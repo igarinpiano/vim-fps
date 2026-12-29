@@ -281,6 +281,29 @@ test('a fight: both of them are in the picture, upright too, with nothing over t
   }
 });
 
+test('two at the very same place: the camera shows them all the same', () => {
+  // (In a house, where it goes close to them.)
+  const w = world([box('wall', -4, 4, 0, 3.4, -3.3, -3), box('wall', -4, 4, 0, 3.4, 3, 3.3), box('wall', -4.3, -4, 0, 3.4, -3, 3), box('wall', 4, 4.3, 0, 3.4, -3, 3), box('roof', -4.5, 4.5, 3.4, 3.7, -3.5, 3.5)]);
+  for (const aspect of [0.6, 16 / 9]) {
+    for (const off of [0, 0.01, 0.3]) {
+      const d = new Director(w, seq(0.99));
+      const all = [P(1, 1, 0), P(2, 1 + off, 0)];
+      for (let t = 0; t < 14; t += 1 / 60) {
+        if (Math.round(t * 60) % 30 === 0) d.note('hit', 1, 2);
+        const { cam } = d.update(t, 1 / 60, all, aspect);
+        assert.ok(Object.values(cam).every(Number.isFinite), `${d.shot} at ${t.toFixed(2)}: ${JSON.stringify(cam)}`);
+      }
+    }
+  }
+  // Even if a number should go wrong one day: it does not stay so.
+  const d = new Director(world(), seq(0.5));
+  const a = P(1, 0, 0);
+  run(d, [a], 0, 1);
+  d.pos.x = NaN;
+  const { cam } = d.update(1, 1 / 60, [a]);
+  assert.ok(Object.values(cam).every(Number.isFinite));
+});
+
 test('it stays with one enemy for a while, and turns no faster than one can follow', () => {
   const d = new Director(world(), seq(0.99));
   const all = [P(1, 0, 0), P(2, 30, 0), P(3, -30, 0)];

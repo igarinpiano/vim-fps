@@ -427,7 +427,7 @@ export class Director {
     const half = this.world.half - 1;
     const s = Math.sin(swing);
     const c = Math.cos(swing);
-    const k = close ? close / Math.hypot(off.x, off.z) : pull;
+    const k = close ? close / Math.max(0.1, Math.hypot(off.x, off.z)) : pull;
     return {
       x: clamp(p.x + (off.x * c + off.z * s) * k, -half, half),
       y: p.y + (close ? INDOORS : off.y * lift * (1 + Math.max(0, 1 - pull) * 0.6)),
@@ -445,11 +445,9 @@ export class Director {
     if (this.shot === 'duel' && rival) {
       // Behind the subject on the line from the enemy, a little to one side
       // and above: the subject near, the enemy far.
-      const dx = p.x - rival.x;
-      const dz = p.z - rival.z;
-      const d = Math.hypot(dx, dz) || 1;
-      const ux = dx / d;
-      const uz = dz / d;
+      // (Right on top of each other: from behind the subject.)
+      const d = Math.hypot(p.x - rival.x, p.z - rival.z);
+      const [ux, uz] = d > 0.5 ? [(p.x - rival.x) / d, (p.z - rival.z) / d] : [Math.sin(this.heading), Math.cos(this.heading)];
       // (High enough to see the enemy over the name of the subject; on an
       // upright screen, which is narrow, higher and less to the side.)
       const [back, up, aside] = this.aspect < 1 ? [7.6, 4.4, 1.7] : [6.6, 3.9, 2.4];
@@ -458,8 +456,8 @@ export class Director {
       const lean = this.free.left + this.free.right;
       const side = Math.abs(lean) > 0.5 ? Math.sign(lean) : this.side;
       off = { x: ux * back - uz * aside * side, y: up, z: uz * back + ux * aside * side };
-      const k = clamp(d / 2, 4, 30) / d;
-      look = { x: p.x - dx * k, y: chest.y + (rival.y - p.y) * k, z: p.z - dz * k };
+      const ahead = clamp(d / 2, 4, 30);
+      look = { x: p.x - ux * ahead, y: chest.y + (rival.y - p.y) * Math.min(1, ahead / Math.max(d, 1)), z: p.z - uz * ahead };
     } else if (this.shot === 'chase') {
       // Over the shoulder, looking where they look.
       const fx = -Math.sin(this.heading);
@@ -642,6 +640,10 @@ export class Director {
   }
 
   pose(dt, subj, rival) {
+    // (Whatever went wrong before must not stay: the camera begins anew.)
+    if (this.pos && ![...Object.values(this.pos), ...Object.values(this.look), this.fov].every(Number.isFinite)) {
+      Object.assign(this, { pos: null, look: null, at: null, fly: null, turned: null });
+    }
     // With the subject gone, finish the move to where they last were.
     if (subj) this.want = { ...this.frame(subj, rival), at: { x: subj.x, y: subj.y, z: subj.z } };
     const want = this.want;
@@ -654,6 +656,7 @@ export class Director {
       else if (this.at) this.follow(dt, want);
       if (!this.at || this.fly) this.at = { ...want.at };
     }
+    if (!this.pos) return null;
     this.pos.y = Math.max(this.pos.y, this.world.height(this.pos.x, this.pos.z) + 1);
     const to = wayTo(this.pos, this.look);
     to.pitch = clamp(to.pitch, -1.5, 1.5);

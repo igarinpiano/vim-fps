@@ -473,6 +473,9 @@ body.touch, body.touch #app { touch-action: manipulation; }
 body.touch #chatlog { bottom: 220px; }
 body.touch #balloons { bottom: 380px; }
 @media (max-width: 640px) {
+  /* (Beside the notices, which come on the right.) */
+  body.touch #progress { left: 12px; top: 54%; width: 160px; min-width: 0; transform: none; }
+  body.touch #progress .xpbar { width: 100%; }
   #compass { width: calc(100vw - 24px); }
   #rank { font-size: 11px; top: calc(var(--bar-top) + 6px); }
   #touchpad .pad.left { grid-template-columns: repeat(var(--cols, 3), 48px); }
@@ -488,6 +491,9 @@ body.touch #balloons { bottom: 380px; }
   body.touch :is(#rank, #netstat) { right: 192px; }
   /* (Notices too: main.js, layoutHud.) */
   body.touch #balloons { right: 188px; bottom: calc(var(--bar) + 8px); }
+  /* (Beside them, clear of the keys on the left.) */
+  body.touch #progress { left: 200px; top: 58%; width: 160px; min-width: 0; transform: none; }
+  body.touch #progress .xpbar { width: 100%; }
   /* The list of themes has its place between the two hands. */
   body.touch #themewin { left: 200px; right: 126px; width: auto; transform: none; max-height: calc(100vh - var(--bar) - var(--bar-top) - 16px); }
 }
