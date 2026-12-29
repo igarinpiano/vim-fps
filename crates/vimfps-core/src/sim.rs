@@ -353,6 +353,9 @@ pub const MAX_SPECTATORS: usize = 200;
 pub enum Target {
     All,
     One(ClientId),
+    /// Those who are watching (`Room::is_watching`), and whoever runs the
+    /// match.
+    Watchers,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1363,11 +1366,8 @@ impl Room {
             dmg: r2(dmg),
             from,
         };
-        if driver != Some(attacker) {
-            self.send(Target::One(attacker), hit.clone());
-        }
+        self.tell_hit(attacker, driver, hit);
         if let Some(d) = driver {
-            self.send(Target::One(d), hit);
             if let Some(b) = self.players.get_mut(&d).and_then(|p| p.bot.as_mut())
                 && attacker != d
                 && b.target.is_none()
@@ -1454,6 +1454,26 @@ impl Room {
 
     fn send(&mut self, to: Target, msg: ServerMsg) {
         self.out.push((to, msg));
+    }
+
+    /// A hit: for the two it is between, and for those watching (who may be
+    /// looking through the eyes of either).
+    fn tell_hit(&mut self, attacker: ClientId, victim: Option<ClientId>, hit: ServerMsg) {
+        for id in [Some(attacker), victim.filter(|v| *v != attacker)]
+            .into_iter()
+            .flatten()
+        {
+            // (Whoever is out, or the grenade of one who left: told below.)
+            if !self.is_watching(id) {
+                self.send(Target::One(id), hit.clone());
+            }
+        }
+        self.send(Target::Watchers, hit);
+    }
+
+    /// Whether this one only watches: as a spectator, or out of the round.
+    pub fn is_watching(&self, id: ClientId) -> bool {
+        self.players.get(&id).is_some_and(Player::watching)
     }
 
     fn sys(&mut self, text: String) {
@@ -3201,10 +3221,7 @@ impl Room {
             dmg,
             from,
         };
-        self.send(Target::One(attacker), hit.clone());
-        if attacker != victim {
-            self.send(Target::One(victim), hit);
-        }
+        self.tell_hit(attacker, Some(victim), hit);
         if let Some(b) = &mut self.players.get_mut(&victim).unwrap().bot {
             // Bots turn toward whoever shoots them.
             if attacker != victim && b.target.is_none() {
@@ -4393,6 +4410,41 @@ mod tests {
         let drop = drop_at(dist, Gun::Sr.stats().muzzle_velocity);
         let (_, head) = long_shot(dist, (0.07 + drop).atan2(dist)).expect("hit");
         assert!(head, "aiming over by the drop should hit the head");
+    }
+
+    #[test]
+    fn those_watching_are_told_of_every_hit() {
+        let mut r = room();
+        let a = r.join("a", None, PROTOCOL, false).unwrap();
+        let b = r.join("b", None, PROTOCOL, false).unwrap();
+        let c = r.join("c", None, PROTOCOL, false).unwrap();
+        let w = r.join("watcher", None, PROTOCOL, true).unwrap();
+        assert!(r.is_watching(w) && !r.is_watching(a) && !r.is_watching(c));
+        for id in [a, b] {
+            r.players.get_mut(&id).unwrap().protect = 0.0;
+        }
+        r.drain();
+        let hits = |r: &mut Room| -> Vec<Target> {
+            r.drain()
+                .into_iter()
+                .filter(|(_, m)| matches!(m, ServerMsg::Hit { .. }))
+                .map(|(to, _)| to)
+                .collect()
+        };
+        let gun = Cause::Gun(Gun::Ar);
+        r.damage(b, a, 10.0, false, gun.clone(), Vec3::ZERO, None);
+        assert_eq!(
+            hits(&mut r),
+            [Target::One(a), Target::One(b), Target::Watchers],
+            "the two it is between, and those watching; not the third"
+        );
+        // The ring, or one's own grenade: once.
+        r.damage(b, b, 5.0, false, Cause::Ring, Vec3::ZERO, None);
+        assert_eq!(hits(&mut r), [Target::One(b), Target::Watchers]);
+        // Out of the round, one is among those watching: not told twice.
+        r.players.get_mut(&a).unwrap().out = true;
+        r.damage(b, a, 5.0, false, gun, Vec3::ZERO, None);
+        assert_eq!(hits(&mut r), [Target::One(b), Target::Watchers]);
     }
 
     #[test]

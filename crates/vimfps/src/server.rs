@@ -219,6 +219,17 @@ impl Line {
 
 type Clients = HashMap<ClientId, Line>;
 
+/// To every admin; `gone` gets those who have left. (A full queue only loses
+/// the message.)
+fn tell_admins(admins: &HashMap<u32, AdminConn>, letter: &mut Letter, gone: &mut Vec<u32>) {
+    for (id, a) in admins {
+        let Some(json) = letter.text() else { continue };
+        if let Err(mpsc::error::TrySendError::Closed(_)) = a.tx.try_send(json) {
+            gone.push(*id);
+        }
+    }
+}
+
 pub enum Event {
     Join {
         name: String,
@@ -1276,20 +1287,22 @@ pub async fn game_loop(
                                     slow.push(*id);
                                 }
                             }
-                            // Admins see all that happens (a full queue
-                            // only loses a message).
-                            for (aid, a) in &admins {
-                                let Some(json) = letter.text() else { continue };
-                                if let Err(mpsc::error::TrySendError::Closed(_)) = a.tx.try_send(json) {
-                                    gone.push(*aid);
-                                }
-                            }
+                            // Admins see all that happens.
+                            tell_admins(&admins, &mut letter, &mut gone);
                         }
                         Target::One(id) => {
                             if let Some(line) = clients.get(&id)
                                 && !line.send(&mut letter) {
                                     slow.push(id);
                                 }
+                        }
+                        Target::Watchers => {
+                            for (id, line) in &clients {
+                                if room.is_watching(*id) && !line.send(&mut letter) {
+                                    slow.push(*id);
+                                }
+                            }
+                            tell_admins(&admins, &mut letter, &mut gone);
                         }
                     }
                 }
