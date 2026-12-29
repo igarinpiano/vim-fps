@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { project, place, windowSize, wire, freeArea, bodyBox, Callout } from '../../web/js/callout.js';
+import { project, place, windowSize, wire, freeArea, bodyBox, Callout, Callouts } from '../../web/js/callout.js';
 
 const near = (a, b, d = 0.01) => assert.ok(Math.abs(a - b) <= d, `${a} ≈ ${b}`);
 const box = (left, top, right, bottom) => ({ left, top, right, bottom });
@@ -52,7 +52,7 @@ test('the window goes beside the player, clear of them and of the boxes', () => 
   assert.equal(place({ at: { x: 200, y: 200 }, area: box(0, 0, 400, 400), boxes: [box(0, 0, 400, 400)], w: 130, h: 73 }), null);
 });
 
-test('it stays while the player moves a little, goes along when they go far, and out of the way of a box', () => {
+test('it stands still while the player moves a little, is pushed and pulled along, and gets out of the way of a box', () => {
   const c = new Callout();
   const area = box(0, 0, 1200, 760);
   const step = (at, boxes = [], n = 60) => {
@@ -60,27 +60,74 @@ test('it stays while the player moves a little, goes along when they go far, and
     for (let i = 0; i < n; i++) r = c.update(1 / 60, { at, area, boxes });
     return r;
   };
-  const first = step({ x: 600, y: 400, scale: 30 });
-  assert.deepEqual(step({ x: 612, y: 392, scale: 30 }), first, 'a few steps: it stands still');
-  const next = step({ x: 420, y: 470, scale: 30 });
-  assert.ok(next.x < first.x - 100 && next.y > first.y + 30, 'far: it follows');
-  // Smoothly.
-  let x = next.x;
-  for (let i = 0; i < 40; i++) {
-    const q = c.update(1 / 60, { at: { x: 485, y: 470, scale: 30 }, area, boxes: [] });
-    assert.ok(q.x >= x && q.x - x < 20, `${q.x - x} px in a frame`);
-    x = q.x;
+  const first = step({ x: 500, y: 400, scale: 30 });
+  assert.ok(first.x > 500, 'beside them, to the right');
+  assert.deepEqual(step({ x: 506, y: 392, scale: 30 }), first, 'a few steps: it stands still');
+  assert.deepEqual(step({ x: 440, y: 410, scale: 30 }), first, 'and off a little');
+  // They come up to it: it goes before them, never by leaps and never under them.
+  let last = first;
+  for (let x = 440; x < 760; x += 5) {
+    const at = { x, y: 400, scale: 30 };
+    const q = c.update(1 / 60, { at, area, boxes: [] });
+    assert.ok(Math.abs(q.x - last.x) <= 6 && Math.abs(q.y - last.y) <= 6, `${q.x - last.x} px in a frame`);
+    assert.ok(!meets(of(q, q.w, q.h), bodyBox(at)));
+    last = q;
   }
-  assert.ok(x > next.x + 40);
-  const now = step({ x: 800, y: 470, scale: 30 });
-  const card = of(now, now.w, now.h);
-  const away = step({ x: 800, y: 470, scale: 30 }, [card]);
+  assert.ok(last.x > first.x + 100, 'pushed along');
+  for (let x = 760; x > 300; x -= 5) last = c.update(1 / 60, { at: { x, y: 400, scale: 30 }, area, boxes: [] });
+  last = step({ x: 300, y: 400, scale: 30 });
+  assert.ok(last.x < 750, 'and pulled along');
+  const card = of(last, last.w, last.h);
+  const away = step({ x: 300, y: 400, scale: 30 }, [card]);
   assert.ok(!meets(of(away, away.w, away.h), card), 'clear of the new box');
   // The player not in sight (on the way to the next one): it is still there.
   assert.ok(step(null));
   // Something over all of it: gone at once.
   assert.equal(c.update(1 / 60, { at: null, area, boxes: [area] }), null);
   assert.equal(step(null, [area]), null);
+});
+
+test('who has a window: the two it is about, then who joins in; and they keep it', () => {
+  const area = box(0, 0, 1440, 760);
+  const all = new Callouts();
+  const at = { 1: { x: 690, y: 600, scale: 48 }, 2: { x: 700, y: 300, scale: 9 }, 3: { x: 380, y: 290, scale: 8 }, 4: { x: 1250, y: 200, scale: 7 }, 5: { x: 1180, y: 480, scale: 7 }, 6: { x: 180, y: 560, scale: 10 } };
+  const run = (ids, secs, how = {}) => {
+    let r = [];
+    for (let i = 0; i < secs * 60; i++) r = all.update(1 / 60, { people: ids.map((id) => ({ id, at: at[id], hot: how.hot?.includes(id) })), n: 4, area, boxes: [], ...how });
+    return r.map((q) => q.id);
+  };
+  assert.deepEqual(run([1, 2, 3, 4, 5, 6], 1 / 60), [1, 2], 'the two at once');
+  assert.deepEqual(run([1, 2, 3, 4, 5, 6], 0.2), [1, 2, 3], 'then one after the other');
+  assert.deepEqual(run([1, 2, 3, 4, 5, 6], 2), [1, 2, 3, 4], 'as many as there may be');
+  // The order of the others changes all the time: theirs stay.
+  assert.deepEqual(run([1, 2, 6, 5, 4, 3], 6), [1, 2, 3, 4]);
+  // One who gets into the fight: in place of one who is not.
+  const now = run([1, 2, 6, 5, 4, 3], 1, { hot: [6] });
+  assert.ok(now.includes(6) && now.length === 4, `${now}`);
+  // Another enemy: theirs at once.
+  assert.deepEqual(run([1, 5, 2, 6, 4, 3], 0.1).slice(0, 2), [1, 5]);
+  // Fallen: gone at once. Fewer at a time: the two stay.
+  assert.ok(!run([1, 5, 2, 4, 3], 1 / 60).includes(6));
+  assert.deepEqual(run([1, 5, 2, 4, 3], 1, { n: 2 }), [1, 5]);
+  assert.deepEqual(run([1, 5, 2, 4, 3], 1, { n: 1 }), [1]);
+  // On the way to them: only theirs, though they are not in sight.
+  at[1] = null;
+  assert.deepEqual(run([1], 0.1, { sure: 1, away: true }), [1]);
+});
+
+test('someone who rushes over the picture gets no window; out of it for a moment one keeps it', () => {
+  const area = box(0, 0, 1440, 760);
+  const all = new Callouts();
+  const me = { id: 1, at: { x: 690, y: 600, scale: 48 } };
+  const run = (at, frames) => {
+    let r;
+    for (let i = 0; i < frames; i++) r = all.update(1 / 60, { people: [me, { id: 2, at: at(i) }], sure: 1, n: 4, area, boxes: [] });
+    return r.some((q) => q.id === 2);
+  };
+  assert.ok(!run((i) => ({ x: 100 + i * 40, y: 250, scale: 8 }), 30), '2400 px a second');
+  assert.ok(run(() => ({ x: 1000, y: 250, scale: 8 }), 60), 'calm again');
+  assert.ok(run(() => null, 20), 'a third of a second');
+  assert.ok(!run(() => null, 20));
 });
 
 test('their body is never under it, wherever they go', () => {

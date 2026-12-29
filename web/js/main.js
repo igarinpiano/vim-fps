@@ -17,7 +17,7 @@ import { places, placeText } from './ranks.js';
 import { SkinStore, mergeSkins, skinLayer, skinName, readBundle, readZip, writeZip, filesFromDrop, UI_VARS } from './skin.js';
 import { VERSION } from './version.js';
 import { halfWidth } from './lens.js';
-import { Callout, bodyBox, freeArea, project, windowSize, wire } from './callout.js';
+import { Callouts, RING, freeArea, project, windowSize } from './callout.js';
 import { BOOT_TIME, deathScreen } from './death.js';
 import { EQ_PRESETS, EQ_TYPE_NAMES, parseEq, formatEq, eqGraph, apoToEq, looksLikeApo } from './eq.js';
 import { THEMES, DEFAULT_THEME, findTheme } from './themes.js';
@@ -173,7 +173,7 @@ function resetGame() {
   foes.clear();
   muzzleAt.clear();
   for (const id of ['ringwarn', 'prompt', 'hull']) show(id, false);
-  placePips([], 0, null, 0, false);
+  clearPips();
   resetTaskbar();
   game.roster = new Map();
   game.steps = new Map();
@@ -4384,13 +4384,14 @@ function setAuto(on) {
 }
 
 /// The small views (callout.js): what players shown from above see themselves,
-/// in windows beside them, with a line between. id → { at: the Callout, el,
-/// wire, marks, since }.
+/// in windows beside them, with a line between: whose there are and where, and
+/// what is on the page of each, id → { el, wire, marks, key }.
+const callouts = new Callouts();
 const pips = new Map();
 
-/// Seen from the sky: the `n` nearest to the middle of the screen, not behind
-/// a box (and it stays with them until others are a good deal nearer).
-function underMiddle(players, cam, n) {
+/// Seen from the sky: those nearest to the middle of the screen first, not
+/// behind a box.
+function underMiddle(players, cam) {
   const area = viewArea();
   const W = area.right - area.left;
   const H = area.bottom - area.top;
@@ -4401,12 +4402,10 @@ function underMiddle(players, cam, n) {
       if (!at) return null;
       const [x, y] = [at.x + area.left, at.y + area.top];
       if (covered.some((b) => x > b.left - 9 && x < b.right + 9 && y > b.top - 9 && y < b.bottom + 9)) return null;
-      return { p, d: Math.hypot(at.x - W / 2, at.y - H / 2) - (pips.has(p.id) ? 50 : 0) };
+      return { p, d: Math.hypot(at.x - W / 2, at.y - H / 2) - (callouts.has(p.id) ? 50 : 0) };
     })
     .filter((q) => q && q.d < Math.max(W, H) * 0.45)
-    .sort((a, b) => a.d - b.d)
-    .slice(0, n)
-    .map((q) => q.p);
+    .sort((a, b) => a.d - b.d);
 }
 
 /// How many small views at once: as many as the screen has room for, and no
@@ -4438,29 +4437,27 @@ function pipCount(dt) {
 }
 
 /// Who is in it besides `p`, whom the automatic camera shows, and their
-/// opponent: those who trade fire with either of them first, then those who
-/// shoot near them, then who else is close by. (It stays with the ones it has
-/// until others are a good deal more in it.)
+/// opponent: those who trade fire with either of them (`hot`) first, then
+/// those who shoot near them, then who else is close by: [{ p, hot }]. (Who
+/// has a window may go somewhat farther before losing it.)
 const NEAR_BY = 70;
 const IN_IT = 130;
-function othersInIt(p, rival, players, now) {
-  const pair = new Set([p.id, rival].filter((id) => id != null));
+function othersInIt(p, rival, view, now) {
+  const pair = [p.id, rival].filter((id) => id != null);
   const fights = (a, b) => {
     const f = foes.get(a);
-    return f && f.id === b && now - f.t < 8000;
+    return !!f && f.id === b && now - f.t < 8000;
   };
-  return players
-    .filter((q) => !pair.has(q.id))
-    .map((q) => {
-      const d = Math.hypot(q.x - p.x, q.z - p.z);
-      const foe = [...pair].some((id) => fights(q.id, id) || fights(id, q.id));
-      const shoots = now - (muzzleAt.get(q.id) ?? -Infinity) < 4000;
-      if (!foe && d > (shoots ? IN_IT : NEAR_BY)) return null;
-      return { q, v: d - (foe ? 1000 : 0) - (shoots ? 60 : 0) - (pips.has(q.id) ? 40 : 0) };
-    })
-    .filter(Boolean)
-    .sort((a, b) => a.v - b.v)
-    .map((x) => x.q);
+  const out = [];
+  for (const q of view.values()) {
+    if (!q.alive || q.id === game.myId || pair.includes(q.id)) continue;
+    const d = Math.hypot(q.x - p.x, q.z - p.z);
+    const hot = pair.some((id) => fights(q.id, id) || fights(id, q.id));
+    const shoots = now - (muzzleAt.get(q.id) ?? -Infinity) < 4000;
+    if (!hot && d > (shoots ? IN_IT : NEAR_BY) * (callouts.has(q.id) ? 1.5 : 1)) continue;
+    out.push({ p: q, hot, v: d - (hot ? 1000 : 0) - (shoots ? 60 : 0) });
+  }
+  return out.sort((a, b) => a.v - b.v);
 }
 
 /// Where in the view there is nothing over a player, from −1 to 1 across and
@@ -4492,44 +4489,38 @@ function viewArea() {
   return { left: f.left, right: window.innerWidth, top: f.top, bottom: window.innerHeight - f.bottom };
 }
 
-/// The windows for `players` (the first is the one that counts most) this
-/// frame, `n` of them at the most. `away`: the camera is still on its way to
-/// them. Returns those shown: [{ p, rect }].
-function placePips(players, n, cam, dt, away) {
-  const wanted = settings.get('autopip') && vim.mode !== 'map' ? players : [];
+/// The windows for `players` ([{ p, hot }], the most important first; see
+/// Callouts.update) this frame. Returns those shown: [{ p, rect }].
+function placePips(players, cam, dt, how) {
+  if (!settings.get('autopip') || vim.mode === 'map') return clearPips();
   const area = viewArea();
-  const spots = wanted.map((p) => {
+  const people = players.map(({ p, hot }) => {
     const on = project(cam, { x: p.x, y: p.y + 1.1, z: p.z }, area.right - area.left, area.bottom - area.top);
     const at = on && { x: on.x + area.left, y: on.y + area.top, scale: on.scale };
-    return { p, at: at && at.x > area.left && at.x < area.right && at.y > area.top && at.y < area.bottom ? at : null };
+    return { id: p.id, hot, at: at && at.x > area.left && at.x < area.right && at.y > area.top && at.y < area.bottom ? at : null };
   });
-  const taken = [];
-  const lines = [];
-  const shown = [];
-  for (const [i, { p, at }] of spots.entries()) {
-    if (shown.length >= n) break;
-    if (!at && !away) continue;
-    let pip = pips.get(p.id);
-    if (!pip) pips.set(p.id, (pip = makePip()));
-    // Nobody's body is covered: not theirs, nor of the two it is about, nor
-    // of those who have a window already.
-    const others = spots.filter((q, j) => q.p !== p && q.at && (j < 2 || j < i)).map((q) => bodyBox(q.at));
-    const rect = pip.callout.update(dt, { at: away ? null : at, area, boxes: [...hudBoxes(), ...taken], bodies: others, lines, nth: shown.length });
-    if (!rect) continue;
-    taken.push({ left: rect.x, right: rect.x + rect.w, top: rect.y, bottom: rect.y + rect.h });
-    // Around someone small a ring, else from their shoulder.
-    const ring = at && at.scale < 14 ? 9 : 0;
-    const line = drawPip(pip, nameOf(p.id), rect, away ? null : at, ring);
-    if (line) lines.push(line);
-    shown.push({ p, rect });
+  const shown = callouts.update(dt, { people, area, boxes: hudBoxes(), ...how });
+  for (const r of shown) {
+    if (!pips.has(r.id)) pips.set(r.id, makePip());
+    drawPip(pips.get(r.id), nameOf(r.id), r);
   }
+  dropPips(shown);
+  return shown.map((r) => ({ p: players.find((q) => q.p.id === r.id).p, rect: r }));
+}
+
+function clearPips() {
+  callouts.clear();
+  dropPips([]);
+  return [];
+}
+
+function dropPips(shown) {
   for (const [id, pip] of pips) {
-    if (shown.some((q) => q.p.id === id)) continue;
+    if (shown.some((r) => r.id === id)) continue;
     pip.el.remove();
     pip.wire.remove();
     pips.delete(id);
   }
-  return shown;
 }
 
 function makePip() {
@@ -4540,32 +4531,31 @@ function makePip() {
   const wire = document.createElementNS('http://www.w3.org/2000/svg', 'g');
   wire.innerHTML = '<path class="edge"/><circle class="edge"/><path/><circle/>';
   $('wire').append(wire);
-  return { callout: new Callout(), el, wire, marks: new Map(), key: '' };
+  return { el, wire, marks: new Map(), key: '' };
 }
 
-/// The frame of a small view, and its line from the player at `at` (null:
-/// not in sight), with a ring around them or from their shoulder. Returns
-/// the line.
-function drawPip(pip, name, rect, at, ring) {
+/// The frame of a small view `r` (of Callouts.update), and its line: with a
+/// ring around someone small, else from their shoulder.
+function drawPip(pip, name, r) {
   const { el, wire: g } = pip;
+  const { x, y, w, h, at, line } = r;
   setText(el.firstChild, name);
-  const line = at && wire(at, rect, ring || Math.min(40, at.scale * 0.34));
-  const key = JSON.stringify([rect, line]);
-  if (key === pip.key) return line;
+  const ring = line && at.scale < 14 ? RING : 0;
+  const key = JSON.stringify([x, y, w, h, line, ring]);
+  if (key === pip.key) return;
   pip.key = key;
-  for (const [k, v] of Object.entries({ left: rect.x, top: rect.y, width: rect.w, height: rect.h })) el.style[k] = `${v}px`;
+  for (const [k, v] of Object.entries({ left: x, top: y, width: w, height: h })) el.style[k] = `${v}px`;
   g.style.display = line ? '' : 'none';
-  if (!line) return null;
+  if (!line) return;
   const d = `M${line.map((q) => q.map((v) => v.toFixed(1)).join(' ')).join('L')}`;
   for (const l of g.querySelectorAll('path')) l.setAttribute('d', d);
-  const [x, y] = ring ? [at.x, at.y] : line[0];
+  const [cx, cy] = ring ? [at.x, at.y] : line[0];
   for (const c of g.querySelectorAll('circle')) {
-    c.setAttribute('cx', x.toFixed(1));
-    c.setAttribute('cy', y.toFixed(1));
+    c.setAttribute('cx', cx.toFixed(1));
+    c.setAttribute('cy', cy.toFixed(1));
     c.setAttribute('r', ring || 3);
     c.classList.toggle('ring', !!ring);
   }
-  return line;
 }
 
 /// A mark in the small view of player `id`, if there is one: 'hit', 'head',
@@ -4585,7 +4575,7 @@ function pipMark(id, kind) {
 
 function stopWatching() {
   show('followcard', false);
-  placePips([], 0, null, 0, false);
+  clearPips();
   game.auto = false;
   game.watching = false;
   game.follow = null;
@@ -4753,8 +4743,8 @@ function watchFrame(now, dt) {
   let scoped = false;
   let small = [];
   // The small views: what those shown from above see, gun and all.
-  const insets = (players, n, away) =>
-    placePips(players, n, cam, dt, away).map(({ p, rect }) => {
+  const insets = (players, how) =>
+    placePips(players, cam, dt, how).map(({ p, rect }) => {
       const flash = performance.now() - (muzzleAt.get(p.id) || -1e9) < 50;
       const inTank = p.tank != null;
       const scope = p.ads && inHands(p) === 'sr';
@@ -4767,10 +4757,11 @@ function watchFrame(now, dt) {
     renderer.setHeld(null);
     // The one it shows; once the camera is there, whom they are up against
     // and who else is in it.
-    const n = pipCount(dt);
-    const alive = [...view.values()].filter((p) => p.alive && p.id !== game.myId);
-    const rest = auto.flying || !target || !target.alive ? [] : [view.get(auto.rival), ...othersInIt(target, auto.rival, alive, performance.now())];
-    small = insets([target, ...rest].filter((p) => p && p.alive), n, auto.flying);
+    const p = target && target.alive ? target : null;
+    const rival = p && !auto.flying && auto.rival != null ? view.get(auto.rival) : null;
+    const rest = p && !auto.flying ? othersInIt(p, auto.rival, view, performance.now()) : [];
+    const pair = [p, rival].filter((q) => q && q.alive).map((q) => ({ p: q }));
+    small = insets([...pair, ...rest], { n: pipCount(dt), sure: pair.length, away: auto.flying });
   } else if (game.sky) {
     const k = game.sky;
     if (game.turnLeft) {
@@ -4798,8 +4789,7 @@ function watchFrame(now, dt) {
     const cy = Math.max(ground - k.h * Math.sin(k.pitch), game.world.height(cx, cz) + 2);
     cam = { x: cx, y: cy, z: cz, yaw: k.yaw, pitch: k.pitch, fov: settings.get('fov'), lift: cy - ground };
     renderer.setHeld(null);
-    const n = pipCount(dt);
-    small = insets(underMiddle([...view.values()].filter((p) => p.alive && p.id !== game.myId), cam, n), n, false);
+    small = insets(underMiddle([...view.values()].filter((p) => p.alive && p.id !== game.myId), cam), { n: pipCount(dt), sure: 0 });
   } else if (game.free || !target) {
     const f = game.free;
     if (game.turnLeft) {
@@ -4832,7 +4822,7 @@ function watchFrame(now, dt) {
     // Their shots kick the gun as your own do (see 'shot').
     vm = { ads: target.ads ? 1 : 0, hide: scoped || inTank, bob: 0, kick: game.kick };
   }
-  if (!auto && !game.sky) placePips([], 0, null, 0, false);
+  if (!auto && !game.sky) clearPips();
   show('scope', scoped);
   // In their hands as in yours: the gun's own sight while they aim.
   const aiming = !!target && target.ads;
