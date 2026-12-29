@@ -43,8 +43,8 @@ export const COMMANDS = [
 
 /// The candidates for the last word of `line`: { head: what stays before
 /// it, cands }, or null when there are none. A value is completed as a value
-/// and never as the name of an option.
-export function candidates(line, settings) {
+/// and never as the name of an option. `names`: of those in the match.
+export function candidates(line, settings, names = []) {
   const [, lead, text] = line.match(/^([\s:]*)(.*)$/s);
   const m = text.match(/^(\S+)(\s+)(.*)$/s);
   let head;
@@ -55,6 +55,9 @@ export function candidates(line, settings) {
   } else if (/^(th|themes?|colo|colorscheme)$/.test(m[1]) && !/\s/.test(m[3])) {
     head = `${lead}${m[1]}${m[2]}`;
     cands = completeTheme(m[3]);
+  } else if (m[1] === 'follow') {
+    head = `${lead}${m[1]}${m[2]}`;
+    cands = names.filter((n) => n.toLowerCase().startsWith(m[3].toLowerCase()));
   } else if (/^set?$/.test(m[1])) {
     const word = m[3].match(/\S*$/)[0];
     const value = word.match(/^([a-z]+)[=:](.*)$/);

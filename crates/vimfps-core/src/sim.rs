@@ -2312,7 +2312,9 @@ impl Room {
         self.grenades.clear();
         self.bullets.clear();
         self.shells.clear();
-        let ranking = self.roster();
+        // (Not those who have only watched.)
+        let mut ranking = self.roster();
+        ranking.retain(|r| !r.spectator || r.kills + r.deaths > 0);
         self.send(
             Target::All,
             ServerMsg::MatchEnd {
@@ -6444,6 +6446,28 @@ mod tests {
         r.admin_spectate(a).unwrap();
         assert!(r.players[&a].spectator && !alive(&r, a));
         assert_eq!(r.admin_state().players.len(), 1);
+    }
+
+    #[test]
+    fn who_only_watched_is_not_in_the_standings() {
+        let mut r = managed(0);
+        let a = r.join("alice", None, PROTOCOL, false).unwrap();
+        let b = r.join("bob", None, PROTOCOL, false).unwrap();
+        let c = r.join("carol", None, PROTOCOL, false).unwrap();
+        r.join("dave", None, PROTOCOL, true).unwrap();
+        r.admin_start(0.0).unwrap();
+        // One turns to watching at once, one after a fight.
+        r.handle(b, ClientMsg::Watch);
+        r.players.get_mut(&c).unwrap().kills = 2;
+        r.handle(c, ClientMsg::Watch);
+        r.drain();
+        r.admin_end().unwrap();
+        let ranking = r.drain().into_iter().find_map(|(_, m)| match m {
+            ServerMsg::MatchEnd { ranking, .. } => Some(ranking),
+            _ => None,
+        });
+        let ids: Vec<_> = ranking.unwrap().iter().map(|p| p.id).collect();
+        assert_eq!(ids, [a, c]);
     }
 
     #[test]

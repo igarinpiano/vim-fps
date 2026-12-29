@@ -130,6 +130,51 @@ test('the line goes aslant from beside the player, then level into the side of t
   assert.equal(wire({ x: 290, y: 145 }, win, 10), null, 'right beside it');
 });
 
+test('no room for the first one: rather a smaller one, until there is again', () => {
+  // (An upright phone: the notices on the right, the enemy up ahead.)
+  const area = box(0, 0, 430, 717);
+  const at = { x: 130, y: 485, scale: 60 };
+  const boxes = [box(12, 57, 418, 97), box(12, 103, 272, 224), box(220, 398, 420, 616)];
+  const bodies = [box(196, 303, 256, 383)];
+  const full = windowSize(430, 717);
+  assert.equal(place({ at, area, boxes, bodies, ...full }), null);
+  const c = new Callout();
+  let r = c.update(1 / 60, { at, area, boxes, bodies });
+  assert.ok(r && r.w < full.w);
+  for (const b of [...boxes, ...bodies, bodyBox(at)]) assert.ok(!meets(of(r, r.w, r.h), b));
+  // The notices are gone: a moment later it is as large as ever.
+  r = c.update(1 / 60, { at, area, boxes: boxes.slice(0, 2), bodies });
+  assert.ok(r.w < full.w);
+  for (let i = 0; i < 150; i++) r = c.update(1 / 60, { at, area, boxes: boxes.slice(0, 2), bodies });
+  assert.equal(r.w, full.w);
+  assert.ok(!meets(of(r, r.w, r.h), bodies[0]) && !meets(of(r, r.w, r.h), bodyBox(at)));
+});
+
+test('many at once: none on another, on a player with one, or on a box', () => {
+  const area = box(0, 0, 1440, 760);
+  const boxes = [box(12, 12, 260, 130), box(360, 45, 1080, 78), box(1230, 500, 1430, 750)];
+  const all = [
+    { x: 690, y: 600, scale: 48 },
+    { x: 700, y: 300, scale: 9 },
+    { x: 480, y: 290, scale: 8 },
+    { x: 910, y: 235, scale: 7 },
+    { x: 1050, y: 240, scale: 7 },
+    { x: 300, y: 330, scale: 10 },
+  ];
+  const windows = [];
+  const lines = [];
+  all.forEach((at, i) => {
+    const s = windowSize(1440, 760, i);
+    const q = place({ at, area, boxes: [...boxes, ...windows], bodies: all.filter((o, j) => j !== i && (j < 2 || j < i)).map((o) => bodyBox(o)), lines, clean: i > 0, ...s });
+    if (!q) return;
+    const r = of(q, s.w, s.h);
+    for (const b of [...boxes, ...windows, ...all.filter((o, j) => j < 2 || j <= i).map((o) => bodyBox(o))]) assert.ok(!meets(r, b), `window ${i}`);
+    windows.push(r);
+    lines.push(wire(at, { ...q, ...s }, 9));
+  });
+  assert.ok(windows.length >= 5, `${windows.length} of 6`);
+});
+
 test('two at once: each beside its player, off the other body, and the lines cross nothing', () => {
   const at = { x: 500, y: 480, scale: 60 };
   const foe = { x: 640, y: 300, scale: 9 };
@@ -138,7 +183,7 @@ test('two at once: each beside its player, off the other body, and the lines cro
   const first = place({ at, area, boxes: [], bodies: [bodyBox(foe)], w, h });
   const one = of(first, w, h);
   assert.ok(!meets(one, bodyBox(foe)) && !meets(one, bodyBox(at)));
-  const s = windowSize(1194, 756, true);
+  const s = windowSize(1194, 756, 1);
   assert.ok(s.w < w, 'the other is smaller');
   const second = place({ at: foe, area, boxes: [one], bodies: [bodyBox(at)], clean: true, ...s });
   const two = of(second, s.w, s.h);

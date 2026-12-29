@@ -112,8 +112,12 @@ main() {
   target="${VIMFPS_TARGET:-$(detect_target)}"
   version="${VIMFPS_VERSION:-}"
   if [ -z "$version" ]; then
-    version="$(api "https://api.github.com/repos/$REPO/releases/latest" \
+    version="$(api "https://api.github.com/repos/$REPO/releases/latest" 2> /dev/null \
       | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\{0,1\}\([^"]*\)".*/\1/p' | head -n 1)"
+    # The API answers 60 times an hour for each address: else as the page of
+    # the newest release says.
+    [ -n "$version" ] || version="$(fetch "https://github.com/$REPO/releases/latest" \
+      | sed -n "s|.*/$REPO/releases/tag/v\([0-9][0-9A-Za-z.+-]*\).*|\1|p" | head -n 1)"
     [ -n "$version" ] || die "最新のバージョンを取得できません"
   fi
   version="${version#v}"

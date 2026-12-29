@@ -33,6 +33,7 @@
 {"name":"autojoin","type":"own"},
 {"name":"autocam","type":"bool"},
 {"name":"autopip","type":"bool"},
+{"name":"pips","type":"number","min":1,"max":8},
 {"name":"dmgnum","type":"bool"},
 {"name":"nameplates","type":"bool"},
 {"name":"cardboard","type":"bool"},

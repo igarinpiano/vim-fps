@@ -24,10 +24,10 @@ export function project(cam, p, W, H) {
   return { x: W / 2 + right * k, y: H / 2 - up * k, scale: H / 2 / lensScale(cam.fov) / Math.max(0.1, Math.hypot(off, ahead)) };
 }
 
-/// The size of the window in a view of W × H px: 16 : 9. `small`: of the ones
-/// beside the first.
-export function windowSize(W, H, small = false) {
-  const w = (small ? 0.8 : 1) * Math.round(clamp(Math.min(W * 0.36, 130 + W * 0.16, (H * 0.23 * 16) / 9), 124, 400));
+/// The size of the window in a view of W × H px: 16 : 9. `nth`: of the first
+/// one (0), the second, and so on.
+export function windowSize(W, H, nth = 0) {
+  const w = [1, 0.8, 0.7][Math.min(nth, 2)] * Math.round(clamp(Math.min(W * 0.36, 130 + W * 0.16, (H * 0.23 * 16) / 9), 124, 400));
   return { w: Math.round(w), h: Math.round((w * 9) / 16) };
 }
 
@@ -39,8 +39,9 @@ const meet = (a, b, gap) => a.left < b.right + gap && a.right > b.left - gap && 
 /// Where a window of w × h goes: beside `at`, a little up ({ x, y, scale: px a
 /// metre there }), inside `area` and clear of `boxes` ({left, right, top,
 /// bottom} each) and of `bodies` (others'). The line keeps off them too, if
-/// it can; `clean`: rather no window. `side`: 1 right, -1 left, where it has
-/// been. { x, y, side }, or null when there is no room.
+/// it can, and off the `lines` there are ([[x, y] …] each); `clean`: rather
+/// no window than over a box or a body. `side`: 1 right, -1 left, where it
+/// has been. { x, y, side }, or null when there is no room.
 export function place(o) {
   // Beside the player and the name over them (2 m wide); on a small screen
   // over an end of that.
@@ -84,8 +85,22 @@ PLACES.sort((a, b) => a[2] - b[2]);
 /// The line over something else, and going over to the other side.
 const CROSSED = 150;
 const OVER = 60;
+/// Two lines across one another, or the window over a line.
+const TANGLED = 90;
 
-function fit({ at, area, boxes, bodies = [], clean = false, w, h, side = 1 }, half) {
+/// Whether the lines `p` and `q` ([[x, y] …] each) cross.
+function tangled(p, q) {
+  const side = ([ax, ay], [bx, by], [x, y]) => Math.sign((bx - ax) * (y - ay) - (by - ay) * (x - ax));
+  for (let i = 1; i < p.length; i++) {
+    for (let j = 1; j < q.length; j++) {
+      const [a, b, c, d] = [p[i - 1], p[i], q[j - 1], q[j]];
+      if (side(a, b, c) * side(a, b, d) < 0 && side(c, d, a) * side(c, d, b) < 0) return true;
+    }
+  }
+  return false;
+}
+
+function fit({ at, area, boxes, bodies = [], lines = [], clean = false, w, h, side = 1 }, half) {
   const reach = Math.min(area.right - area.left, area.bottom - area.top);
   const body = bodyBox(at, half);
   const run = Math.max(clamp(reach * 0.13, 40, 130), at.x - body.left + 12);
@@ -105,8 +120,9 @@ function fit({ at, area, boxes, bodies = [], clean = false, w, h, side = 1 }, ha
       if (!line || [...boxes, ...bodies].some((b) => crosses(line, b))) {
         if (clean) continue;
         cost += CROSSED;
-        if (best && cost >= best.cost) continue;
       }
+      for (const l of lines) if (crosses(l, box) || (line && tangled(l, line))) cost += TANGLED;
+      if (best && cost >= best.cost) continue;
       best = { x, y, side: s, cost };
     }
   }
@@ -131,6 +147,9 @@ export function freeArea(area, boxes) {
   return free;
 }
 
+/// How often a window looks for a better place (s).
+const LOOK = 0.12;
+
 /// The window as it goes along with the player: it stays while they move a
 /// little, and eases to its new place when that is another.
 export class Callout {
@@ -145,13 +164,18 @@ export class Callout {
     this.room = false; // whether there is any
     this.gone = 0; // how long there has been none (s)
     this.looked = 0; // how long ago it looked for a place (s)
+    this.less = false; // the first one, smaller: there was no room for more
+    this.more = 0; // how long there has been again (s)
   }
 
   /// at: the player on the screen ({x, y, scale}), or null while they are not
-  /// (on the way to the next one). bodies: as in place. small: one beside
-  /// the first. Returns { x, y, w, h, side }, or null.
-  update(dt, { at, area, boxes, bodies = [], small = false }) {
-    const { w, h } = windowSize(area.right - area.left, area.bottom - area.top, small);
+  /// (on the way to the next one). bodies, lines: as in place. nth: the
+  /// first of those at once (0), the second, and so on. Returns
+  /// { x, y, w, h, side }, or null.
+  update(dt, { at, area, boxes, bodies = [], lines = [], nth = 0 }) {
+    if (nth) this.less = false;
+    const size = () => windowSize(area.right - area.left, area.bottom - area.top, nth + (this.less ? 1 : 0));
+    let { w, h } = size();
     const middle = { x: (area.left + area.right) / 2, y: (area.top + area.bottom) / 2 };
     const inside = at && at.x > area.left && at.x < area.right && at.y > area.top && at.y < area.bottom;
     const rect = (p) => ({ left: p.x, right: p.x + w, top: p.y, bottom: p.y + h });
@@ -161,11 +185,31 @@ export class Callout {
     const fits = here && !all.some((b) => meet(here, b, 4)) && here.right <= area.right - 4 && here.left >= area.left + 4;
     // Whether there is a better place: a few times a second.
     this.looked += dt;
-    if (!fits || !this.pos || this.looked > 0.12) {
+    if (!fits || !this.pos || this.looked > LOOK) {
       this.looked = 0;
-      const now = place({ at: inside ? at : middle, area, boxes, bodies, clean: small, w, h, side: this.side });
+      const look = () => {
+        ({ w, h } = size());
+        return place({ at: inside ? at : middle, area, boxes, bodies, lines, clean: nth > 0, w, h, side: this.side });
+      };
+      let now = look();
+      let changed = false;
+      // Too tight for the first one: rather smaller than none, until there
+      // has been room for a while.
+      if (!nth && !now && !this.less) {
+        this.less = true;
+        now = look();
+        changed = this.less = !!now;
+        this.more = 0;
+      } else if (this.less) {
+        this.less = false;
+        const full = look();
+        this.more = full ? this.more + LOOK : 0;
+        if (this.more > 1.5) [now, changed] = [full, true];
+        else this.less = true;
+      }
+      ({ w, h } = size());
       this.room = !!now;
-      if (now && (!fits || Math.hypot(now.x - this.goal.x, now.y - this.goal.y) > Math.max(30, w * 0.22))) {
+      if (now && (changed || !fits || Math.hypot(now.x - this.goal.x, now.y - this.goal.y) > Math.max(30, w * 0.22))) {
         // To their other side it does not slide over them: it is there at once.
         if (now.side !== this.side) this.pos = null;
         this.goal = { x: now.x, y: now.y };

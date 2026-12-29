@@ -83,7 +83,55 @@ pub fn agent(timeout: u64) -> ureq::Agent {
         .into()
 }
 
+/// The newest release: as GitHub's API tells it, or, when that refuses (it
+/// answers 60 times an hour for each address, which a shared one soon uses
+/// up), as the page of the releases does.
 fn latest_release(timeout: u64) -> Result<Release, String> {
+    from_api(timeout).or_else(|e| from_page(timeout).map_err(|_| e))
+}
+
+/// The page of the newest release goes on to the one with its version.
+fn from_page(timeout: u64) -> Result<Release, String> {
+    use ureq::ResponseExt;
+    let url = format!("https://github.com/{REPO}/releases/latest");
+    let answer = agent(timeout)
+        .get(&url)
+        .header(
+            "User-Agent",
+            concat!("vimfps-updater/", env!("CARGO_PKG_VERSION")),
+        )
+        .call()
+        .map_err(|e| e.to_string())?;
+    release_at(&answer.get_uri().to_string()).ok_or_else(|| "リリースがありません".into())
+}
+
+/// The release whose page this is, with the files `update` needs of it (their
+/// names are always these).
+fn release_at(page: &str) -> Option<Release> {
+    let tag = page
+        .strip_prefix(&format!("https://github.com/{REPO}/releases/tag/"))?
+        .split(['/', '?', '#'])
+        .next()?;
+    parse_version(tag)?;
+    let version = tag.trim_start_matches('v');
+    let end = if cfg!(windows) { "zip" } else { "tar.gz" };
+    let assets = [
+        format!("vimfps-{version}-{TARGET}.{end}"),
+        "SHA256SUMS".into(),
+        format!("vimfps-{version}.sigstore.json"),
+    ]
+    .map(|name| Asset {
+        browser_download_url: format!("https://github.com/{REPO}/releases/download/{tag}/{name}"),
+        name,
+    });
+    Some(Release {
+        tag_name: tag.into(),
+        html_url: page.into(),
+        assets: assets.into(),
+    })
+}
+
+fn from_api(timeout: u64) -> Result<Release, String> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
     agent(timeout)
         .get(&url)
@@ -338,6 +386,30 @@ mod tests {
         assert!(!is_newer("v0.9.0", "1.0.0"));
         assert!(!is_newer("garbage", "1.0.0"));
         assert_eq!(parse_version("v1.2.3-rc.1"), Some((1, 2, 3)));
+    }
+
+    #[test]
+    fn a_release_without_the_api() {
+        let site = format!("https://github.com/{REPO}/releases");
+        let r = release_at(&format!("{site}/tag/v1.10.9")).unwrap();
+        assert_eq!(r.tag_name, "v1.10.9");
+        let names: Vec<&str> = r.assets.iter().map(|a| a.name.as_str()).collect();
+        assert!(names[0].starts_with(&format!("vimfps-1.10.9-{TARGET}.")));
+        assert_eq!(names[1..], ["SHA256SUMS", "vimfps-1.10.9.sigstore.json"]);
+        for a in &r.assets {
+            let url = format!("{site}/download/v1.10.9/{}", a.name);
+            assert_eq!(a.browser_download_url, url);
+        }
+        // Somewhere else, or no version: not a release.
+        for page in [
+            format!("{site}/latest"),
+            site.clone(),
+            format!("{site}/tag/nightly"),
+            "https://example.com/releases/tag/v9.9.9".into(),
+            format!("https://github.com/other/{REPO}/releases/tag/v9.9.9"),
+        ] {
+            assert!(release_at(&page).is_none(), "{page}");
+        }
     }
 
     #[test]

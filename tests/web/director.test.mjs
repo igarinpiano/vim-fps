@@ -133,6 +133,53 @@ test('n / :follow: the camera is told whom to show', () => {
   assert.equal(r.subject, other);
 });
 
+test(':follow, one to stay with: through a fall, and to where they come back', () => {
+  const d = new Director(world(), seq(0.5));
+  const a = P(1, 0, 0);
+  const b = P(2, 20, 0);
+  const c = P(3, -60, 60);
+  d.keep(1);
+  run(d, [a, b, c], 0, 1);
+  assert.equal(d.subject, 1);
+  // However hot it is elsewhere, and however long: always them.
+  const shots = new Set();
+  for (let t = 1; t < 60; t += 1 / 60) {
+    if (Math.round(t * 60) % 30 === 0) d.note('hit', 2, 3);
+    assert.equal(d.update(t, 1 / 60, [a, b, c]).subject, 1);
+    shots.add(d.shot);
+  }
+  assert.ok(shots.size > 1, 'from different sides, though');
+  // They fall: the camera waits there, whoever got them.
+  d.note('kill', 2, 1);
+  let r = run(d, [b, c], 60, 63);
+  assert.equal(r.subject, null);
+  assert.ok(Math.hypot(r.cam.x, r.cam.z) < 25, 'where they fell');
+  // Back, far off: it flies there, and has them in sight on the way.
+  const again = P(1, 80, -70);
+  const from = { ...r.cam };
+  r = d.update(63, 1 / 60, [again, b, c]);
+  assert.ok(r.subject === 1 && r.flying);
+  assert.ok(Math.hypot(r.cam.x - from.x, r.cam.z - from.z) < 3, 'no cut');
+  r = run(d, [again, b, c], 63 + 1 / 60, 64.2);
+  assert.ok(r.flying && seen(r.cam, again).angle < 0.6, `${seen(r.cam, again).angle}`);
+  r = run(d, [again, b, c], 64.2, 69);
+  assert.ok(!r.flying && seen(r.cam, again).dist < 25);
+  // No longer: as before, to whoever got them.
+  d.keep(null);
+  d.note('kill', 3, 1);
+  assert.equal(run(d, [b, c], 69, 72).subject, 3);
+});
+
+test('one to stay with where nobody comes back: the others until the next round', () => {
+  const d = new Director(world(), seq(0.5));
+  const [a, b] = [P(1, 0, 0), P(2, 20, 0)];
+  d.keep(1, false);
+  run(d, [a, b], 0, 1);
+  d.note('kill', 2, 1);
+  assert.equal(run(d, [b], 1, 4).subject, 2);
+  assert.equal(run(d, [P(1, -40, 10), b], 4, 4.1).subject, 1);
+});
+
 test('a wall in the way: the camera goes where it sees the player', () => {
   const w = world([box('wall', 3, 3.3, 0, 5, -100, 100)]);
   const d = new Director(w, seq(0.5));
