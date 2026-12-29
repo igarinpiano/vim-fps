@@ -1362,7 +1362,9 @@ html[data-theme="rpg"] {
   & .hpbar.big { height: 14px; padding: 2px; border: 2px solid var(--ink); border-radius: 0; background: #000; }
   & .hpbar.big > div { background: #58d854; }
   & :is(.hpbar.big > div.low, #followcard .foe .hpbar.big > div) { background: #f83800; }
+  & #progress { top: 59%; }
   & #progress .body { padding: 14px 14px 10px; }
+  & body.touch #progress .titlebar span { font-size: 12px; white-space: nowrap; }
   & #followcard { left: 16px; top: 18px; }
   & #followcard .row, & #followcard .foe { font-size: 14px; }
   & #followcard .foe { border-color: #7c7c7c; }
@@ -1398,6 +1400,7 @@ html[data-theme="rpg"] {
   html[data-theme="rpg"] body.touch {
     & #balloons { left: 200px; right: 188px; bottom: 10px !important; max-height: 112px !important; }
     & #chatlog { left: 204px; }
+    & #progress { left: calc(50% + 36px); top: auto; bottom: 128px; }
     & :is(#taskbar, #rank) { right: 192px; }
     & #compass { width: max(120px, calc(100vw - 574px)); }
   }
@@ -1409,6 +1412,10 @@ html[data-theme="rpg"] {
     & #balloons { left: 16px; width: min(560px, calc(100vw - 342px)); transform: none; }
     & #chatlog { width: min(400px, calc(100vw - 32px)); bottom: 172px; }
   }
+}
+/* (What happens takes the whole width: the bar goes over it.) */
+@media (max-width: 640px) {
+  html[data-theme="rpg"] body.touch #progress { top: auto; bottom: calc(50% - 34px); width: 180px; }
 }
 @media (max-width: 760px) {
   html[data-theme="rpg"] {

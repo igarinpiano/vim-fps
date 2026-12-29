@@ -382,13 +382,15 @@ body.dead #balloons:not(:has(.balloon:not(.kill))) { visibility: hidden; }
 #crosshair[data-mode="none"] { display: none; }
 /* The small second view, drawn on the canvas: its frame, and the line to it
    from the player whose eyes it is. */
-#wire { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 3; pointer-events: none; overflow: visible; --wire: #fff; --wire-edge: rgba(0,0,0,0.6); }
+#wire { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 2; pointer-events: none; overflow: visible; --wire: #fff; --wire-edge: rgba(0,0,0,0.6); }
 #wire :is(path, circle) { fill: none; stroke: var(--wire); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 #wire .edge { stroke: var(--wire-edge); stroke-width: 5; }
 #wire circle:not(.ring) { fill: var(--wire); stroke: none; }
 #wire circle.edge:not(.ring) { fill: var(--wire-edge); stroke: var(--wire-edge); stroke-width: 3; }
 .pip { position: absolute; z-index: 3; box-sizing: border-box; pointer-events: none; border: 2px solid #fff; border-radius: 3px;
   box-shadow: 0 0 0 1px #0a246a, 0 2px 10px rgba(0,0,0,0.5); }
+body.uianim .pip { animation: pip-in 0.2s ease-out; }
+@keyframes pip-in { from { opacity: 0; } }
 .pip-name { position: absolute; left: 0; top: 0; max-width: 100%; box-sizing: border-box; padding: 2px 8px; font-size: 12px; color: #fff;
   background: linear-gradient(180deg, #2b71e0, #0a3fb8); border-radius: 0 0 4px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 @media (max-width: 640px) { .pip-name { font-size: 10px; padding: 1px 6px; } }
@@ -473,6 +475,9 @@ body.touch, body.touch #app { touch-action: manipulation; }
 body.touch #chatlog { bottom: 220px; }
 body.touch #balloons { bottom: 380px; }
 @media (max-width: 640px) {
+  /* (Beside the notices, which come on the right.) */
+  body.touch #progress { left: 12px; top: 54%; width: 160px; min-width: 0; transform: none; }
+  body.touch #progress .xpbar { width: 100%; }
   #compass { width: calc(100vw - 24px); }
   #rank { font-size: 11px; top: calc(var(--bar-top) + 6px); }
   #touchpad .pad.left { grid-template-columns: repeat(var(--cols, 3), 48px); }
@@ -488,6 +493,9 @@ body.touch #balloons { bottom: 380px; }
   body.touch :is(#rank, #netstat) { right: 192px; }
   /* (Notices too: main.js, layoutHud.) */
   body.touch #balloons { right: 188px; bottom: calc(var(--bar) + 8px); }
+  /* (Beside them, clear of the keys on the left.) */
+  body.touch #progress { left: 200px; top: 58%; width: 160px; min-width: 0; transform: none; }
+  body.touch #progress .xpbar { width: 100%; }
   /* The list of themes has its place between the two hands. */
   body.touch #themewin { left: 200px; right: 126px; width: auto; transform: none; max-height: calc(100vh - var(--bar) - var(--bar-top) - 16px); }
 }

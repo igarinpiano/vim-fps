@@ -162,7 +162,7 @@ host set nouserskin            " 各自のスキンと :texture を使わせな�
 | 見た目 | `theme` `worldtheme` `userskin` `minimap` `fov` `compass` `markers` `nameplates` `hpbars` `dmgnum` `cardboard` `showcmd` `showfps` `netstat` |
 | 視点の速さ | `sensitivity` `accelafter` `accel` `maxspeed` `adssens` `step` `aimdelay` `fastlook` `zoomsens` `turnangle` |
 | 動きの滑らかさ | `adsanim` `moveaccel` `turnanim` `interp` (まとめて `smooth` / `nosmooth`) |
-| 観戦 | `killcam` `autocam` `autopip` |
+| 観戦 | `killcam` `autocam` `autopip` `pips` |
 
 人や端末によって違うものは、いつも各自のままです: `name` `forward` `invert` `timeoutlen` `touch` `autojoin`、音 (`volume` `speakers` `spatial` `reverb` `eq`)、揺れとアニメーション (`bob` `uianim`)。
 

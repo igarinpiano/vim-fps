@@ -2,13 +2,13 @@
 // tiles, one of them alone when it is picked (Enter, or a click), and the
 // tools over them.
 
-import { TANK, GUNS, World, eyeHeight, wrapAngle } from './world.js';
+import { TANK, GUNS, World, doing, eyeHeight, inHands, wrapAngle } from './world.js';
 import { Director } from './director.js';
 import { frames } from './frames.js';
 import { mapColors, paintField, paintRing, inShades } from './mapview.js';
 import { TEXTURE_SLOTS } from './textures.js';
 import { paint } from './worldart.js';
-import { $, S, SKILLS, own, keep, CYCLES, MAX_PER_PAGE, byName, clamp, emit, gunName, hpClass, label, nameOf, person, phase, pingClass, players, setText, waiting } from './adminstate.js';
+import { $, S, SKILLS, own, keep, CYCLES, MAX_PER_PAGE, byName, clamp, emit, hpClass, label, nameOf, person, phase, pingClass, players, setText, waiting } from './adminstate.js';
 
 /// The tiles that are nobody's view.
 export const CAM = 'cam';
@@ -533,10 +533,10 @@ export function updateTiles() {
     set('down', before || !p.alive);
     set('fight', st.phase === 'live' && p.alive && now - (S.action.get(p.id) || -1e9) < 1500);
     set('cur', p.id === S.sel);
-    set('scoped', p.alive && p.ads && p.gun === 'sr' && p.tank == null && st.phase === 'live');
+    set('scoped', p.alive && p.ads && inHands(p) === 'sr' && st.phase === 'live');
     set('aim', p.alive && !!p.ads);
     setText(el.querySelector('.ttl span'), label(p));
-    setText(el.querySelector('.ttl em'), p.tank != null ? '戦車' : p.alive && p.gun ? `${gunName(p.gun)}${p.zoom === 2 ? ' スコープ' : p.ads ? ' 構え' : ''}` : '');
+    setText(el.querySelector('.ttl em'), p.alive || p.tank != null ? Object.values(doing(p)).join(' ').trim() : '');
     setBar(el.querySelector('.xpbar'), life(p));
     setText(el.querySelector('.hpn'), String(life(p)));
     setText(el.querySelector('.kd'), `${p.kills} / ${p.deaths}`);
@@ -810,8 +810,8 @@ function drawTiles(dt) {
     if (!rect) continue;
     // Their gun in their hands, flashing and kicking when they fire.
     const since = performance.now() - (S.muzzle.get(p.id) || -1e9);
-    const scope = p.ads && p.gun === 'sr';
-    const vm = { held: p.tank != null ? null : p.gun, ads: p.ads ? 1 : 0, kick: Math.max(0, 0.06 - since * 0.0006), flash: since < 50, hide: !p.alive || p.tank != null || scope };
+    const scope = p.ads && inHands(p) === 'sr';
+    const vm = { held: inHands(p), ads: p.ads ? 1 : 0, kick: Math.max(0, 0.06 - since * 0.0006), flash: since < 50, hide: !p.alive || p.tank != null || scope };
     renderer.renderInset({ cam: eyeOf(p, v), rect, hide: p.id, vm });
   }
 }

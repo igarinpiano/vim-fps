@@ -5,7 +5,7 @@ import { Settings, OPTIONS, SMOOTH_GROUP, cutText } from './settings.js';
 import { Vim, Aim, MODES, plainKey } from './vim.js';
 import { frames } from './frames.js';
 import { WsConnection, LocalConnection, parseServerUrl, PROTOCOL } from './net.js';
-import { World, wantVelocity, eyeHeight, GUNS, ACCEL, RUN_SPEED, SNEAK_SPEED, wrapAngle, bearing, TANK, tankHold, pushOutOfTanks } from './world.js';
+import { World, wantVelocity, eyeHeight, GUNS, ITEMS, inHands, doing, ACCEL, RUN_SPEED, SNEAK_SPEED, wrapAngle, bearing, TANK, tankHold, pushOutOfTanks } from './world.js';
 import { TouchPad } from './touch.js';
 import { Director } from './director.js';
 import { Sound, EVENT_SOUNDS } from './audio.js';
@@ -17,7 +17,7 @@ import { places, placeText } from './ranks.js';
 import { SkinStore, mergeSkins, skinLayer, skinName, readBundle, readZip, writeZip, filesFromDrop, UI_VARS } from './skin.js';
 import { VERSION } from './version.js';
 import { halfWidth } from './lens.js';
-import { Callout, bodyBox, freeArea, project, windowSize, wire } from './callout.js';
+import { Callouts, RING, freeArea, project, windowSize } from './callout.js';
 import { BOOT_TIME, deathScreen } from './death.js';
 import { EQ_PRESETS, EQ_TYPE_NAMES, parseEq, formatEq, eqGraph, apoToEq, looksLikeApo } from './eq.js';
 import { THEMES, DEFAULT_THEME, findTheme } from './themes.js';
@@ -110,6 +110,8 @@ const game = {
   // (player id), or a free camera {x, y, z, yaw, pitch}.
   watching: false,
   follow: null,
+  keep: null, // the one player to stay with, asked for by name (:follow)
+  fell: null, // { id, at, by }: whom one watched, just fallen
   free: null,
   // The automatic camera (director.js) is on, and its director.
   auto: false,
@@ -153,6 +155,8 @@ function resetGame() {
     lastInput: '',
     watching: false,
     follow: null,
+    keep: null,
+    fell: null,
     free: null,
     auto: false,
     director: null,
@@ -169,7 +173,7 @@ function resetGame() {
   foes.clear();
   muzzleAt.clear();
   for (const id of ['ringwarn', 'prompt', 'hull']) show(id, false);
-  placePips([], null, 0, false);
+  clearPips();
   resetTaskbar();
   game.roster = new Map();
   game.steps = new Map();
@@ -465,7 +469,7 @@ const HELP = [
   ['  :join', 'このページのサーバーに参加 (練習中に試合が始まると自動で参加: :set noautojoin で切る)'],
   ['  :watch', '観戦に回る'],
   ['  :play', '観戦から試合へ'],
-  ['  :follow 名前', 'その人を観戦'],
+  ['  :follow 名前', 'その人を追い続ける (倒れても、復活した場所へ。:follow だけでやめる)'],
   ['  :q', 'タイトルへ'],
   ['  :fs', 'フルスクリーン'],
   ['  :texture', '自分の画像を地面・壁などに貼る (:texture だけで使い方と一覧)'],
@@ -705,7 +709,7 @@ function completeCommand(input, step) {
     const n = completed.cands.length;
     completed.i = (completed.i + step + n) % n;
   } else {
-    const found = candidates(input.value, settings);
+    const found = candidates(input.value, settings, [...game.roster.values()].filter((r) => !r.spectator).map((r) => r.name));
     if (!found) return;
     completed = { ...found, i: 0 };
     if (completed.cands.length > 1) balloon('候補', completed.cands.join(' '));
@@ -838,13 +842,12 @@ function runCommand(input) {
       changeSides(cmd);
       break;
     case 'follow': {
-      const r = [...game.roster.values()].find((x) => x.name === args);
-      if (r && game.watching) {
-        game.free = null;
-        game.sky = null;
-        game.follow = r.id;
-        if (game.auto) director().force(r.id);
-      } else balloon(`E: ${game.watching ? '見つかりません' : '観戦中だけ使えます'}: ${args}`, '', 'err');
+      if (!game.watching) balloon('E: 観戦中だけ使えます: follow', '', 'err');
+      else if (args) followName(args);
+      else if (game.keep != null) {
+        game.keep = null;
+        balloon('追い続けるのをやめました', game.auto ? '映す選手は、また自動カメラが選びます' : '');
+      } else balloon('E: 名前が必要です: follow', ':follow 名前 のように書くと、その人を追い続けます', 'err');
       break;
     }
     case 'auto':
@@ -2610,6 +2613,7 @@ function onMessage(m) {
     case 'roster':
       game.roster = new Map(m.players.map((p) => [p.id, p]));
       for (const id of [...(renderer ? renderer.players.keys() : [])]) if (!game.roster.has(id)) renderer.removePlayer(id);
+      if (game.keep != null && (game.roster.get(game.keep)?.spectator ?? true)) game.keep = null;
       break;
     case 'pickups':
       lastPickups = m.list;
@@ -2717,12 +2721,8 @@ function onMessage(m) {
         }
       }
       if (game.director) game.director.note('kill', m.killer, m.victim);
-      if (game.watching && !game.auto && m.victim === game.follow) {
-        // Whom we watched fell: follow the one who got them.
-        setTimeout(() => {
-          if (game.watching && !game.auto && game.follow === m.victim) game.follow = m.killer !== m.victim ? m.killer : null;
-        }, 1200);
-      }
+      // Whom we watched fell: after a moment, on to the one who got them.
+      if (game.watching && m.victim === game.follow) game.fell = { id: m.victim, at: performance.now(), by: m.killer };
       break;
     }
     case 'explode':
@@ -2833,7 +2833,7 @@ const foes = new Map();
 /// or whom they traded hits with in the last 8 seconds (alive).
 function opponentOf(id, view) {
   const d = game.director;
-  if (game.auto && d && d.subject === id && d.rival != null && view.get(d.rival)?.alive) return d.rival;
+  if (game.auto && d && d.subject === id && d.rival != null && d.rival !== id && view.get(d.rival)?.alive) return d.rival;
   const f = foes.get(id);
   if (f && performance.now() - f.t < 8000 && view.get(f.id)?.alive) return f.id;
   return null;
@@ -2967,6 +2967,23 @@ function layoutHud(force = false) {
       bal.style.bottom = over > under ? 'auto' : `${Math.round(window.innerHeight - floor)}px`;
       if (over > under) bal.style.top = `${Math.round(ceil)}px`;
       bal.style.maxHeight = `${Math.max(0, Math.round(Math.max(over, under)))}px`;
+      wholeBalloons();
+      // A bar (a reload, a medkit) is over there too: when one of them would
+      // lie on it, only as many as there is room for under it.
+      const el = $('progress');
+      el.style.left = el.style.top = '';
+      let bar = el.getBoundingClientRect();
+      // (Itself, beside the card of whom one watches, or under it.)
+      const card = placed.find((p) => p.id === 'followcard');
+      if (bar.width && card && hits(bar, bar.top, card)) {
+        if (card.right + 8 + bar.width < window.innerWidth / 2 + 60) el.style.left = `${Math.round(card.right + 8)}px`;
+        else el.style.top = `${Math.round(card.bottom + 6)}px`;
+        bar = el.getBoundingClientRect();
+      }
+      const boxes = getComputedStyle(bal).borderTopStyle === 'none' ? [...bal.children] : [bal];
+      if (bar.width && over <= under && boxes.some((b) => hits(bar, bar.top, b.getBoundingClientRect()))) {
+        bal.style.maxHeight = `${Math.max(0, Math.round(floor - bar.bottom - 6))}px`;
+      }
     }
     wholeBalloons();
     // (Room for four of them, there or not: the small view keeps clear.)
@@ -3473,8 +3490,16 @@ const vim = new Vim(settings, {
     if (vim.mode === 'form') renderCustom(/^\d+$/.test(s) ? s : '');
   },
   move(dir, down) {
-    game.held[dir] = down;
-    if (down) game.timed = null;
+    // Flying a camera, a tap goes a little way, too: the key counts as held
+    // for a moment at least.
+    clearTimeout(taps.get(dir)?.timer);
+    const t = performance.now();
+    const left = down || !(game.free || game.sky) ? 0 : (taps.get(dir)?.at ?? -Infinity) + TAP - t;
+    if (left > 0) taps.get(dir).timer = setTimeout(() => (game.held[dir] = false), left);
+    else game.held[dir] = down;
+    if (!down) return;
+    taps.set(dir, { at: t, timer: 0 });
+    game.timed = null;
   },
   moveTimed(dir, n) {
     if (game.myTank == null) game.timed = { dir, metres: n };
@@ -3519,6 +3544,7 @@ const vim = new Vim(settings, {
     game.conn.send({ t: 'select', slot });
   },
   follow(n) {
+    game.keep = null;
     if (game.auto) {
       // The automatic camera stays on: tell it whom to show.
       const list = alivePlayers();
@@ -4088,7 +4114,7 @@ function frame(now) {
 
 // ---------------------------------------------------------------- network statistics
 
-const netStats = { rtts: [], snaps: [], last: null, rateIn: 0, rateOut: 0, msgRate: 0, at: 0 };
+const netStats = { rtts: [], snaps: [], frames: [], last: null, rateIn: 0, rateOut: 0, msgRate: 0, at: 0 };
 
 function fmtBytes(n) {
   if (n >= 1048576) return `${(n / 1048576).toFixed(2)} MB`;
@@ -4118,6 +4144,16 @@ function snapSummary(now) {
   return { rate: 1000 / mean, mean, sd, maxGap: Math.max(...gaps), age: now - t[t.length - 1] };
 }
 
+/// Frames a second over the last one, how long one takes and the longest did.
+function frameSummary() {
+  const t = netStats.frames;
+  if (t.length < 2) return null;
+  let slowest = 0;
+  for (let i = 1; i < t.length; i++) slowest = Math.max(slowest, t[i] - t[i - 1]);
+  const mean = (t[t.length - 1] - t[0]) / (t.length - 1);
+  return { rate: 1000 / mean, mean, slowest };
+}
+
 /// The rows of :net. `short`: for a narrow screen, each on a line of its own.
 function netLines(now, short = false) {
   const c = game.conn;
@@ -4125,10 +4161,12 @@ function netLines(now, short = false) {
   const st = c.stats;
   const r = rttSummary();
   const sn = snapSummary(now);
+  const fr = frameSummary();
   const sp = game.specs;
   const f = (v) => (v < 10 ? v.toFixed(1) : String(Math.round(v)));
   const rows = [
     ['接続', `${st.kind}${st.url ? `  ${st.url}` : ''}`],
+    ['FPS', fr ? `${Math.round(fr.rate)} · 1 コマ ${f(fr.mean)} ms · 最長 ${f(fr.slowest)} ms` : '(測定中)'],
     ['Ping', r ? `${f(r.last)} ms (平均 ${f(r.avg)} · 最小 ${f(r.min)} · 最大 ${f(r.max)} · ゆれ ${f(r.jitter)} ms)` : '(測定中)'],
     ['受信', sn ? `${sn.rate.toFixed(1)} 回/秒${short ? '' : ` (サーバーの送信 ${sp ? sp.snap_rate : 20} Hz)`} · 間隔 ${f(sn.mean)} ± ${f(sn.sd)} ms · 最大${short ? '' : 'の空き'} ${f(sn.maxGap)} ms` : '(測定中)'],
     ['通信量', `下り ${fmtBytes(Math.round(netStats.rateIn))}/s · 上り ${fmtBytes(Math.round(netStats.rateOut))}/s · ${netStats.msgRate.toFixed(0)} メッセージ/秒`],
@@ -4144,6 +4182,9 @@ function updateNetStats(now) {
   const on = settings.get('netstat') && !!c;
   el.classList.toggle('hidden', !on);
   if (!c || !c.stats) return;
+  const frames = netStats.frames;
+  frames.push(now);
+  while (now - frames[0] > 1000) frames.shift();
   // Per-second rates.
   if (!netStats.last || now - netStats.at >= 1000) {
     if (netStats.last) {
@@ -4154,7 +4195,7 @@ function updateNetStats(now) {
     }
     netStats.last = { ...c.stats };
     netStats.at = now;
-    if (on) el.textContent = netLines(now, window.innerWidth <= 640).slice(1, 4).map((row) => row.join('  ')).join('\n');
+    if (on) el.textContent = netLines(now, window.innerWidth <= 640).slice(1, 5).map((row) => row.join('  ')).join('\n');
   }
 }
 
@@ -4311,6 +4352,7 @@ function startWatching(who) {
   // with the killer's eyes (a turns the automatic camera on).
   game.auto = who == null && settings.get('autocam');
   if (game.director) game.director.reset();
+  game.keep = null;
   if (who === 'free') {
     game.follow = null;
     startFree();
@@ -4342,13 +4384,14 @@ function setAuto(on) {
 }
 
 /// The small views (callout.js): what players shown from above see themselves,
-/// in windows beside them, with a line between. id → { at: the Callout, el,
-/// wire, marks, since }.
+/// in windows beside them, with a line between: whose there are and where, and
+/// what is on the page of each, id → { el, wire, marks, key }.
+const callouts = new Callouts();
 const pips = new Map();
 
-/// Seen from the sky: the `n` nearest to the middle of the screen, not behind
-/// a box (and it stays with them until others are a good deal nearer).
-function underMiddle(players, cam, n) {
+/// Seen from the sky: those nearest to the middle of the screen first, not
+/// behind a box.
+function underMiddle(players, cam) {
   const area = viewArea();
   const W = area.right - area.left;
   const H = area.bottom - area.top;
@@ -4359,26 +4402,62 @@ function underMiddle(players, cam, n) {
       if (!at) return null;
       const [x, y] = [at.x + area.left, at.y + area.top];
       if (covered.some((b) => x > b.left - 9 && x < b.right + 9 && y > b.top - 9 && y < b.bottom + 9)) return null;
-      return { p, d: Math.hypot(at.x - W / 2, at.y - H / 2) - (pips.has(p.id) ? 50 : 0) };
+      return { p, d: Math.hypot(at.x - W / 2, at.y - H / 2) - (callouts.has(p.id) ? 50 : 0) };
     })
     .filter((q) => q && q.d < Math.max(W, H) * 0.45)
-    .sort((a, b) => a.d - b.d)
-    .slice(0, n)
-    .map((q) => q.p);
+    .sort((a, b) => a.d - b.d);
 }
 
-/// How many small views at once: as the screen has room for, and one when the
-/// page cannot keep up (each is another picture to draw).
+/// How many small views at once: as many as the screen has room for, and no
+/// more than the page can keep up with (each is another picture to draw): one
+/// more while the frames are quick, one less when they are not, and that many
+/// not again for a moment (each time it is too many again, for longer).
 /// (`always`: whatever it costs, for ?debug.)
-const pipBudget = { ms: 16, few: false, always: false };
+const pipBudget = { ms: 16, most: 2, at: 0, too: { many: 0, until: 0, wait: 0 }, always: false };
 function pipCount(dt) {
-  pipBudget.ms += (Math.min(0.2, dt) * 1000 - pipBudget.ms) * 0.02;
-  if (pipBudget.ms > 34) pipBudget.few = true;
-  else if (pipBudget.ms < 24) pipBudget.few = false;
-  if (pipBudget.few && !pipBudget.always) return 1;
-  if (!game.sky) return 2;
   const { innerWidth: W, innerHeight: H } = window;
-  return Math.min(W, H) < 500 ? 2 : Math.min(W, H) < 900 ? 3 : 4;
+  const short = Math.min(W, H);
+  const room = Math.min(settings.get('pips'), short < 500 ? 3 : short < 700 ? 4 : short < 950 ? 6 : 8);
+  if (pipBudget.always) return room;
+  const b = pipBudget;
+  const now = performance.now();
+  b.ms += (Math.min(0.2, dt) * 1000 - b.ms) * 0.03;
+  if (now - b.at > 1500) {
+    if (b.ms > 34 && b.most > 1) {
+      const wait = b.most === b.too.many ? Math.min(60000, b.too.wait * 2) : 5000;
+      b.too = { many: b.most, until: now + wait, wait };
+      b.most--;
+      b.at = now;
+    } else if (b.ms < 24 && b.most < room && (b.most + 1 !== b.too.many || now > b.too.until)) {
+      b.most++;
+      b.at = now;
+    }
+  }
+  return Math.min(room, b.most);
+}
+
+/// Who is in it besides `p`, whom the automatic camera shows, and their
+/// opponent: those who trade fire with either of them (`hot`) first, then
+/// those who shoot near them, then who else is close by: [{ p, hot }]. (Who
+/// has a window may go somewhat farther before losing it.)
+const NEAR_BY = 70;
+const IN_IT = 130;
+function othersInIt(p, rival, view, now) {
+  const pair = [p.id, rival].filter((id) => id != null);
+  const fights = (a, b) => {
+    const f = foes.get(a);
+    return !!f && f.id === b && now - f.t < 8000;
+  };
+  const out = [];
+  for (const q of view.values()) {
+    if (!q.alive || q.id === game.myId || pair.includes(q.id)) continue;
+    const d = Math.hypot(q.x - p.x, q.z - p.z);
+    const hot = pair.some((id) => fights(q.id, id) || fights(id, q.id));
+    const shoots = now - (muzzleAt.get(q.id) ?? -Infinity) < 4000;
+    if (!hot && d > (shoots ? IN_IT : NEAR_BY) * (callouts.has(q.id) ? 1.5 : 1)) continue;
+    out.push({ p: q, hot, v: d - (hot ? 1000 : 0) - (shoots ? 60 : 0) });
+  }
+  return out.sort((a, b) => a.v - b.v);
 }
 
 /// Where in the view there is nothing over a player, from −1 to 1 across and
@@ -4410,40 +4489,38 @@ function viewArea() {
   return { left: f.left, right: window.innerWidth, top: f.top, bottom: window.innerHeight - f.bottom };
 }
 
-/// The windows for `players` (the first is the one that counts most) this
-/// frame. `away`: the camera is still on its way to them. Returns those shown:
-/// [{ p, rect }].
-function placePips(players, cam, dt, away) {
-  const wanted = settings.get('autopip') && vim.mode !== 'map' ? players : [];
+/// The windows for `players` ([{ p, hot }], the most important first; see
+/// Callouts.update) this frame. Returns those shown: [{ p, rect }].
+function placePips(players, cam, dt, how) {
+  if (!settings.get('autopip') || vim.mode === 'map') return clearPips();
   const area = viewArea();
-  const spots = wanted.map((p) => {
+  const people = players.map(({ p, hot }) => {
     const on = project(cam, { x: p.x, y: p.y + 1.1, z: p.z }, area.right - area.left, area.bottom - area.top);
     const at = on && { x: on.x + area.left, y: on.y + area.top, scale: on.scale };
-    return { p, at: at && at.x > area.left && at.x < area.right && at.y > area.top && at.y < area.bottom ? at : null };
+    return { id: p.id, hot, at: at && at.x > area.left && at.x < area.right && at.y > area.top && at.y < area.bottom ? at : null };
   });
-  const taken = [];
-  const shown = [];
-  for (const { p, at } of spots) {
-    if (!at && !away) continue;
-    let pip = pips.get(p.id);
-    if (!pip) pips.set(p.id, (pip = makePip()));
-    // Nobody's body is covered: not theirs, nor another's who is shown.
-    const others = spots.filter((q) => q.p !== p && q.at).map((q) => bodyBox(q.at));
-    const rect = pip.callout.update(dt, { at: away ? null : at, area, boxes: [...hudBoxes(), ...taken], bodies: others, small: shown.length > 0 });
-    if (!rect) continue;
-    taken.push({ left: rect.x, right: rect.x + rect.w, top: rect.y, bottom: rect.y + rect.h });
-    // Around someone small a ring, else from their shoulder.
-    const ring = at && at.scale < 14 ? 9 : 0;
-    drawPip(pip, nameOf(p.id), rect, away ? null : at, ring);
-    shown.push({ p, rect });
+  const shown = callouts.update(dt, { people, area, boxes: hudBoxes(), ...how });
+  for (const r of shown) {
+    if (!pips.has(r.id)) pips.set(r.id, makePip());
+    drawPip(pips.get(r.id), nameOf(r.id), r);
   }
+  dropPips(shown);
+  return shown.map((r) => ({ p: players.find((q) => q.p.id === r.id).p, rect: r }));
+}
+
+function clearPips() {
+  callouts.clear();
+  dropPips([]);
+  return [];
+}
+
+function dropPips(shown) {
   for (const [id, pip] of pips) {
-    if (shown.some((q) => q.p.id === id)) continue;
+    if (shown.some((r) => r.id === id)) continue;
     pip.el.remove();
     pip.wire.remove();
     pips.delete(id);
   }
-  return shown;
 }
 
 function makePip() {
@@ -4454,27 +4531,28 @@ function makePip() {
   const wire = document.createElementNS('http://www.w3.org/2000/svg', 'g');
   wire.innerHTML = '<path class="edge"/><circle class="edge"/><path/><circle/>';
   $('wire').append(wire);
-  return { callout: new Callout(), el, wire, marks: new Map(), key: '' };
+  return { el, wire, marks: new Map(), key: '' };
 }
 
-/// The frame of a small view, and its line from the player at `at` (null:
-/// not in sight), with a ring around them or from their shoulder.
-function drawPip(pip, name, rect, at, ring) {
+/// The frame of a small view `r` (of Callouts.update), and its line: with a
+/// ring around someone small, else from their shoulder.
+function drawPip(pip, name, r) {
   const { el, wire: g } = pip;
+  const { x, y, w, h, at, line } = r;
   setText(el.firstChild, name);
-  const line = at && wire(at, rect, ring || Math.min(40, at.scale * 0.34));
-  const key = JSON.stringify([rect, line]);
+  const ring = line && at.scale < 14 ? RING : 0;
+  const key = JSON.stringify([x, y, w, h, line, ring]);
   if (key === pip.key) return;
   pip.key = key;
-  for (const [k, v] of Object.entries({ left: rect.x, top: rect.y, width: rect.w, height: rect.h })) el.style[k] = `${v}px`;
+  for (const [k, v] of Object.entries({ left: x, top: y, width: w, height: h })) el.style[k] = `${v}px`;
   g.style.display = line ? '' : 'none';
   if (!line) return;
   const d = `M${line.map((q) => q.map((v) => v.toFixed(1)).join(' ')).join('L')}`;
   for (const l of g.querySelectorAll('path')) l.setAttribute('d', d);
-  const [x, y] = ring ? [at.x, at.y] : line[0];
+  const [cx, cy] = ring ? [at.x, at.y] : line[0];
   for (const c of g.querySelectorAll('circle')) {
-    c.setAttribute('cx', x.toFixed(1));
-    c.setAttribute('cy', y.toFixed(1));
+    c.setAttribute('cx', cx.toFixed(1));
+    c.setAttribute('cy', cy.toFixed(1));
     c.setAttribute('r', ring || 3);
     c.classList.toggle('ring', !!ring);
   }
@@ -4497,15 +4575,36 @@ function pipMark(id, kind) {
 
 function stopWatching() {
   show('followcard', false);
-  placePips([], null, 0, false);
+  clearPips();
   game.auto = false;
   game.watching = false;
   game.follow = null;
+  game.keep = null;
   game.free = null;
   game.sky = null;
   if (renderer) renderer.labelScale = 1;
   show('watchbar', false);
   if (vim.mode === 'spectate' || vim.mode === 'map') vim.setMode('normal');
+}
+
+/// :follow: stay with the player of this name.
+function followName(name) {
+  const all = [...game.roster.values()].filter((r) => !r.spectator);
+  const r = all.find((x) => x.name === name) || all.find((x) => x.name.toLowerCase() === name.toLowerCase());
+  if (!r) {
+    balloon(`E: 見つかりません: ${name}`, 'Tab で名前を補えます', 'err');
+    return;
+  }
+  game.free = null;
+  game.sky = null;
+  game.keep = r.id;
+  if (!game.auto) game.follow = r.id;
+  if (game.map && !alivePlayers().some((p) => p.id === r.id)) balloon(`${r.name} は倒れています`, game.respawnMode ? '復活したら追います' : '次のラウンドから追います');
+}
+
+/// The player asked for (:follow) has fallen and is back in a moment.
+function awaited(view) {
+  return game.keep != null && game.respawnMode && game.intermission == null && !view.get(game.keep)?.alive;
 }
 
 function followNext(n) {
@@ -4526,6 +4625,12 @@ function followNext(n) {
 const SKY_DOWN = -Math.PI / 2 + 0.001;
 const SKY_TILT_MAX = -0.25;
 const FREE_PITCH = [-Math.PI / 2 + 0.01, 0.6];
+/// How high the free camera begins, coming from the sky (m).
+const FREE_UP = 14;
+/// How long a tap on a key counts as holding it, flying a camera (ms), and
+/// when each was pressed: direction → { at, timer }.
+const TAP = 180;
+const taps = new Map();
 
 /// u/d held: how far to tilt this frame.
 function tiltStep(dt) {
@@ -4543,11 +4648,25 @@ function startSky() {
 }
 
 function startFree() {
+  const from = game.sky;
   game.sky = null;
   game.follow = null;
   game.autoFree = false;
-  // From where the camera is now, a little higher.
-  game.free = { x: game.pos.x, y: game.pos.y + 8, z: game.pos.z, yaw: game.yaw, pitch: -0.35 };
+  const free = { x: game.pos.x, y: game.pos.y + 8, z: game.pos.z, yaw: game.yaw, pitch: -0.35 };
+  if (from) {
+    // From the sky down to the place in the middle of the picture: before it,
+    // looking there.
+    const back = FREE_UP / Math.tan(-free.pitch);
+    free.x = from.x + Math.sin(from.yaw) * back;
+    free.z = from.z + Math.cos(from.yaw) * back;
+    free.y = Infinity;
+  }
+  // From where the camera is now, a little higher, but not up in the clouds.
+  const half = game.map.half;
+  const over = (x, z) => game.world.height(Math.max(-half, Math.min(half, x)), Math.max(-half, Math.min(half, z)));
+  const ground = from ? Math.max(over(from.x, from.z), over(free.x, free.z)) : over(free.x, free.z);
+  free.y = Math.min(free.y, ground + (from ? FREE_UP : 25));
+  game.free = free;
 }
 
 /// One frame while watching: the automatic camera, the followed player's
@@ -4557,6 +4676,7 @@ function watchFrame(now, dt) {
   let auto = null;
   if (game.auto) {
     const alive = [...view.values()].filter((p) => p.alive && p.id !== game.myId);
+    director().keep(game.keep, game.respawnMode && game.intermission == null);
     auto = director().update(now / 1000, dt, alive, renderer.camera.aspect, ...freeView());
     if (auto) {
       game.free = null;
@@ -4565,7 +4685,13 @@ function watchFrame(now, dt) {
       if (auto.subject != null) game.follow = auto.subject;
     }
   }
+  // (Back again, whom one asked for.)
+  if (!auto && !game.free && !game.sky && game.keep != null && view.get(game.keep)?.alive) game.follow = game.keep;
   let target = game.follow != null ? view.get(game.follow) : null;
+  // Fallen: a moment there, and all the while until they are back if one
+  // asked for them; then with whoever got them.
+  const fell = game.fell && game.fell.id === game.follow ? game.fell : null;
+  const stay = target && !target.alive && ((game.follow === game.keep && awaited(view)) || (fell && now - fell.at < 1200));
   if (auto) {
     // The director decides whom to show.
   } else if (game.autoFree && alivePlayers().length) {
@@ -4573,8 +4699,9 @@ function watchFrame(now, dt) {
     game.autoFree = false;
     game.free = null;
   }
-  if (!auto && !game.free && !game.sky && (!target || !target.alive)) {
-    followNext(1);
+  if (!auto && !game.free && !game.sky && !stay && (!target || !target.alive)) {
+    if (fell && view.get(fell.by)?.alive) game.follow = fell.by;
+    else followNext(1);
     target = game.follow != null ? view.get(game.follow) : null;
     if (!target) {
       // Nobody to follow yet: an overview until someone appears.
@@ -4616,21 +4743,25 @@ function watchFrame(now, dt) {
   let scoped = false;
   let small = [];
   // The small views: what those shown from above see, gun and all.
-  const insets = (players, away) =>
-    placePips(players, cam, dt, away).map(({ p, rect }) => {
+  const insets = (players, how) =>
+    placePips(players, cam, dt, how).map(({ p, rect }) => {
       const flash = performance.now() - (muzzleAt.get(p.id) || -1e9) < 50;
       const inTank = p.tank != null;
-      const scope = p.ads && p.gun === 'sr';
+      const scope = p.ads && inHands(p) === 'sr';
       // (The frame is placed on the page, the view in the canvas.)
       const at = frameInsets();
-      return { cam: eyesOf(p), rect: { ...rect, x: rect.x - at.left, y: rect.y - at.top }, hide: p.id, vm: { held: inTank ? null : p.gun, ads: p.ads ? 1 : 0, kick: flash ? 0.04 : 0, flash, hide: inTank || scope } };
+      return { cam: eyesOf(p), rect: { ...rect, x: rect.x - at.left, y: rect.y - at.top }, hide: p.id, vm: { held: inHands(p), ads: p.ads ? 1 : 0, kick: flash ? 0.04 : 0, flash, hide: inTank || scope } };
     });
   if (auto) {
     cam = auto.cam;
     renderer.setHeld(null);
-    // The one it shows, and whom they are up against once the camera is there.
-    const other = !auto.flying && auto.rival != null && pipCount(dt) > 1 ? view.get(auto.rival) : null;
-    small = insets([target, other].filter((p) => p && p.alive), auto.flying);
+    // The one it shows; once the camera is there, whom they are up against
+    // and who else is in it.
+    const p = target && target.alive ? target : null;
+    const rival = p && !auto.flying && auto.rival != null ? view.get(auto.rival) : null;
+    const rest = p && !auto.flying ? othersInIt(p, auto.rival, view, performance.now()) : [];
+    const pair = [p, rival].filter((q) => q && q.alive).map((q) => ({ p: q }));
+    small = insets([...pair, ...rest], { n: pipCount(dt), sure: pair.length, away: auto.flying });
   } else if (game.sky) {
     const k = game.sky;
     if (game.turnLeft) {
@@ -4658,7 +4789,7 @@ function watchFrame(now, dt) {
     const cy = Math.max(ground - k.h * Math.sin(k.pitch), game.world.height(cx, cz) + 2);
     cam = { x: cx, y: cy, z: cz, yaw: k.yaw, pitch: k.pitch, fov: settings.get('fov'), lift: cy - ground };
     renderer.setHeld(null);
-    small = insets(underMiddle([...view.values()].filter((p) => p.alive && p.id !== game.myId), cam, pipCount(dt)), false);
+    small = insets(underMiddle([...view.values()].filter((p) => p.alive && p.id !== game.myId), cam), { n: pipCount(dt), sure: 0 });
   } else if (game.free || !target) {
     const f = game.free;
     if (game.turnLeft) {
@@ -4685,13 +4816,13 @@ function watchFrame(now, dt) {
   } else {
     renderer.hidePlayer(target.id);
     const inTank = target.tank != null;
-    scoped = target.ads && target.gun === 'sr' && !inTank;
+    scoped = target.ads && inHands(target) === 'sr';
     cam = eyesOf(target);
-    renderer.setHeld(inTank ? null : target.gun || null);
+    renderer.setHeld(inHands(target));
     // Their shots kick the gun as your own do (see 'shot').
     vm = { ads: target.ads ? 1 : 0, hide: scoped || inTank, bob: 0, kick: game.kick };
   }
-  if (!auto && !game.sky) placePips([], null, 0, false);
+  if (!auto && !game.sky) clearPips();
   show('scope', scoped);
   // In their hands as in yours: the gun's own sight while they aim.
   const aiming = !!target && target.ads;
@@ -4717,12 +4848,16 @@ function updateWatchHud() {
   const r = game.roster.get(game.myId);
   const voluntary = r && r.spectator;
   let line;
-  if (game.auto && t && !game.free) {
-    const rival = game.director && game.director.rival != null && t.alive ? ` vs ${nameOf(game.director.rival)}` : '';
-    line = `自動カメラ: ${nameOf(t.id)}${rival} — a 選手の視点 · n / N 選手を切り替え · o 自由視点 · O 空から · m マップ`;
+  const foe = t && t.alive ? opponentOf(t.id, view) : null;
+  const kept = t && t.id === game.keep;
+  const keys = kept ? 'n / N 別の選手 · :follow おまかせへ' : 'n / N 選手を切り替え';
+  if (kept && awaited(view) && !game.free && !game.sky) line = `${nameOf(t.id)} の復活を待っています — a ${game.auto ? '選手の視点' : '自動カメラ'} · ${keys} · m マップ`;
+  else if (game.auto && t && !game.free) {
+    const rival = foe != null ? ` vs ${nameOf(foe)}` : '';
+    line = `${kept ? '追い続ける' : '自動'}カメラ: ${nameOf(t.id)}${rival} — a 選手の視点 · ${keys} · o 自由視点 · O 空から · m マップ`;
   } else if (game.sky) line = '空からの視点 — hjkl 移動 · K/J 高さ · u/d 角度 · Shift で速く · , . 回転 · m マップ · n で選手を追う';
   else if (game.free || !t) line = '自由視点 — k/j 前後 · h/l 旋回 · K/J 上下 · u/d 見上げる・見下ろす · Shift で速く · O 空から · n で選手を追う · a 自動カメラ';
-  else line = `${nameOf(t.id)} を観戦中 — a 自動カメラ · n / N 切り替え · o 自由視点 · O 空から · m マップ`;
+  else line = `${nameOf(t.id)} を${kept ? '追い続けて' : ''}観戦中 — a 自動カメラ · ${kept ? keys : 'n / N 切り替え'} · o 自由視点 · O 空から · m マップ`;
   const tail = voluntary ? ' · :play で参加' : !game.respawnMode ? ' · 次のラウンドまで観戦' : '';
   setText($('watchbar'), line + tail);
   // The followed player's card.
@@ -4732,16 +4867,17 @@ function updateWatchHud() {
     const rr = game.roster.get(t.id);
     const hpv = t.hp != null ? Math.max(0, Math.round(t.hp)) : null;
     // A fight: the other side's health too.
-    const oid = t.alive ? opponentOf(t.id, view) : null;
+    const oid = foe;
     const o = oid != null ? view.get(oid) : null;
     const ohp = o && o.hp != null ? Math.max(0, Math.round(o.hp)) : null;
-    const key = `${t.id}|${hpv}|${t.gun}|${rr ? `${rr.kills}/${rr.deaths}` : ''}|${t.ads}|${oid}|${ohp}`;
+    const at = t.alive ? doing(t) : { what: game.respawnMode ? '復活待ち' : '脱落', how: '' };
+    const key = `${t.id}|${hpv}|${at.what}|${at.how}|${rr ? `${rr.kills}/${rr.deaths}` : ''}|${oid}|${ohp}`;
     if (card.dataset.key !== key) {
       card.dataset.key = key;
       card.innerHTML =
         `<div class="titlebar"><span>${esc(nameOf(t.id))}${o ? ` vs ${esc(nameOf(oid))}` : ''}</span></div><div class="body">` +
         `<div class="hpbar big"><div style="width:${hpv ?? 0}%" class="${hpv != null && hpv <= 30 ? 'low' : ''}"></div></div>` +
-        `<div class="row"><span>HP ${hpv ?? '?'}</span><span>${esc(gunName(t.gun))}${t.ads ? ' · 構え' : ''}</span>` +
+        `<div class="row"><span>HP ${hpv ?? '?'}</span><span>${esc(at.what)}${at.how ? ` · ${at.how}` : ''}</span>` +
         `<span>${rr ? `${rr.kills} キル / ${rr.deaths} デス` : ''}</span></div>` +
         (o
           ? `<div class="foe"><span class="vsx">vs</span><b>${esc(nameOf(oid))}</b><span>HP ${ohp ?? '?'}</span>` +
@@ -4750,7 +4886,7 @@ function updateWatchHud() {
         `</div>`;
     }
   }
-  setText($('tb-weapon'), t && t.tank != null ? '戦車' : t && t.gun ? gunName(t.gun) : '観戦中');
+  setText($('tb-weapon'), t && (t.tank != null || t.gun) ? doing(t).what : '観戦中');
   setText($('tb-items'), t ? nameOf(t.id) : '—');
   const hp = t && t.hp != null ? Math.max(0, t.hp) : 0;
   $('hp-fill').style.width = `${hp}%`;
@@ -4760,7 +4896,10 @@ function updateWatchHud() {
   setText($('tb-ping'), pingLabel());
   setText($('clock'), clockText());
   if (game.intermission != null) setText($('result-next'), resultNext());
-  show('progress', false);
+  // (Through their eyes: as when one does it oneself.)
+  const eyes = t && t.alive && eyesId() === t.id;
+  const tank = eyes && t.tank != null ? game.tanks.find((q) => q.id === t.tank) : null;
+  showProgress(!eyes ? null : tank ? { shell: tank.reload } : t);
   const rows = [...game.roster.values()].filter((x) => !x.spectator);
   const alive = rows.filter((x) => !x.out).length;
   setText($('rank'), game.lobby ? `待機中 · ${rows.length} 人` : (game.respawnMode ? `観戦中 · ${rows.length} 人` : `残り ${alive} 人 / ${rows.length} 人`) + ringLine());
@@ -4880,6 +5019,17 @@ function updateCompass(now) {
   el.innerHTML = `<div class="strip">${html}</div><span class="hdg">${Math.round(heading)}°</span>`;
 }
 
+const PROGRESS = { shell: '砲弾を装填中', reload: 'リロード', heal: '回復中' };
+/// How far a reload or a medkit has got ({ shell, reload, heal }: 0 to 1
+/// each, less or left out when not at it; null: nothing).
+function showProgress(at) {
+  const kind = at && Object.keys(PROGRESS).find((k) => at[k] != null && at[k] >= 0);
+  show('progress', !!kind);
+  if (!kind) return;
+  setText($('progress-title'), (word('progress') || {})[kind] || PROGRESS[kind]);
+  $('progress-fill').style.width = `${Math.round(at[kind] * 100)}%`;
+}
+
 function updateHud() {
   const me = game.me;
   updateThemeHud(performance.now());
@@ -4893,8 +5043,8 @@ function updateHud() {
   const tank = myTank();
   let weapon = '素手';
   if (tank) weapon = tank.reload >= 0 ? `戦車砲  装填中 ${Math.round(tank.reload * 100)}%` : '戦車砲  装填済み';
-  else if (sel === 'medkit') weapon = `回復キット × ${me.inv.medkits}`;
-  else if (sel === 'grenade') weapon = `グレネード × ${me.inv.grenades}`;
+  else if (sel === 'medkit') weapon = `${ITEMS.medkit} × ${me.inv.medkits}`;
+  else if (sel === 'grenade') weapon = `${ITEMS.grenade} × ${me.inv.grenades}`;
   else if (gun) weapon = `${gunName(gun.gun)}  ${gun.ammo} / ${gun.reserve}`;
   setText($('tb-weapon'), weapon);
   setText($('tb-items'), tank ? `戦車 HP ${Math.max(0, tank.hp)}` : `+${me.inv.medkits}  G${me.inv.grenades}${game.sneak ? '  スニーク' : ''}`);
@@ -4908,13 +5058,7 @@ function updateHud() {
   setText($('clock'), game.range ? '∞' : clockText());
   if (game.intermission != null) setText($('result-next'), resultNext());
 
-  // Reload / heal progress.
-  const prog = tank ? (tank.reload >= 0 ? ['砲弾を装填中', tank.reload, 'shell'] : null) : me.reload >= 0 ? ['リロード', me.reload, 'reload'] : me.heal >= 0 ? ['回復中', me.heal, 'heal'] : null;
-  show('progress', !!prog && game.alive);
-  if (prog) {
-    setText($('progress-title'), (word('progress') || {})[prog[2]] || prog[0]);
-    $('progress-fill').style.width = `${Math.round(prog[1] * 100)}%`;
-  }
+  showProgress(!game.alive ? null : tank ? { shell: tank.reload } : me);
   if (!game.alive && game.respawnMode) updateDeath(me.respawn);
 
   // Outside the ring: a warning that cannot be missed.

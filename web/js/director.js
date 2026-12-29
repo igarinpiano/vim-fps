@@ -64,6 +64,8 @@ const BODY = { side: 0.45, up: 0.75, down: 1.25 };
 /// it turns (radians/s).
 const ROUND = 4;
 const PAN = 4;
+/// How fast it turns to the next one, on average (radians/s).
+const TURN = 2.2;
 /// An enemy once shown with them stays so for this long (s), alive.
 const STAY = 3;
 /// How far things are looked for around a place (m).
@@ -162,6 +164,8 @@ export class Director {
     this.free = { left: -1, right: 1, top: -1, bottom: 1 };
     this.beyond = { left: -1, right: 1, top: -1, bottom: 1 };
     this.rand = rand;
+    this.kept = null; // the one player to stay with, if any (see keep)
+    this.waits = false;
     this.reset();
   }
 
@@ -169,6 +173,7 @@ export class Director {
     this.heat = new Map();
     this.foes = new Map(); // id -> { id, t }: whom they last traded fire with
     this.subject = null;
+    this.gone = false; // whether they have fallen (or left)
     this.rival = null;
     this.rivalAt = -Infinity; // since when it is that one
     this.rivalFights = false; // whether they have traded fire
@@ -228,6 +233,14 @@ export class Director {
   /// Cut to this player now (n / N, :follow).
   force(id) {
     this.pending = { id, at: this.t, forced: true };
+  }
+
+  /// Stay with this player whatever happens elsewhere (:follow), or with
+  /// nobody in particular (null). waits: who falls is back in a moment, and
+  /// the camera waits for them; else it shows others until they are.
+  keep(id, waits = true) {
+    this.kept = id;
+    this.waits = waits;
   }
 
   nearest(p, players) {
@@ -298,10 +311,11 @@ export class Director {
     return from[Math.floor(this.rand() * from.length) % from.length];
   }
 
-  /// Give `p` the camera with a new shot.
-  cut(p, players) {
+  /// Give `p` the camera with a new shot. `quick`: fly there in less time.
+  cut(p, players, quick = false) {
     const changed = p.id !== this.subject;
     this.subject = p.id;
+    this.gone = false;
     if (changed) this.since = this.t;
     const rival = this.pickRival(p, players);
     this.shot = this.pickShot(!!rival, !!this.foeOf(p, players));
@@ -315,7 +329,7 @@ export class Director {
     if (this.pos) {
       // Start circling from the side the camera is already on.
       this.angle = Math.atan2(this.pos.x - p.x, this.pos.z - p.z);
-      this.fly = { from: { ...this.pos }, view: wayTo(this.pos, this.look), fovFrom: this.fov, t: 0, dur: 0, arc: 0, turn: null, lift: 0 };
+      this.fly = { from: { ...this.pos }, view: wayTo(this.pos, this.look), fovFrom: this.fov, t: 0, dur: 0, arc: 0, turn: null, lift: 0, quick };
     } else this.angle = p.yaw + 0.6;
   }
 
@@ -427,7 +441,7 @@ export class Director {
     const half = this.world.half - 1;
     const s = Math.sin(swing);
     const c = Math.cos(swing);
-    const k = close ? close / Math.hypot(off.x, off.z) : pull;
+    const k = close ? close / Math.max(0.1, Math.hypot(off.x, off.z)) : pull;
     return {
       x: clamp(p.x + (off.x * c + off.z * s) * k, -half, half),
       y: p.y + (close ? INDOORS : off.y * lift * (1 + Math.max(0, 1 - pull) * 0.6)),
@@ -445,11 +459,9 @@ export class Director {
     if (this.shot === 'duel' && rival) {
       // Behind the subject on the line from the enemy, a little to one side
       // and above: the subject near, the enemy far.
-      const dx = p.x - rival.x;
-      const dz = p.z - rival.z;
-      const d = Math.hypot(dx, dz) || 1;
-      const ux = dx / d;
-      const uz = dz / d;
+      // (Right on top of each other: from behind the subject.)
+      const d = Math.hypot(p.x - rival.x, p.z - rival.z);
+      const [ux, uz] = d > 0.5 ? [(p.x - rival.x) / d, (p.z - rival.z) / d] : [Math.sin(this.heading), Math.cos(this.heading)];
       // (High enough to see the enemy over the name of the subject; on an
       // upright screen, which is narrow, higher and less to the side.)
       const [back, up, aside] = this.aspect < 1 ? [7.6, 4.4, 1.7] : [6.6, 3.9, 2.4];
@@ -458,8 +470,8 @@ export class Director {
       const lean = this.free.left + this.free.right;
       const side = Math.abs(lean) > 0.5 ? Math.sign(lean) : this.side;
       off = { x: ux * back - uz * aside * side, y: up, z: uz * back + ux * aside * side };
-      const k = clamp(d / 2, 4, 30) / d;
-      look = { x: p.x - dx * k, y: chest.y + (rival.y - p.y) * k, z: p.z - dz * k };
+      const ahead = clamp(d / 2, 4, 30);
+      look = { x: p.x - ux * ahead, y: chest.y + (rival.y - p.y) * Math.min(1, ahead / Math.max(d, 1)), z: p.z - uz * ahead };
     } else if (this.shot === 'chase') {
       // Over the shoulder, looking where they look.
       const fx = -Math.sin(this.heading);
@@ -527,14 +539,25 @@ export class Director {
       else this.heat.set(id, h * decay);
     }
     let subj = players.find((p) => p.id === this.subject) || null;
+    // (Back after a fall they are somewhere else: the camera flies there.)
+    const back = !!subj && this.gone;
+    this.gone = !subj && this.subject !== null;
 
     // Who gets the camera?
     let next = null;
-    if (this.pending && now >= this.pending.at) {
+    const kept = this.kept !== null ? players.find((p) => p.id === this.kept) : null;
+    const waiting = this.kept !== null && !kept && this.waits && this.subject === this.kept;
+    if (kept || waiting) {
+      this.pending = null;
+      // (Another shot of them from time to time, but not amid a fight.)
+      if (kept && (kept.id !== this.subject || back || (now >= this.cutAt && !this.fighting))) next = kept;
+    } else if (this.pending && now >= this.pending.at) {
       next = players.find((p) => p.id === this.pending.id) || (this.pending.forced ? null : this.pickSubject(players, this.subject));
       if (!next) this.pending = null;
     } else if (!subj && !this.pending) {
       next = this.pickSubject(players, null);
+    } else if (back) {
+      next = subj;
     } else if (subj && !this.pending) {
       if (now >= this.cutAt) next = this.pickSubject(players, this.subject);
       else if (now - this.since > MIN_HOLD) {
@@ -545,14 +568,14 @@ export class Director {
       }
     }
     if (next) {
-      this.cut(next, players);
+      this.cut(next, players, back && next === subj);
       subj = next;
     }
 
     if (!subj) {
       // The subject is gone (fallen, or left): hold the picture where it was.
       if (!this.pos) return null;
-      if (!this.pending && !players.length) this.subject = null;
+      if (!this.pending && !waiting && !players.length) this.subject = null;
       return this.pose(dt, null, null);
     }
 
@@ -584,12 +607,13 @@ export class Director {
   }
 
   /// On the way to a new shot: ease there, rising over what is in between.
-  /// The view turns the short way round, a little down from up there.
+  /// The view turns to them first, the short way round, and has them in sight
+  /// from then on.
   glide(dt, want) {
     const f = this.fly;
     if (!f.dur) {
       const d = Math.hypot(want.pos.x - f.from.x, want.pos.y - f.from.y, want.pos.z - f.from.z);
-      f.dur = clamp(d / 40, 1.2, 4);
+      f.dur = f.quick ? clamp(d / 80, 1.2, 2.5) : clamp(d / 40, 1.2, 4);
       f.arc = Math.min(30, d * 0.2);
     }
     f.t += dt;
@@ -611,11 +635,14 @@ export class Director {
     f.lift *= 1 - here.k ** 8;
     this.pos = { x: here.x, y: here.y + f.lift, z: here.z };
     const to = wayTo(want.pos, want.look);
+    // (Right over them there is no telling which way that is: as at the end.)
+    const now = wayTo(this.pos, want.look);
+    const far = clamp((Math.hypot(want.look.x - this.pos.x, want.look.z - this.pos.z) - 3) / 8, 0, 1);
     // (Which way round is settled once: the player moves on meanwhile.)
-    const turn = wrap(to.yaw - f.view.yaw);
+    const turn = wrap(to.yaw + wrap(now.yaw - to.yaw) * far - f.view.yaw);
     f.turn = f.turn === null ? turn : f.turn + wrap(turn - f.turn);
-    const down = 0.5 * clamp((here.bow * f.arc + f.lift) / 30, 0, 1);
-    this.look = along(this.pos, { yaw: f.view.yaw + f.turn * here.k, pitch: clamp(mix(f.view.pitch, to.pitch, here.k) - down, -1.5, 1.5), dist: mix(f.view.dist, to.dist, here.k) });
+    const k = smooth(clamp(f.t / clamp(Math.abs(f.turn) / TURN, f.dur * 0.35, f.dur * 0.7), 0, 1));
+    this.look = along(this.pos, { yaw: f.view.yaw + f.turn * k, pitch: clamp(mix(f.view.pitch, mix(to.pitch, now.pitch, far), k), -1.5, 1.5), dist: mix(f.view.dist, now.dist, k) });
     this.fov = mix(f.fovFrom, this.lens(), here.k);
     if (f.t >= f.dur) this.fly = null;
   }
@@ -642,6 +669,10 @@ export class Director {
   }
 
   pose(dt, subj, rival) {
+    // (Whatever went wrong before must not stay: the camera begins anew.)
+    if (this.pos && ![...Object.values(this.pos), ...Object.values(this.look), this.fov].every(Number.isFinite)) {
+      Object.assign(this, { pos: null, look: null, at: null, fly: null, turned: null });
+    }
     // With the subject gone, finish the move to where they last were.
     if (subj) this.want = { ...this.frame(subj, rival), at: { x: subj.x, y: subj.y, z: subj.z } };
     const want = this.want;
@@ -654,6 +685,7 @@ export class Director {
       else if (this.at) this.follow(dt, want);
       if (!this.at || this.fly) this.at = { ...want.at };
     }
+    if (!this.pos) return null;
     this.pos.y = Math.max(this.pos.y, this.world.height(this.pos.x, this.pos.z) + 1);
     const to = wayTo(this.pos, this.look);
     to.pitch = clamp(to.pitch, -1.5, 1.5);

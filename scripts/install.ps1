@@ -36,8 +36,16 @@ if ($env:GITHUB_TOKEN) { $headers['Authorization'] = "Bearer $env:GITHUB_TOKEN" 
 $target = Get-Target
 $version = $env:VIMFPS_VERSION
 if (-not $version) {
-    $rel = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/$Repo/releases/latest"
-    $version = $rel.tag_name
+    try {
+        $rel = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/$Repo/releases/latest"
+        $version = $rel.tag_name
+    } catch {
+        # The API answers 60 times an hour for each address: else as the page
+        # of the newest release says.
+        $page = Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/$Repo/releases/latest"
+        if ($page.Content -match "/$Repo/releases/tag/v([0-9][0-9A-Za-z.+-]*)") { $version = $Matches[1] }
+        if (-not $version) { throw }
+    }
 }
 $version = $version.TrimStart('v')
 $name = "vimfps-$version-$target"

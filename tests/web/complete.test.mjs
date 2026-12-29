@@ -24,6 +24,16 @@ test('Tab: the names of commands', () => {
   for (const c of COMMANDS) assert.ok(run.includes(`case '${c}':`), c);
 });
 
+test('Tab: whom to follow', () => {
+  const names = ['bot-1', 'bot-12', 'Aoi', 'a b'];
+  const who = (line) => candidates(line, settings, names)?.cands;
+  assert.deepEqual(who('follow bot-1'), ['bot-1', 'bot-12']);
+  assert.deepEqual(who('follow a'), ['Aoi', 'a b'], 'whatever the case');
+  assert.deepEqual(who('follow a b'), ['a b']);
+  assert.equal(who('follow zz'), undefined);
+  assert.equal(candidates('follow bot', settings), null, 'nobody there');
+});
+
 test('Tab: options, and what goes after the =', () => {
   assert.deepEqual(tab('set fov='), ['set fov=80'], 'the value it has');
   assert.deepEqual(tab('set speakers=st'), ['set speakers=stereo']);

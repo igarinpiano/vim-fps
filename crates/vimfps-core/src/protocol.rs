@@ -135,6 +135,15 @@ pub struct PlayerState {
     /// are watching: they see through this player's eyes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub scope: bool,
+    /// What they are at, for those who are watching: a medkit or a grenade in
+    /// their hands instead of the gun, and how far (0..1) a reload or a medkit
+    /// in use has got.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<Slot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reload: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heal: Option<f32>,
     /// The tank this player drives (they sit inside: no body to see or hit).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tank: Option<u32>,
@@ -595,6 +604,13 @@ pub struct AdminPlayer {
     /// 0 hip, 1 ADS, 2 scope.
     pub zoom: u8,
     pub gun: Option<Gun>,
+    /// As in `PlayerState`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<Slot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reload: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heal: Option<f32>,
     pub tank: Option<u32>,
     /// Seconds until respawn while dead.
     pub respawn: f32,
