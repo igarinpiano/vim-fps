@@ -17,7 +17,7 @@ import { places, placeText } from './ranks.js';
 import { SkinStore, mergeSkins, skinLayer, skinName, readBundle, readZip, writeZip, filesFromDrop, UI_VARS } from './skin.js';
 import { VERSION } from './version.js';
 import { halfWidth } from './lens.js';
-import { Callout, freeArea, project, wire } from './callout.js';
+import { Callout, freeArea, project, windowSize, wire } from './callout.js';
 import { BOOT_TIME, deathScreen } from './death.js';
 import { EQ_PRESETS, EQ_TYPE_NAMES, parseEq, formatEq, eqGraph, apoToEq, looksLikeApo } from './eq.js';
 import { THEMES, DEFAULT_THEME, findTheme } from './themes.js';
@@ -4364,11 +4364,15 @@ function underMiddle(players, cam, W, H) {
   return skyPick != null ? best.p : null;
 }
 
-/// The part of the view with no box over it, from −1 to 1 across and down.
+/// The part of the view with no box over it, from −1 to 1 across and down;
+/// where there is room, less what the small view takes over the player.
 function freeView() {
   const f = frameInsets();
   const area = { left: f.left, right: window.innerWidth, top: f.top, bottom: window.innerHeight - f.bottom };
   const r = freeArea(area, hudBoxes());
+  const tall = area.bottom - area.top;
+  const over = windowSize(area.right - area.left, tall).h + 16;
+  if (settings.get('autopip') && r.bottom - r.top - over > tall * 0.32) r.top += over;
   const x = (v) => ((v - area.left) / (area.right - area.left)) * 2 - 1;
   const y = (v) => ((v - area.top) / (area.bottom - area.top)) * 2 - 1;
   return { left: x(r.left), right: x(r.right), top: y(r.top), bottom: y(r.bottom) };
@@ -4391,7 +4395,7 @@ function pipFor(p, cam, dt, away) {
   const inside = at && at.x > area.left && at.x < area.right && at.y > area.top && at.y < area.bottom;
   // Around someone small a ring, else from their shoulder.
   const ring = on && on.scale < 14 ? 9 : 0;
-  const line = inside && !away ? wire(at, rect, ring || Math.min(40, on.scale * 0.45)) : null;
+  const line = inside && !away ? wire(at, rect, ring || Math.min(40, on.scale * 0.34)) : null;
   return { rect, at, line, ring: line ? ring : 0 };
 }
 
@@ -4542,7 +4546,7 @@ function watchFrame(now, dt) {
       z: t.z,
       yaw: t.yaw,
       pitch: t.pitch,
-      fov: !t.ads ? settings.get('fov') : sightFov(inTank ? TANK.ads : gun ? gun.ads : 360),
+      fov: !t.ads ? settings.get('fov') : sightFov(inTank ? (t.scope ? TANK.scope : TANK.ads) : gun ? (t.scope ? gun.scope : gun.ads) : 360),
     };
   };
   let cam;

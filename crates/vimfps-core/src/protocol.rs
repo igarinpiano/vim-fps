@@ -131,6 +131,10 @@ pub struct PlayerState {
     /// Health, sent only to those who are watching.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hp: Option<f32>,
+    /// Aiming at the second stage (their gun's scope), sent only to those who
+    /// are watching: they see through this player's eyes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scope: bool,
     /// The tank this player drives (they sit inside: no body to see or hit).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tank: Option<u32>,
