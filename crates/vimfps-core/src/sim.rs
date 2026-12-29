@@ -1367,14 +1367,13 @@ impl Room {
             from,
         };
         self.tell_hit(attacker, driver, hit);
-        if let Some(d) = driver {
-            if let Some(b) = self.players.get_mut(&d).and_then(|p| p.bot.as_mut())
-                && attacker != d
-                && b.target.is_none()
-            {
-                b.target = Some(attacker);
-                b.reaction = 0.35;
-            }
+        if let Some(d) = driver
+            && attacker != d
+            && let Some(b) = self.players.get_mut(&d).and_then(|p| p.bot.as_mut())
+            && b.target.is_none()
+        {
+            b.target = Some(attacker);
+            b.reaction = 0.35;
         }
         if !dead {
             return;

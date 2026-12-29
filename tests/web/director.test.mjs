@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Director } from '../../web/js/director.js';
 import { World, rayBox } from '../../web/js/world.js';
+import { project } from '../../web/js/callout.js';
 
 // A flat, empty field, but for what is asked for: boxes { kind, min, max } and
 // trees [x, z, radius, bottom of the crown].
@@ -219,6 +220,32 @@ test('the player stays in the picture, held upright too', () => {
       const across = Math.abs(Math.atan2(Math.sin(yaw - r.cam.yaw), Math.cos(yaw - r.cam.yaw)));
       assert.ok(across < Math.atan(Math.tan(v) * aspect) * 0.75, `${shot} at ${aspect}: ${across} to the side`);
       assert.ok(Math.abs(pitch - r.cam.pitch) < v * 0.75, `${shot} at ${aspect}: ${pitch - r.cam.pitch} up or down`);
+    }
+  }
+});
+
+test('and in the part of it that nothing lies over', () => {
+  // A phone: the boxes along the top, and the notices on the right.
+  const free = { left: -1, right: 0.09, top: -0.24, bottom: 0.75 };
+  for (const shot of ['orbit', 'chase', 'duel', 'crane']) {
+    const d = new Director(world(), seq(0.5));
+    const all = [P(1, 0, 0), P(2, 30, -32)];
+    d.update(0, 1 / 60, all, 0.6, free);
+    d.subject = 1;
+    d.shot = shot;
+    d.cutAt = Infinity;
+    d.heat.set(1, 12);
+    let r = null;
+    for (let t = 1 / 60; t < 5; t += 1 / 60) r = d.update(t, 1 / 60, all, 0.6, free);
+    assert.equal(r.subject, 1);
+    // Their body: both sides, the head and the feet.
+    const W = 430;
+    const H = 717;
+    for (const [side, y] of [[0.35, 1.1], [-0.35, 1.1], [0, 1.9], [0, 0]]) {
+      const at = project(r.cam, { x: side * Math.cos(r.cam.yaw), y, z: -side * Math.sin(r.cam.yaw) }, W, H);
+      const u = (at.x / W) * 2 - 1;
+      const v = (at.y / H) * 2 - 1;
+      assert.ok(u > free.left && u < free.right + 0.03 && v > free.top - 0.03 && v < free.bottom, `${shot}: ${u.toFixed(2)}, ${v.toFixed(2)}`);
     }
   }
 });

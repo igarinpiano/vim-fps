@@ -17,7 +17,7 @@ import { places, placeText } from './ranks.js';
 import { SkinStore, mergeSkins, skinLayer, skinName, readBundle, readZip, writeZip, filesFromDrop, UI_VARS } from './skin.js';
 import { VERSION } from './version.js';
 import { halfWidth } from './lens.js';
-import { Callout, project, wire } from './callout.js';
+import { Callout, freeArea, project, wire } from './callout.js';
 import { BOOT_TIME, deathScreen } from './death.js';
 import { EQ_PRESETS, EQ_TYPE_NAMES, parseEq, formatEq, eqGraph, apoToEq, looksLikeApo } from './eq.js';
 import { THEMES, DEFAULT_THEME, findTheme } from './themes.js';
@@ -2808,8 +2808,8 @@ const MARK_MS = { hit: 160, head: 160, kill: 500, hurt: 350 };
 /// ('head') or a kill ('kill', which the next hits do not take away).
 function hitMark(kind) {
   const el = $('hitmarker');
-  if (kind !== 'kill' && el.className === 'kill') return;
-  el.className = kind;
+  if (kind !== 'kill' && el.className === 'mark kill') return;
+  el.className = `mark ${kind}`;
   clearTimeout(hitTimer);
   hitTimer = setTimeout(() => show('hitmarker', false), MARK_MS[kind]);
 }
@@ -4364,6 +4364,16 @@ function underMiddle(players, cam, W, H) {
   return skyPick != null ? best.p : null;
 }
 
+/// The part of the view with no box over it, from −1 to 1 across and down.
+function freeView() {
+  const f = frameInsets();
+  const area = { left: f.left, right: window.innerWidth, top: f.top, bottom: window.innerHeight - f.bottom };
+  const r = freeArea(area, hudBoxes());
+  const x = (v) => ((v - area.left) / (area.right - area.left)) * 2 - 1;
+  const y = (v) => ((v - area.top) / (area.bottom - area.top)) * 2 - 1;
+  return { left: x(r.left), right: x(r.right), top: y(r.top), bottom: y(r.bottom) };
+}
+
 /// The window for player `p` this frame (their position as drawn), or null:
 /// { rect: where on the page, at: the player there, line, ring }. `away`: the
 /// camera is still on its way to them.
@@ -4388,7 +4398,8 @@ function pipFor(p, cam, dt, away) {
 let pipKey = '';
 function showPip(pip, name = '') {
   const { rect } = pip || {};
-  if (rect) setText($('pip-name'), `${name} の視点`);
+  if (!pip) pipId = null;
+  if (rect) setText($('pip-name'), name);
   const key = pip ? JSON.stringify([rect, pip.line, pip.ring]) : '';
   if (key === pipKey) return;
   pipKey = key;
@@ -4416,6 +4427,8 @@ const pipMarks = new Map();
 function pipMark(kind) {
   const el = $('pip');
   const group = kind === 'hurt' ? 'hurt' : 'hit';
+  // (The mark of a kill stays its time, as in hitMark.)
+  if (group === 'hit' && kind !== 'kill' && el.dataset.mark === 'kill' && el.classList.contains('hit')) return;
   clearTimeout(pipMarks.get(group));
   if (group === 'hit') el.dataset.mark = kind;
   el.classList.add(group);
@@ -4484,7 +4497,7 @@ function watchFrame(now, dt) {
   let auto = null;
   if (game.auto) {
     const alive = [...view.values()].filter((p) => p.alive && p.id !== game.myId);
-    auto = director().update(now / 1000, dt, alive, renderer.camera.aspect);
+    auto = director().update(now / 1000, dt, alive, renderer.camera.aspect, freeView());
     if (auto) {
       game.free = null;
       game.sky = null;
@@ -4617,7 +4630,6 @@ function watchFrame(now, dt) {
   if (!auto && !game.sky) {
     showPip(null);
     callout.clear();
-    pipId = null;
   }
   show('scope', scoped);
   // In their hands as in yours: the gun's own sight while they aim.

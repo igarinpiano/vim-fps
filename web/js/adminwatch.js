@@ -258,7 +258,7 @@ function tile(cls, inside, bar) {
 function playerTile(id) {
   const el = tile(
     'player',
-    '<i class="xh"></i><i class="hm">✕</i><div class="over" hidden></div>',
+    '<i class="xh"></i><i class="hm mark"></i><div class="over" hidden></div>',
     '<span class="hpp"><span class="xpbar"><div></div></span><b class="hpn"></b></span><span class="kd"></span><span class="ping"></span>',
   );
   el.addEventListener('click', () => {

@@ -43,10 +43,15 @@ export function place(o) {
   return fit(o, 1.1) || fit(o, 0.45);
 }
 
+/// The player on the screen, `half` metres to each side, their name included.
+function bodyOf(at, half) {
+  const m = at.scale || 0;
+  return { left: at.x - Math.max(30, half * m), right: at.x + Math.max(30, half * m), top: at.y - Math.max(40, 1.9 * m), bottom: at.y + Math.max(40, 1.2 * m) };
+}
+
 function fit({ at, area, boxes, w, h, side = 1 }, half) {
   const reach = Math.min(area.right - area.left, area.bottom - area.top);
-  const m = at.scale || 0;
-  const body = { left: at.x - Math.max(30, half * m), right: at.x + Math.max(30, half * m), top: at.y - Math.max(40, 1.9 * m), bottom: at.y + Math.max(40, 1.2 * m) };
+  const body = bodyOf(at, half);
   const run = Math.max(clamp(reach * 0.13, 36, 130), at.x - body.left + 12);
   const rise = clamp(reach * 0.16, 30, 130);
   let best = null;
@@ -67,6 +72,24 @@ function fit({ at, area, boxes, w, h, side = 1 }, half) {
     }
   }
   return best && { x: best.x, y: best.y, side: best.side };
+}
+
+/// The part of `area` that is free of `boxes`: each cuts off the side that
+/// costs the least. (Where the player should be, so that nothing covers them.)
+export function freeArea(area, boxes) {
+  let free = { ...area };
+  for (const b of boxes) {
+    if (!meet(b, free, 0)) continue;
+    const cuts = [
+      { ...free, left: b.right },
+      { ...free, right: b.left },
+      { ...free, top: b.bottom },
+      { ...free, bottom: b.top },
+    ];
+    const size = (r) => Math.max(0, r.right - r.left) * Math.max(0, r.bottom - r.top);
+    free = cuts.reduce((a, r) => (size(r) > size(a) ? r : a));
+  }
+  return free;
 }
 
 /// The window as it goes along with the player: it stays while they move a
@@ -95,16 +118,20 @@ export class Callout {
       if (this.gone > 0.4) this.pos = null;
       return this.pos && { ...this.round(), w, h, side: this.side };
     }
-    const here = this.goal && { left: this.goal.x, right: this.goal.x + w, top: this.goal.y, bottom: this.goal.y + h };
-    const fits = here && !boxes.some((b) => meet(here, b, 4)) && here.right <= area.right - 4 && here.left >= area.left + 4;
+    const rect = (p) => ({ left: p.x, right: p.x + w, top: p.y, bottom: p.y + h });
+    // (The body counts as a box: it is never covered.)
+    const all = inside ? [...boxes, bodyOf(at, 0.45)] : boxes;
+    const here = this.goal && rect(this.goal);
+    const fits = here && !all.some((b) => meet(here, b, 4)) && here.right <= area.right - 4 && here.left >= area.left + 4;
     if (!fits || Math.hypot(now.x - this.goal.x, now.y - this.goal.y) > Math.max(30, w * 0.22)) {
+      // To their other side it does not slide over them: it is there at once.
+      if (now.side !== this.side) this.pos = null;
       this.goal = { x: now.x, y: now.y };
       this.side = now.side;
     }
     if (!this.pos) this.pos = { ...this.goal };
     // (Quickly when something has come up where it is.)
-    const at0 = { left: this.pos.x, right: this.pos.x + w, top: this.pos.y, bottom: this.pos.y + h };
-    const k = 1 - Math.exp(-dt * (boxes.some((b) => meet(at0, b, 0)) ? 18 : 6));
+    const k = 1 - Math.exp(-dt * (all.some((b) => meet(rect(this.pos), b, 0)) ? 18 : 6));
     this.pos.x += (this.goal.x - this.pos.x) * k;
     this.pos.y += (this.goal.y - this.pos.y) * k;
     return { ...this.round(), w, h, side: this.side };

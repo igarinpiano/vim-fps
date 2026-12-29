@@ -44,6 +44,8 @@ const LOOK_AGAIN = 0.2;
 const BETTER = 0.12;
 /// The player is kept this far inside the picture (of the way to its edge).
 const INSIDE = 0.6;
+/// How much room their body takes around the chest (m): to each side, up, down.
+const BODY = { side: 0.6, up: 0.75, down: 1.3 };
 /// The fastest it goes around the player to a better place (radians/s).
 const ROUND = 4;
 /// How far things are looked for around a place (m).
@@ -137,6 +139,7 @@ export class Director {
     this.world = world;
     this.things = new Things(world);
     this.aspect = 16 / 9; // the picture's width to its height (see update)
+    this.free = { left: -1, right: 1, top: -1, bottom: 1 };
     this.rand = rand;
     this.reset();
   }
@@ -306,14 +309,24 @@ export class Director {
   }
 
   /// The point to look at from `pos` instead of `look`, so that the player
-  /// (their chest) stays well inside the picture.
+  /// (their chest) stays well inside the picture, and their body in the part
+  /// of it that is free (this.free).
   keepIn(pos, look, chest, fov, inside = INSIDE) {
     const to = wayTo(pos, look);
     const them = wayTo(pos, chest);
-    const v = (fov * Math.PI) / 360;
-    const h = Math.atan(Math.tan(v) * this.aspect);
-    const yaw = them.yaw + clamp(wrap(to.yaw - them.yaw), -h * inside, h * inside);
-    const pitch = them.pitch + clamp(to.pitch - them.pitch, -v * inside, v * inside);
+    const v = Math.tan((fov * Math.PI) / 360);
+    const h = v * this.aspect;
+    const { left, right, top, bottom } = this.free;
+    // From −1 to 1 across (and down) the picture: where the chest may be.
+    const between = (lo, hi, before, after) => {
+      const [a, b] = [Math.max(-inside, lo + before), Math.min(inside, hi - after)];
+      return a <= b ? [a, b] : [(lo + before + hi - after) / 2, (lo + before + hi - after) / 2];
+    };
+    const [x0, x1] = between(left, right, BODY.side / them.dist / h, BODY.side / them.dist / h);
+    const [y0, y1] = between(top, bottom, BODY.up / them.dist / v, BODY.down / them.dist / v);
+    // (Looking farther to the left, or up, they are farther right, or down.)
+    const yaw = them.yaw + clamp(wrap(to.yaw - them.yaw), Math.atan(x0 * h), Math.atan(x1 * h));
+    const pitch = them.pitch + clamp(to.pitch - them.pitch, Math.atan(y0 * v), Math.atan(y1 * v));
     return along(pos, { yaw, pitch, dist: to.dist });
   }
 
@@ -394,11 +407,13 @@ export class Director {
   }
 
   /// One frame. players: those alive ({id, x, y, z, yaw, sneak, ads, mv}).
-  /// aspect: the picture's width to its height. Returns { cam: {x, y, z, yaw,
+  /// aspect: the picture's width to its height. free: the part of it with
+  /// nothing over it, from −1 to 1 across and down. Returns { cam: {x, y, z, yaw,
   /// pitch, fov}, subject, rival, shot }, or null while there is nobody to show.
-  update(now, dt, players, aspect = this.aspect) {
+  update(now, dt, players, aspect = this.aspect, free = this.free) {
     this.t = now;
     this.aspect = aspect;
+    for (const k of ['left', 'right', 'top', 'bottom']) this.free[k] += (free[k] - this.free[k]) * (1 - Math.exp(-dt * 4));
     const decay = 0.5 ** (dt / HEAT_HALF);
     for (const [id, h] of this.heat) {
       if (h * decay < 0.01) this.heat.delete(id);

@@ -137,10 +137,14 @@ body.touch #radar { left: calc(var(--bar-left) + 8px); bottom: auto; top: calc(v
 #crosshair[data-mode="view"]::after { width: 2px; height: 22px; left: -1px; top: -11px; }
 #crosshair[data-mode="other"]::before { width: 12px; height: 20px; left: -6px; top: -10px; background: transparent; border: 2px solid var(--crosshair); }
 #crosshair[data-mode="other"]::after { display: none; }
-#hitmarker { position: absolute; left: var(--cx); top: var(--mid); transform: translate(-50%, -50%); color: #fff; font-size: 26px; font-weight: 700; text-shadow: 0 0 3px #000; z-index: 6; }
+/* The mark of a hit: four thin strokes around an open middle (what was hit
+   stays in sight). */
+.mark { --len: 6px; --gap: 5px; --thin: 1.5px; --edge: rgba(0, 0, 0, 0.9); width: calc(2 * (var(--len) + var(--gap))); height: calc(2 * (var(--len) + var(--gap))); transform: translate(-50%, -50%) rotate(45deg); pointer-events: none;
+  background: linear-gradient(currentColor, currentColor) 50% 0 / var(--thin) var(--len), linear-gradient(currentColor, currentColor) 50% 100% / var(--thin) var(--len), linear-gradient(currentColor, currentColor) 0 50% / var(--len) var(--thin), linear-gradient(currentColor, currentColor) 100% 50% / var(--len) var(--thin); background-repeat: no-repeat; filter: drop-shadow(0 0 1px var(--edge)); }
+#hitmarker { position: absolute; left: var(--cx); top: var(--mid); color: #fff; z-index: 6; }
 #hitmarker:is(.head, .kill) { color: #ff4040; }
 /* (Someone brought down: larger, and it stays longer.) */
-#hitmarker.kill { font-size: 44px; }
+#hitmarker.kill { --len: 9px; --gap: 9px; --thin: 2px; }
 /* (Under the read-outs: who it is and how they are doing, the ring and the
    compass show on its black edge.) */
 #scope { position: absolute; inset: var(--bar-top) 0 var(--bar) var(--bar-left); z-index: 2; pointer-events: none;
@@ -390,10 +394,10 @@ body.dead #balloons:not(:has(.balloon:not(.kill))) { visibility: hidden; }
 @media (max-width: 640px) { #pip-name { font-size: 10px; padding: 1px 6px; } }
 /* When they are hit, hit someone, or bring them down. */
 #pip.hurt::after { content: ""; position: absolute; inset: 0; box-shadow: inset 0 0 22px 7px rgba(230, 30, 10, 0.75); }
-#pip-mark { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); display: none; color: #fff; font: 700 16px/1 var(--font); text-shadow: 0 0 3px #000; }
+#pip-mark { --len: 5px; --gap: 4px; position: absolute; left: 50%; top: 50%; display: none; color: #fff; }
 #pip.hit #pip-mark { display: block; }
 #pip:is([data-mark="head"], [data-mark="kill"]) #pip-mark { color: #ff4040; }
-#pip[data-mark="kill"] #pip-mark { font-size: 26px; }
+#pip[data-mark="kill"] #pip-mark { --len: 7px; --gap: 6px; }
 /* In front of the notices and the boxes along the top (which it is placed
    below: main.js, layoutHud), and dark enough to be read over them. */
 #netstat { position: absolute; right: 12px; top: calc(var(--bar-top) + 44px); z-index: 31; margin: 0; padding: 4px 8px; font: 11px/1.4 var(--mono);
