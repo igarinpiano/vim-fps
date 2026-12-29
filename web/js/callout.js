@@ -175,9 +175,12 @@ export function freeArea(area, boxes) {
 }
 
 /// How often a window looks for a better place (s), and how much better it
-/// must be to go there (px).
+/// must be to go there (px; on a screen less than FULL px across or high,
+/// less by as much).
 const LOOK = 0.25;
 const BETTER = 170;
+const FULL = 720;
+const part = ({ left, right, top, bottom }) => Math.min(1, Math.min(right - left, bottom - top) / FULL);
 /// How long a line may lie over somebody, for a window that need not be (s).
 const LINE_OVER = 0.4;
 
@@ -208,8 +211,9 @@ export class Callout {
     const s = this.side;
     const from = s > 0 ? at.x + run : at.x - run - w;
     const level = at.y - rise - h;
-    const x = from + s * clamp((this.goal.x - from) * s, SLACK.near, SLACK.far);
-    const y = level - clamp(level - this.goal.y, SLACK.under, SLACK.over);
+    const k = part(area);
+    const x = from + s * clamp((this.goal.x - from) * s, SLACK.near, SLACK.far * k);
+    const y = level - clamp(level - this.goal.y, SLACK.under * k, SLACK.over * k);
     // (Where it is goes along by as much: it does not lag behind.)
     if (this.pos) this.pos = { x: this.pos.x + x - this.goal.x, y: this.pos.y + y - this.goal.y };
     this.goal = { x, y };
@@ -262,7 +266,7 @@ export class Callout {
       }
       size();
       this.looked = 0;
-      if (next && (!stays || resized || next.cost < worth({ ...o, clean: false }, this.goal) - BETTER)) {
+      if (next && (!stays || resized || next.cost < worth({ ...o, clean: false }, this.goal) - BETTER * part(area))) {
         // To their other side it does not slide over them: it is there at once.
         if (next.side !== this.side) this.pos = null;
         this.goal = { x: next.x, y: next.y };
