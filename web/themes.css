@@ -30,7 +30,7 @@ html[data-theme] svg.px { display: inline-block; height: 1em; max-width: 100%; v
 html[data-theme] body[data-scene="title"] :is(#tb-weapon, #tb-items, #tb-hp) { display: none; }
 
 /* What stands in for the task bar is seen through a scope as well (which is
-   at 4, over the rest). */
+   at 2: over what has no place of its own). */
 html[data-theme="gta6"] :is(#th-tl, #th-tr, #start, #tray, #tb-showcmd),
 html[data-theme="minecraft"] :is(#themehud, #start, #tray, #tb-showcmd),
 html[data-theme="rpg"] :is(#th-tl, #taskbar) { z-index: 5; }
@@ -308,12 +308,12 @@ html[data-theme="gta6"] {
   & .balloon.err { box-shadow: inset 3px 0 0 #ff3b3b; }
   & #taskbar { display: contents; }
   & #taskbar > .tb:not(.grow) { display: none; }
-  & #start { position: absolute; right: 20px; bottom: calc(34px + var(--pip, 0px)); min-width: 0; padding: 0; background: none; box-shadow: none; color: #fff; font: 800 26px/1 var(--big); letter-spacing: 0.5px; text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9); }
+  & #start { position: absolute; right: 20px; bottom: 34px; min-width: 0; padding: 0; background: none; box-shadow: none; color: #fff; font: 800 26px/1 var(--big); letter-spacing: 0.5px; text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9); }
   & #start .flag { display: none; }
   & #start:is([data-mode="VIEW"]) { color: #ffc266; }
   & #start:is([data-mode="INSERT"], [data-mode="COMMAND"]) { color: #ff8fbb; }
-  & #tb-showcmd { position: absolute; right: 20px; bottom: calc(66px + var(--pip, 0px)); margin: 0; padding: 0; color: #fff; font-size: 20px; text-shadow: 0 1px 3px #000; }
-  & #tray { position: absolute; right: 20px; bottom: calc(14px + var(--pip, 0px)); padding: 0; background: none; border: 0; box-shadow: none; color: rgba(255, 255, 255, 0.85); font-size: 12px; text-shadow: 0 1px 2px #000; }
+  & #tb-showcmd { position: absolute; right: 20px; bottom: 66px; margin: 0; padding: 0; color: #fff; font-size: 20px; text-shadow: 0 1px 3px #000; }
+  & #tray { position: absolute; right: 20px; bottom: 14px; padding: 0; background: none; border: 0; box-shadow: none; color: rgba(255, 255, 255, 0.85); font-size: 12px; text-shadow: 0 1px 2px #000; }
   & #rank { right: 20px; padding: 4px 0; background: none; font-size: 12px; font-weight: 600; text-shadow: 0 1px 2px #000; }
   & #compass { top: 14px; height: 30px; width: min(440px, calc(100vw - 620px)); background: none; border: 0; border-radius: 0; text-shadow: 0 1px 2px #000; -webkit-mask: linear-gradient(90deg, rgba(0, 0, 0, 0.7), #000 25% 75%, rgba(0, 0, 0, 0.7)); mask: linear-gradient(90deg, rgba(0, 0, 0, 0.7), #000 25% 75%, rgba(0, 0, 0, 0.7)); }
   & #compass .tick { color: rgba(255, 255, 255, 0.85); }
@@ -333,7 +333,8 @@ html[data-theme="gta6"] {
   & :is(.hpbar, .hpbar.big) { border: 0; border-radius: 5px; background: rgba(255, 255, 255, 0.18); overflow: hidden; }
   & .hpbar > div { background: var(--pink); }
   & #hitmarker { font-size: 30px; font-weight: 400; }
-  & #hitmarker.head { color: #ff3b3b; }
+  & #hitmarker.kill { font-size: 52px; }
+  & #hitmarker:is(.head, .kill) { color: #ff3b3b; }
   & #watchbar { top: 56px; border: 0; border-radius: 8px; background: rgba(10, 4, 18, 0.78); color: #fff; }
   & #followcard { left: 20px; top: 16px; }
   & #followcard .titlebar { height: 34px; font-size: 19px; }
@@ -828,7 +829,7 @@ html[data-theme="mac"] {
   & #followcard .foe .hpbar.big > div { background: var(--light); border-right: 1px solid #000; }
 
   /* ---- over the view ---- */
-  & #balloons { bottom: calc(10px + var(--pip, 0px)); }
+  & #balloons { bottom: 10px; }
   & .balloon { border: 1px solid #000; border-radius: 0; background: #fff; color: #000; box-shadow: inset 0 0 0 2px #fff, inset 0 0 0 3px #000, 1px 1px 0 #000; padding: 8px 14px; }
   & .balloon.kill .h, & .balloon .h { color: #000; }
   & #chatlog div { width: fit-content; padding: 0 5px; margin: 0; background: #fff; color: #000; text-shadow: none; }
@@ -847,13 +848,16 @@ html[data-theme="mac"] {
   & #compass::after { background: #000; }
   & #crosshair::before { box-shadow: 0 0 0 1px #000, inset 0 0 0 1px #000; }
   & #hitmarker { text-shadow: 1px 0 #000, -1px 0 #000, 0 1px #000, 0 -1px #000; }
-  & #hitmarker.head { color: #000; text-shadow: 1px 0 #fff, -1px 0 #fff, 0 1px #fff, 0 -1px #fff; }
+  & #hitmarker:is(.head, .kill) { color: #000; text-shadow: 1px 0 #fff, -1px 0 #fff, 0 1px #fff, 0 -1px #fff; }
   & #dmgdir .arc { background: radial-gradient(ellipse at 50% 100%, #000 55%, transparent 57%); }
   & #ringwarn { box-shadow: none; border: 8px solid; border-image: repeating-linear-gradient(135deg, #000 0 8px, #fff 8px 16px) 8; }
   & body.uianim #ringwarn { animation: none; }
   & #ringwarn span { border: 1px solid #000; border-radius: 0; background: #fff; color: #000; box-shadow: inset 0 0 0 2px #fff, inset 0 0 0 4px #000; padding: 10px 20px; }
   & #pip { border: 1px solid #000; border-radius: 0; box-shadow: 1px 1px 0 #000, 2px 2px 0 #000; }
   & #pip-name { left: -1px; top: -1px; border: 1px solid #000; border-radius: 0; background: #fff; color: #000; }
+  & #pip.hurt::after { box-shadow: inset 0 0 0 5px #000; }
+  & #pip:is([data-mark="head"], [data-mark="kill"]) #pip-mark { color: #000; text-shadow: 1px 0 #fff, -1px 0 #fff, 0 1px #fff, 0 -1px #fff; }
+  & #wire { --wire: #000; --wire-edge: #fff; }
   & #followcard .foe { border-color: #000; }
   & #followcard .foe .vsx { color: #000; }
   & #radar { border: 1px solid #000; box-shadow: inset 0 0 0 2px #fff, 1px 1px 0 #000; background: #fff; }
@@ -977,12 +981,15 @@ html[data-theme="gameboy"] {
   & #compass b:is(.spot, .ring) { color: var(--g0); text-shadow: none; }
   & #compass::after { width: 2px; background: var(--g0); }
   & #crosshair::before, & #crosshair::after { box-shadow: 0 0 0 2px var(--g3); }
-  & #hitmarker, & #hitmarker.head { color: var(--g0); text-shadow: 2px 0 var(--g3), -2px 0 var(--g3), 0 2px var(--g3), 0 -2px var(--g3); }
+  & #hitmarker, & #hitmarker:is(.head, .kill) { color: var(--g0); text-shadow: 2px 0 var(--g3), -2px 0 var(--g3), 0 2px var(--g3), 0 -2px var(--g3); }
   & #dmgdir .arc { background: radial-gradient(ellipse at 50% 100%, var(--g0) 55%, transparent 57%); }
   & #ringwarn { box-shadow: none; border: 8px solid; border-image: repeating-linear-gradient(135deg, #0f380f 0 8px, #9bbc0f 8px 16px) 8; }
   & #ringwarn span { border-radius: 0; background: var(--g0); color: var(--g3); font-size: 16px; }
   & #pip { border: 4px solid var(--g0); border-radius: 0; box-shadow: none; }
   & #pip-name { border-radius: 0; background: var(--g0); color: var(--g3); }
+  & #pip.hurt::after { box-shadow: inset 0 0 0 5px var(--g0); }
+  & #pip:is(.hit, [data-mark]) #pip-mark { color: var(--g0); text-shadow: 1px 0 var(--g3), -1px 0 var(--g3), 0 1px var(--g3), 0 -1px var(--g3); }
+  & #wire { --wire: var(--g0); --wire-edge: var(--g3); }
   & #followcard .foe { border-color: var(--g1); }
   & #followcard .foe .vsx { color: var(--g0); }
   & #radar { border: 4px solid var(--g0); border-radius: 0; box-shadow: none; }
@@ -1118,9 +1125,9 @@ html[data-theme="minecraft"] {
   & #taskbar { display: contents; }
   & #taskbar > .tb:not(.grow) { display: none; }
   & :is(#start, #tb-showcmd, #tray) { position: absolute; right: 12px; min-width: 0; margin: 0; padding: 0; border: 0; background: none; box-shadow: none; color: #fff; font: 400 16px/20px var(--font); letter-spacing: 0; text-shadow: var(--drop); }
-  & #tray { bottom: calc(8px + var(--pip, 0px)); }
-  & #start { bottom: calc(30px + var(--pip, 0px)); }
-  & #tb-showcmd { bottom: calc(52px + var(--pip, 0px)); }
+  & #tray { bottom: 8px; }
+  & #start { bottom: 30px; }
+  & #tb-showcmd { bottom: 52px; }
   & #start .flag { display: none; }
   & #start[data-mode="VIEW"] { color: #ffff55; }
   & #start:is([data-mode="INSERT"], [data-mode="COMMAND"]) { color: #55ffff; }
@@ -1128,7 +1135,7 @@ html[data-theme="minecraft"] {
   & body.touch :is(#start, #tb-showcmd) { bottom: auto; right: auto; left: 12px; top: 56px; font-size: 14px; }
   & body.touch #tb-showcmd { top: 76px; }
   /* Something achieved: a slip of paper in the corner. */
-  & body:not(.touch) #balloons { bottom: calc(80px + var(--pip, 0px)); }
+  & body:not(.touch) #balloons { bottom: 80px; }
   & .balloon { padding: 7px 14px 9px; border: 2px solid #555; border-radius: 4px; background: #212121; color: #fff; font-size: 14px; box-shadow: 0 0 0 2px #000; }
   & #balloons { gap: 10px; }
   & :is(.balloon, .balloon.kill) .h { color: #ffff55; font-size: 16px; font-weight: 400; }
@@ -1319,7 +1326,7 @@ html[data-theme="rpg"] {
   & body.uianim .balloon > .h + div { animation-delay: 0.45s; }
   & body.uianim .balloon.out { opacity: 1; transition: none; }
   & body.touch #balloons { left: 12px; right: 12px; }
-  & #taskbar { left: auto; right: 16px; bottom: calc(16px + var(--pip, 0px)); height: auto; gap: 14px; padding: 6px 14px; font-size: 16px; }
+  & #taskbar { left: auto; right: 16px; bottom: 16px; height: auto; gap: 14px; padding: 6px 14px; font-size: 16px; }
   & #taskbar > .tb:not(.grow) { display: none; }
   & #start { min-width: 0; padding: 0; border-radius: 0; background: none; box-shadow: none; font: 400 16px var(--font); letter-spacing: 0; text-shadow: none; color: var(--ink); }
   & #start .flag { display: none; }
@@ -1546,7 +1553,7 @@ html[data-theme="excel"] {
   & #crosshair[data-mode="view"]::before { width: 24px; height: 6px; left: -12px; top: -3px; background: #fff; box-shadow: 0 0 0 1px #000; }
   & #crosshair[data-mode="view"]::after { width: 6px; height: 24px; left: -3px; top: -12px; background: linear-gradient(#fff, #fff); clip-path: polygon(-2px -2px, 8px -2px, 8px 9px, 6px 9px, 6px 15px, 8px 15px, 8px 26px, -2px 26px, -2px 15px, 0 15px, 0 9px, -2px 9px); box-shadow: 0 0 0 1px #000; }
   & #hitmarker { color: #c00000; text-shadow: 0 0 2px #fff, 0 0 2px #fff; }
-  & #hitmarker.head { color: #ff0000; }
+  & #hitmarker:is(.head, .kill) { color: #ff0000; }
   /* The view is lower here: the circle too, or it would show more of it. */
   & #scope { --r: calc((100vh - var(--bar-top) - var(--bar)) * 0.355); background: radial-gradient(circle at 50% 50%, transparent var(--r), #000 calc(var(--r) + 2px)); }
   /* Notes on cells. */

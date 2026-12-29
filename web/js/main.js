@@ -17,6 +17,7 @@ import { places, placeText } from './ranks.js';
 import { SkinStore, mergeSkins, skinLayer, skinName, readBundle, readZip, writeZip, filesFromDrop, UI_VARS } from './skin.js';
 import { VERSION } from './version.js';
 import { halfWidth } from './lens.js';
+import { Callout, project, wire } from './callout.js';
 import { BOOT_TIME, deathScreen } from './death.js';
 import { EQ_PRESETS, EQ_TYPE_NAMES, parseEq, formatEq, eqGraph, apoToEq, looksLikeApo } from './eq.js';
 import { THEMES, DEFAULT_THEME, findTheme } from './themes.js';
@@ -217,6 +218,7 @@ function balloon(head, body = '', cls = '') {
   const box = $('balloons');
   box.appendChild(b);
   while (box.children.length > 5) box.firstChild.remove();
+  wholeBalloons();
   const life = cls === 'err' ? 6000 : 3500;
   setTimeout(() => {
     if (settings.get('uianim')) {
@@ -224,6 +226,14 @@ function balloon(head, body = '', cls = '') {
       setTimeout(() => b.remove(), 400);
     } else b.remove();
   }, life);
+}
+
+/// Where there is little room for them (layoutHud), an older one that would
+/// be cut in two is not shown at all.
+function wholeBalloons() {
+  const all = [...$('balloons').children];
+  const cut = all.map((b, i) => i < all.length - 1 && b.offsetTop < 0);
+  all.forEach((b, i) => (b.style.visibility = cut[i] ? 'hidden' : ''));
 }
 
 function chatLine(html, cls = '') {
@@ -2638,23 +2648,25 @@ function onMessage(m) {
         foes.set(m.attacker, { id: m.victim, t });
         foes.set(m.victim, { id: m.attacker, t });
       }
-      if (m.attacker === eyesId() && m.victim !== m.attacker) {
-        const hm = $('hitmarker');
-        hm.classList.toggle('head', m.head);
-        show('hitmarker');
-        clearTimeout(hitTimer);
-        hitTimer = setTimeout(() => show('hitmarker', false), 160);
-        sound.hit(m.head);
+      if (m.attacker === pipId && m.victim !== m.attacker) pipMark(m.head ? 'head' : 'hit');
+      if (m.victim === pipId) pipMark('hurt');
+      if ((m.attacker === eyesId() || (game.watching && m.attacker === pipId)) && m.victim !== m.attacker) {
+        if (m.attacker === eyesId()) {
+          hitMark(m.head ? 'head' : 'hit');
+          sound.hit(m.head);
+        }
         const snap = game.snaps[game.snaps.length - 1];
         const v = snap && snap.players.get(m.victim);
         if (v && renderer && settings.get('dmgnum')) renderer.damageNumber({ x: v.x, y: v.y + (m.head ? 2.0 : 1.4), z: v.z }, m.dmg, m.head);
       }
-      if (game.watching && m.victim === eyesId() && m.attacker !== m.victim) {
-        // The one you watch through was hit: the arc toward the shooter.
+      if (game.watching && m.victim === eyesId()) {
+        // The one you watch through was hit: the arc toward the shooter (or
+        // back into the ring).
         damageArc(m.from);
-        sound.hurt();
+        if (m.attacker === m.victim) sound.ringTick();
+        else sound.hurt();
       }
-      if (m.victim === game.myId) {
+      if (m.victim === game.myId && !game.watching) {
         damageArc(m.from);
         // Outside the ring (you "hit" yourself): a tick, and the arc points
         // back to the middle of the circle.
@@ -2678,6 +2690,8 @@ function onMessage(m) {
       ];
       balloon(head, body, `kill${mine ? ' mine' : ''}`);
       if (mine) game.streak += 1;
+      if (!self && m.killer === eyesId()) hitMark('kill');
+      if (!self && m.killer === pipId) pipMark('kill');
       if (m.victim === game.myId && !game.watching) {
         game.alive = false;
         sound.event('error');
@@ -2788,6 +2802,17 @@ function onMessage(m) {
 }
 
 let hitTimer = null;
+/// How long each mark stays (ms).
+const MARK_MS = { hit: 160, head: 160, kill: 500, hurt: 350 };
+/// The mark in the middle of the view: a hit ('hit'), one on the head
+/// ('head') or a kill ('kill', which the next hits do not take away).
+function hitMark(kind) {
+  const el = $('hitmarker');
+  if (kind !== 'kill' && el.className === 'kill') return;
+  el.className = kind;
+  clearTimeout(hitTimer);
+  hitTimer = setTimeout(() => show('hitmarker', false), MARK_MS[kind]);
+}
 
 /// Whose eyes the screen shows: yours while playing, the followed
 /// player's while watching through them (not the automatic, free or sky
@@ -2831,7 +2856,14 @@ const HUD_CORNER = new Set(['rank', 'th-tr']);
 /// Centred bars that step aside rather than go down (the key line goes
 /// down: it is wide, and a narrower one wraps into more lines).
 const HUD_SIDESTEP = new Set(['compass']);
+const BARS = ['taskbar', 'start', 'tray'];
 let hudLaidAt = 0;
+/// Where they are (as laid out last), and where the notices come.
+let hudAt = [];
+/// Where the read-out of the connection is, and since when it could be
+/// higher: what is above it comes and goes, and it does not hop with that.
+const netstatAt = { top: 0, free: 0 };
+const NETSTAT_STAYS = 3000;
 
 /// The radar is at the top left on a touch screen: room for a bar beside it,
 /// from `top` down, `w` wide or as wide as what is on the right leaves (120
@@ -2858,6 +2890,8 @@ function layoutHud(force = false) {
   const radar = touching && !$('radar').classList.contains('hidden') ? $('radar').getBoundingClientRect() : null;
   const frame = frameInsets();
   const middle = (frame.top + window.innerHeight - frame.bottom) / 2;
+  // (The task bar, or what stands in for it, is up there in some themes.)
+  const bars = BARS.map((id) => $(id).getBoundingClientRect()).filter((p) => p.width && p.height && p.bottom < middle);
   for (const id of TOP_HUD) {
     const el = $(id);
     if (!el) continue;
@@ -2891,15 +2925,18 @@ function layoutHud(force = false) {
       }
     }
     let top = r.top;
-    // (The task bar is up there in some themes.)
-    const around = id === 'netstat' ? [...placed, radar, $('taskbar').getBoundingClientRect()].filter((p) => p && p.bottom > p.top) : placed;
+    const around = id === 'netstat' ? [...placed, ...bars, radar].filter(Boolean) : HUD_CORNER.has(id) || HUD_SIDESTEP.has(id) ? placed : [...placed, ...bars];
     for (let i = 0; i < around.length; i++) {
       const hit = around.find((p) => hits(r, top, p));
       if (!hit) break;
       top = hit.bottom + 6;
     }
-    // Never over the middle of the view, where one aims.
-    if (id === 'netstat') top = Math.max(r.top, Math.min(top, middle - 24 - r.height));
+    if (id === 'netstat') {
+      if (top >= netstatAt.top || now - netstatAt.free > NETSTAT_STAYS) netstatAt.top = top;
+      if (top >= netstatAt.top) netstatAt.free = now;
+      // Never over the middle of the view, where one aims.
+      top = Math.max(r.top, Math.min(netstatAt.top, middle - 24 - r.height));
+    }
     if (radar && HUD_SIDESTEP.has(id) && hits(r, top, radar)) {
       const keys = [...document.querySelectorAll('#touchpad button')].map((b) => b.getBoundingClientRect()).filter((q) => q.width);
       const to = besideRadar(radar, top, r.width, r.height, [...placed, ...keys], box.right - 12);
@@ -2911,7 +2948,7 @@ function layoutHud(force = false) {
       top = to ? to.top : radar.bottom + 6;
     }
     if (top !== r.top) el.style.top = `${Math.round(top - box.top)}px`;
-    placed.push({ left: r.left, right: r.right, top, bottom: top + r.height, corner: HUD_CORNER.has(id) });
+    placed.push({ id, left: r.left, right: r.right, top, bottom: top + r.height, corner: HUD_CORNER.has(id) });
   }
   // Notices (kills, items) on a touch screen: clear of the boxes along the
   // top, of the keys and of the middle of the view, over it or under it,
@@ -2931,7 +2968,15 @@ function layoutHud(force = false) {
       if (over > under) bal.style.top = `${Math.round(ceil)}px`;
       bal.style.maxHeight = `${Math.max(0, Math.round(Math.max(over, under)))}px`;
     }
+    wholeBalloons();
+    // (Room for four of them, there or not: the small view keeps clear.)
+    const r = bal.getBoundingClientRect();
+    const tall = Math.min(250, touching ? parseFloat(bal.style.maxHeight) : Infinity);
+    const down = bal.style.bottom === 'auto';
+    noticesAt = { left: r.right - Math.max(200, r.width), right: r.right, top: down ? r.top : r.bottom - tall, bottom: down ? r.top + tall : r.bottom };
   }
+  if (force || placed.some((p, i) => !hudAt[i] || hudAt[i].id !== p.id || Math.abs(hudAt[i].bottom - p.bottom) > 2 || Math.abs(hudAt[i].left - p.left) > 8)) boxes.at = -Infinity;
+  hudAt = placed;
   // The chat log grows up from the bottom: it stops short of the boxes
   // above it (older lines go first, and whole ones).
   const log = $('chatlog');
@@ -2945,7 +2990,33 @@ function layoutHud(force = false) {
     }
   }
 }
-window.addEventListener('resize', () => layoutHud(true));
+/// What the small view keeps clear of: the boxes along the top, the minimap,
+/// the keys, and the notices.
+let noticesAt = null;
+let boxes = { at: -Infinity, list: [] };
+function hudBoxes() {
+  const now = performance.now();
+  if (now - boxes.at < 150) return boxes.list;
+  const els = [$('radar'), ...BARS.map($), $('ringwarn-text'), ...document.querySelectorAll('#touchpad button, #themehud > *')];
+  const more = els.filter((e) => e && e.offsetParent).map((e) => e.getBoundingClientRect()).filter((r) => r.width && r.height);
+  if (noticesAt) more.push(noticesAt);
+  // (The card grows by the other side's health when a fight begins.)
+  const grown = (p) => (p.id === 'followcard' && !document.querySelector('#followcard .foe') ? { ...p, bottom: p.bottom + 44 } : p);
+  boxes = { at: now, list: [...hudAt.map(grown), ...more] };
+  return boxes.list;
+}
+
+window.addEventListener('resize', () => {
+  netstatAt.top = 0;
+  layoutHud(true);
+});
+// A box that grows (the card, when a fight begins) moves the others in the
+// same frame: they never lie on one another. (Not those layoutHud itself
+// makes narrower.)
+const hudSizes = new ResizeObserver(() => {
+  if (game.map) layoutHud(true);
+});
+for (const id of TOP_HUD) if ($(id) && !HUD_SIDESTEP.has(id)) hudSizes.observe($(id));
 
 /// A fresh start (a respawn, a new match): nothing carries over from the
 /// life before — not VIEW (aiming), not an open inventory or map, no key
@@ -4047,7 +4118,8 @@ function snapSummary(now) {
   return { rate: 1000 / mean, mean, sd, maxGap: Math.max(...gaps), age: now - t[t.length - 1] };
 }
 
-function netLines(now) {
+/// The rows of :net. `short`: for a narrow screen, each on a line of its own.
+function netLines(now, short = false) {
   const c = game.conn;
   if (!c || !c.stats) return ['(接続していません)'];
   const st = c.stats;
@@ -4058,7 +4130,7 @@ function netLines(now) {
   const rows = [
     ['接続', `${st.kind}${st.url ? `  ${st.url}` : ''}`],
     ['Ping', r ? `${f(r.last)} ms (平均 ${f(r.avg)} · 最小 ${f(r.min)} · 最大 ${f(r.max)} · ゆれ ${f(r.jitter)} ms)` : '(測定中)'],
-    ['受信', sn ? `${sn.rate.toFixed(1)} 回/秒 (サーバーの送信 ${sp ? sp.snap_rate : 20} Hz) · 間隔 ${f(sn.mean)} ± ${f(sn.sd)} ms · 最大の空き ${f(sn.maxGap)} ms` : '(測定中)'],
+    ['受信', sn ? `${sn.rate.toFixed(1)} 回/秒${short ? '' : ` (サーバーの送信 ${sp ? sp.snap_rate : 20} Hz)`} · 間隔 ${f(sn.mean)} ± ${f(sn.sd)} ms · 最大${short ? '' : 'の空き'} ${f(sn.maxGap)} ms` : '(測定中)'],
     ['通信量', `下り ${fmtBytes(Math.round(netStats.rateIn))}/s · 上り ${fmtBytes(Math.round(netStats.rateOut))}/s · ${netStats.msgRate.toFixed(0)} メッセージ/秒`],
     ['合計', `下り ${fmtBytes(st.bytesIn)} (${st.msgsIn}) · 上り ${fmtBytes(st.bytesOut)} (${st.msgsOut})`],
   ];
@@ -4082,7 +4154,7 @@ function updateNetStats(now) {
     }
     netStats.last = { ...c.stats };
     netStats.at = now;
-    if (on) el.textContent = netLines(now).slice(1, 4).map((row) => row.join('  ')).join('\n');
+    if (on) el.textContent = netLines(now, window.innerWidth <= 640).slice(1, 4).map((row) => row.join('  ')).join('\n');
   }
 }
 
@@ -4269,33 +4341,85 @@ function setAuto(on) {
   game.autoFree = false;
 }
 
-/// The wipe (the followed player's own view, small, bottom right) while the
-/// automatic camera is on: only where there is room for it.
-function pipRect() {
-  if (!settings.get('autopip') || touch.active || vim.mode === 'map') return null;
-  const W = window.innerWidth;
-  const H = window.innerHeight;
-  if (W < 900 || H < 540) return null;
-  const w = Math.round(Math.max(280, Math.min(440, W * 0.26)));
-  const h = Math.round((w * 9) / 16);
-  return { x: W - w - 14, y: H - h - frameInsets().bottom - 20, w, h };
+/// The small view (callout.js): what the player shown from above sees
+/// themselves, in a window up and aside from them, with a line between.
+const callout = new Callout();
+/// Whose eyes it looks through now, or null.
+let pipId = null;
+
+/// Seen from the sky: the one nearest to the middle of the screen, not
+/// behind a box (and it stays with them until another is a good deal nearer).
+let skyPick = null;
+function underMiddle(players, cam, W, H) {
+  const f = frameInsets();
+  const covered = hudBoxes();
+  let best = null;
+  for (const p of players) {
+    const at = project(cam, { x: p.x, y: p.y + 1, z: p.z }, W, H);
+    if (!at || covered.some((b) => at.x + f.left > b.left - 9 && at.x + f.left < b.right + 9 && at.y + f.top > b.top - 9 && at.y + f.top < b.bottom + 9)) continue;
+    const d = Math.hypot(at.x - W / 2, at.y - H / 2) - (p.id === skyPick ? 40 : 0);
+    if (!best || d < best.d) best = { p, d };
+  }
+  skyPick = best && best.d < Math.max(W, H) * 0.45 ? best.p.id : null;
+  return skyPick != null ? best.p : null;
+}
+
+/// The window for player `p` this frame (their position as drawn), or null:
+/// { rect: where on the page, at: the player there, line, ring }. `away`: the
+/// camera is still on its way to them.
+function pipFor(p, cam, dt, away) {
+  if (!p || !settings.get('autopip') || vim.mode === 'map') {
+    callout.clear();
+    return null;
+  }
+  const f = frameInsets();
+  const area = { left: f.left, right: window.innerWidth, top: f.top, bottom: window.innerHeight - f.bottom };
+  const on = project(cam, { x: p.x, y: p.y + 1.1, z: p.z }, area.right - area.left, area.bottom - area.top);
+  const at = on && { x: on.x + area.left, y: on.y + area.top, scale: on.scale };
+  const rect = callout.update(dt, { at: away ? null : at, area, boxes: hudBoxes() });
+  if (!rect) return null;
+  const inside = at && at.x > area.left && at.x < area.right && at.y > area.top && at.y < area.bottom;
+  // Around someone small a ring, else from their shoulder.
+  const ring = on && on.scale < 14 ? 9 : 0;
+  const line = inside && !away ? wire(at, rect, ring || Math.min(40, on.scale * 0.45)) : null;
+  return { rect, at, line, ring: line ? ring : 0 };
 }
 
 let pipKey = '';
-function showPip(rect, name = '') {
-  const key = rect ? `${rect.x},${rect.y},${rect.w},${rect.h}` : '';
+function showPip(pip, name = '') {
+  const { rect } = pip || {};
   if (rect) setText($('pip-name'), `${name} の視点`);
+  const key = pip ? JSON.stringify([rect, pip.line, pip.ring]) : '';
   if (key === pipKey) return;
   pipKey = key;
+  show('pip', !!pip);
+  show('wire', !!pip && !!pip.line);
+  if (!pip) return;
   const el = $('pip');
-  show('pip', !!rect);
-  // Balloons stack above the wipe instead of over it.
-  document.body.style.setProperty('--pip', rect ? `${rect.h + 14}px` : '0px');
-  if (!rect) return;
   el.style.left = `${rect.x}px`;
   el.style.top = `${rect.y}px`;
   el.style.width = `${rect.w}px`;
   el.style.height = `${rect.h}px`;
+  if (!pip.line) return;
+  const { x1, y1, x2, y2 } = pip.line;
+  for (const l of $('wire').querySelectorAll('path')) l.setAttribute('d', `M${x1.toFixed(1)} ${y1.toFixed(1)}L${x2} ${y2}`);
+  for (const c of $('wire').querySelectorAll('circle')) {
+    c.setAttribute('cx', (pip.ring ? pip.at.x : x1).toFixed(1));
+    c.setAttribute('cy', (pip.ring ? pip.at.y : y1).toFixed(1));
+    c.setAttribute('r', pip.ring || 3);
+    c.classList.toggle('ring', !!pip.ring);
+  }
+}
+
+/// A mark in the small view: 'hit', 'head', 'kill' or 'hurt'.
+const pipMarks = new Map();
+function pipMark(kind) {
+  const el = $('pip');
+  const group = kind === 'hurt' ? 'hurt' : 'hit';
+  clearTimeout(pipMarks.get(group));
+  if (group === 'hit') el.dataset.mark = kind;
+  el.classList.add(group);
+  pipMarks.set(group, setTimeout(() => el.classList.remove(group), MARK_MS[kind]));
 }
 
 function stopWatching() {
@@ -4412,20 +4536,23 @@ function watchFrame(now, dt) {
   let vm = { ads: 0, hide: true, bob: 0, kick: 0 };
   let scoped = false;
   let inset = null;
+  // The small view: what the player shown from above sees, gun and all.
+  const second = (p, away) => {
+    const pip = pipFor(p, cam, dt, away);
+    pipId = pip ? p.id : null;
+    showPip(pip, p ? nameOf(p.id) : '');
+    if (!pip) return null;
+    const flash = performance.now() - (muzzleAt.get(p.id) || -1e9) < 50;
+    const inTank = p.tank != null;
+    const scope = p.ads && p.gun === 'sr';
+    // (The frame is placed on the page, the view in the canvas.)
+    const at = frameInsets();
+    return { cam: eyesOf(p), rect: { ...pip.rect, x: pip.rect.x - at.left, y: pip.rect.y - at.top }, hide: p.id, vm: { held: inTank ? null : p.gun, ads: p.ads ? 1 : 0, kick: flash ? 0.04 : 0, flash, hide: inTank || scope } };
+  };
   if (auto) {
     cam = auto.cam;
     renderer.setHeld(null);
-    const rect = target && target.alive ? pipRect() : null;
-    if (rect) {
-      // The wipe: what the followed player sees, gun and all.
-      const flash = performance.now() - (muzzleAt.get(target.id) || -1e9) < 50;
-      const inTank = target.tank != null;
-      const scope = target.ads && target.gun === 'sr';
-      // (The frame is placed on the page, the view in the canvas.)
-      const at = frameInsets();
-      inset = { cam: eyesOf(target), rect: { ...rect, x: rect.x - at.left, y: rect.y - at.top }, hide: target.id, vm: { held: inTank ? null : target.gun, ads: target.ads ? 1 : 0, kick: flash ? 0.04 : 0, flash, hide: inTank || scope } };
-    }
-    showPip(rect, target ? nameOf(target.id) : '');
+    inset = second(target && target.alive ? target : null, auto.flying);
   } else if (game.sky) {
     const k = game.sky;
     if (game.turnLeft) {
@@ -4453,6 +4580,8 @@ function watchFrame(now, dt) {
     const cy = Math.max(ground - k.h * Math.sin(k.pitch), game.world.height(cx, cz) + 2);
     cam = { x: cx, y: cy, z: cz, yaw: k.yaw, pitch: k.pitch, fov: settings.get('fov'), lift: cy - ground };
     renderer.setHeld(null);
+    const { clientWidth: W, clientHeight: H } = renderer.renderer.domElement;
+    inset = second(underMiddle([...view.values()].filter((p) => p.alive && p.id !== game.myId), cam, W, H), false);
   } else if (game.free || !target) {
     const f = game.free;
     if (game.turnLeft) {
@@ -4485,7 +4614,11 @@ function watchFrame(now, dt) {
     // Their shots kick the gun as your own do (see 'shot').
     vm = { ads: target.ads ? 1 : 0, hide: scoped || inTank, bob: 0, kick: game.kick };
   }
-  if (!auto) showPip(null);
+  if (!auto && !game.sky) {
+    showPip(null);
+    callout.clear();
+    pipId = null;
+  }
   show('scope', scoped);
   // In their hands as in yours: the gun's own sight while they aim.
   const aiming = !!target && target.ads;
