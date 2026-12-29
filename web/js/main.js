@@ -4360,7 +4360,7 @@ function watchFrame(now, dt) {
   let auto = null;
   if (game.auto) {
     const alive = [...view.values()].filter((p) => p.alive && p.id !== game.myId);
-    auto = director().update(now / 1000, dt, alive);
+    auto = director().update(now / 1000, dt, alive, renderer.camera.aspect);
     if (auto) {
       game.free = null;
       game.sky = null;

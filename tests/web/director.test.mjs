@@ -1,21 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Director } from '../../web/js/director.js';
+import { World, rayBox } from '../../web/js/world.js';
 
-// A flat, empty field (one wall when asked for).
-function world(wall = null) {
-  return {
-    half: 100,
-    height: () => 0,
-    lineOfSight(a, b) {
-      if (!wall) return true;
-      // The wall is the plane x = wall, up to 5 m high.
-      if ((a.x - wall) * (b.x - wall) >= 0) return true;
-      const k = (wall - a.x) / (b.x - a.x);
-      return a.y + (b.y - a.y) * k > 5;
-    },
-  };
-}
+// A flat, empty field, but for what is asked for: boxes { kind, min, max } and
+// trees [x, z, radius, bottom of the crown].
+const world = (solids = [], trees = []) => new World({ half: 100, grid: 2, cell: 200, heights: [0, 0, 0, 0], solids, trees });
+const box = (kind, x0, x1, y0, y1, z0, z1) => ({ kind, min: { x: x0, y: y0, z: z0 }, max: { x: x1, y: y1, z: z1 } });
 
 function seq(...v) {
   let i = 0;
@@ -141,17 +132,114 @@ test('n / :follow: the camera is told whom to show', () => {
   assert.equal(r.subject, other);
 });
 
-test('a wall in the way: the camera comes in until it sees the player', () => {
-  const w = world(3);
+test('a wall in the way: the camera goes where it sees the player', () => {
+  const w = world([box('wall', 3, 3.3, 0, 5, -100, 100)]);
   const d = new Director(w, seq(0.5));
   const a = P(1, 0, 0);
   for (let t = 0; t < 30; t += 1 / 30) {
     const r = d.update(t, 1 / 30, [a]);
     if (!r.flying && t > 2) {
       const want = d.frame(a, null).pos;
-      assert.ok(w.lineOfSight({ x: 0, y: 1.2, z: 0 }, want), `sees the player (t=${t.toFixed(1)}, ${r.shot})`);
+      assert.ok(w.lineOfSight({ x: 0, y: 1.75, z: 0 }, want), `sees the player (t=${t.toFixed(1)}, ${r.shot})`);
     }
   }
+});
+
+/// How much of the picture (9 × 9 places of it) meets a box or the crown of a
+/// tree nearer than `max` metres.
+function filled(w, cam, aspect, max) {
+  const v = Math.tan((cam.fov * Math.PI) / 360);
+  let n = 0;
+  for (let i = -4; i <= 4; i++) {
+    for (let j = -4; j <= 4; j++) {
+      const yaw = cam.yaw - Math.atan((i / 4.5) * v * aspect);
+      const pitch = cam.pitch + Math.atan((j / 4.5) * v);
+      const d = { x: -Math.sin(yaw) * Math.cos(pitch), y: Math.sin(pitch), z: -Math.cos(yaw) * Math.cos(pitch) };
+      const solid = w.solids.some((s) => rayBox(cam, d, s.min, s.max, max) !== null);
+      let leaves = false;
+      for (let k = 0; k < max && !leaves; k += 0.2) leaves = w.map.trees.some(([x, z, r, y]) => Math.hypot(cam.x + d.x * k - x, cam.z + d.z * k - z) < r * (1 - (cam.y + d.y * k - y) / 5) && cam.y + d.y * k > y && cam.y + d.y * k < y + 5);
+      if (solid || leaves) n++;
+    }
+  }
+  return n / 81;
+}
+
+test('someone in a house: the camera goes in rather than show its roof', () => {
+  // Walls with a doorway, and a roof 3.4 m up.
+  const house = [box('wall', -6, 6, 0, 3.4, -5.3, -5), box('wall', -6, 6, 0, 3.4, 5, 5.3), box('wall', -6.3, -6, 0, 3.4, -5, 5), box('wall', 6, 6.3, 0, 3.4, -5, -1), box('wall', 6, 6.3, 0, 3.4, 1, 5), box('roof', -6.5, 6.5, 3.4, 3.7, -5.5, 5.5)];
+  const w = world(house);
+  const a = P(1, 1, 0);
+  for (const shot of ['orbit', 'chase', 'crane']) {
+    const d = new Director(w, seq(0.5));
+    d.update(0, 1 / 60, [a]);
+    d.shot = shot;
+    d.cutAt = Infinity;
+    const r = run(d, [a], 1 / 60, 6, 1 / 60);
+    assert.equal(r.shot, shot);
+    assert.ok(r.cam.y < 3.4, `${shot}: under the roof (${r.cam.y})`);
+    assert.ok(w.lineOfSight({ x: 1, y: 1.75, z: 0 }, r.cam), `${shot}: sees them`);
+    assert.ok(seen(r.cam, a).angle < 0.6, `${shot}: in the picture`);
+  }
+});
+
+test('nothing right in front of the camera fills the picture', () => {
+  // (The player is seen past each of these from the first place there is:
+  // that alone is not enough.)
+  const near = [box('wall', -2.4, -1.6, 0, 5, 0.5, 6.5), box('wall', 1.6, 2.4, 0, 5, 0.5, 6.5)];
+  const trees = [[-3, 3.4, 2.8, 1], [3, 3.4, 2.8, 1]];
+  for (const w of [world(near), world([], trees)]) {
+    const d = new Director(w, seq(0.5));
+    const a = P(1, 0, 0);
+    d.update(0, 1 / 60, [a]);
+    d.shot = 'chase';
+    d.cutAt = Infinity;
+    const r = run(d, [a], 1 / 60, 6);
+    const dist = Math.hypot(r.cam.x, r.cam.y - 1.2, r.cam.z);
+    assert.ok(filled(w, r.cam, 16 / 9, dist * 0.7) < 0.2, `${filled(w, r.cam, 16 / 9, dist * 0.7)} of the picture`);
+  }
+});
+
+test('the player stays in the picture, held upright too', () => {
+  for (const aspect of [0.6, 16 / 9]) {
+    for (const shot of ['orbit', 'chase', 'duel', 'crane']) {
+      const d = new Director(world(), seq(0.5));
+      const a = P(1, 0, 0);
+      const b = P(2, 30, -32);
+      const all = [a, b];
+      d.update(0, 1 / 60, all, aspect);
+      d.subject = 1;
+      d.shot = shot;
+      d.cutAt = Infinity;
+      d.heat.set(1, 12);
+      let r = null;
+      for (let t = 1 / 60; t < 4; t += 1 / 60) r = d.update(t, 1 / 60, all, aspect);
+      assert.equal(r.subject, 1);
+      const v = (r.cam.fov * Math.PI) / 360;
+      const { yaw, pitch } = { yaw: Math.atan2(r.cam.x - 0, r.cam.z - 0), pitch: Math.atan2(1.2 - r.cam.y, Math.hypot(r.cam.x, r.cam.z)) };
+      const across = Math.abs(Math.atan2(Math.sin(yaw - r.cam.yaw), Math.cos(yaw - r.cam.yaw)));
+      assert.ok(across < Math.atan(Math.tan(v) * aspect) * 0.75, `${shot} at ${aspect}: ${across} to the side`);
+      assert.ok(Math.abs(pitch - r.cam.pitch) < v * 0.75, `${shot} at ${aspect}: ${pitch - r.cam.pitch} up or down`);
+    }
+  }
+});
+
+test('the way to the next one goes over the houses and trees between', () => {
+  const w = world([box('wall', -20, 20, 0, 14, -8, 8)], [[-30, 0, 3, 9]]);
+  const d = new Director(w, seq(0.5));
+  const a = P(1, -50, 0);
+  const b = P(2, 50, 0);
+  run(d, [a, b], 0, 1);
+  d.subject = 1;
+  d.force(1);
+  run(d, [a, b], 1, 6);
+  d.force(2);
+  let low = Infinity;
+  for (let t = 6; t < 10; t += 1 / 60) {
+    const { cam } = d.update(t, 1 / 60, [a, b]);
+    if (Math.abs(cam.x) < 20 && Math.abs(cam.z) < 8) low = Math.min(low, cam.y - 14);
+    if (Math.hypot(cam.x + 30, cam.z) < 2) low = Math.min(low, cam.y - 14);
+  }
+  assert.ok(low > 0.5 && low < 60, `${low} m over the roof`);
 });
 
 test('starting from the view on screen: pulled back from, not cut', () => {

@@ -6,6 +6,8 @@
 //
 // Pure: positions in, a camera pose out (no DOM, no three.js).
 
+import { rayBox } from './world.js';
+
 /// The shots, and the field of view each uses (degrees).
 export const SHOTS = {
   orbit: { fov: 62 },
@@ -24,10 +26,30 @@ const LINGER = 1.2;
 /// are trading fire with, from farther still.
 const RIVAL_RANGE = 120;
 const FOE_RANGE = 260;
-/// When something stands between the camera and the player: swing around
-/// them by these angles (radians), and come in by these factors.
+/// When something is in the way: swing around the player by these angles
+/// (radians), and come in by these factors. In a house (under a roof) that
+/// does not help: go in, `close` to them (m). `cost`: what each gives away of
+/// the shot; the least comes first.
 const SWING = [0, 0.6, -0.6, 1.2, -1.2, 2.1, -2.1, Math.PI];
 const PULL = [1, 0.7, 0.45];
+const CLOSE = [3.6, 2.2];
+const INDOORS = 2.1; // how high the camera is there (m)
+const WAYS = [
+  ...PULL.flatMap((pull, j) => SWING.map((swing, i) => ({ swing, pull, cost: 0.02 * i + 0.05 * j }))),
+  ...CLOSE.flatMap((close, j) => SWING.map((swing, i) => ({ swing, close, cost: 0.3 + 0.02 * i + 0.05 * j }))),
+];
+/// How often to look for a better place (s), and how much better it must be
+/// to go there (of the picture).
+const LOOK_AGAIN = 0.2;
+const BETTER = 0.12;
+/// The player is kept this far inside the picture (of the way to its edge).
+const INSIDE = 0.6;
+/// The fastest it goes around the player to a better place (radians/s).
+const ROUND = 4;
+/// How far things are looked for around a place (m).
+const REACH = 12;
+/// A tree's crown is a cone this high (render.js: buildMap).
+const CROWN = 5;
 /// Heat (recent shooting, hits, kills) halves every this many seconds.
 const HEAT_HALF = 4;
 
@@ -40,10 +62,81 @@ const wrap = (a) => {
   return r;
 };
 
+/// What stands on the field, by squares of it: what is near a place is asked
+/// for many times a second.
+class Things {
+  constructor(world) {
+    this.size = 16;
+    this.squares = new Map();
+    const put = (thing, x0, x1, z0, z1) => {
+      for (let i = Math.floor(x0 / this.size); i <= Math.floor(x1 / this.size); i++) {
+        for (let j = Math.floor(z0 / this.size); j <= Math.floor(z1 / this.size); j++) {
+          const key = `${i},${j}`;
+          if (!this.squares.has(key)) this.squares.set(key, []);
+          this.squares.get(key).push(thing);
+        }
+      }
+    };
+    for (const s of world.solids) put({ lo: s.min, hi: s.max }, s.min.x, s.max.x, s.min.z, s.max.z);
+    for (const [x, z, r, base] of (world.map && world.map.trees) || []) {
+      put({ x, z, r, base, lo: { x: x - r, y: base, z: z - r }, hi: { x: x + r, y: base + CROWN, z: z + r } }, x - r, x + r, z - r, z + r);
+    }
+  }
+
+  /// Those within `r` of `p`.
+  near(p, r) {
+    const out = new Set();
+    for (let i = Math.floor((p.x - r) / this.size); i <= Math.floor((p.x + r) / this.size); i++) {
+      for (let j = Math.floor((p.z - r) / this.size); j <= Math.floor((p.z + r) / this.size); j++) {
+        for (const t of this.squares.get(`${i},${j}`) || []) {
+          if (t.lo.x < p.x + r && t.hi.x > p.x - r && t.lo.z < p.z + r && t.hi.z > p.z - r) out.add(t);
+        }
+      }
+    }
+    return [...out];
+  }
+}
+
+/// Whether a ray (from `o` along the unit `d`) meets one of `things` before
+/// `max` metres.
+function meets(things, o, d, max) {
+  for (const t of things) {
+    const at = rayBox(o, d, t.lo, t.hi, max);
+    if (at !== null && (t.r === undefined || meetsCrown(t, o, d, at, max))) return true;
+  }
+  return false;
+}
+
+/// The same for a crown (a cone), from where the ray comes to its box.
+function meetsCrown(t, o, d, from, max) {
+  for (let k = from; k <= max; k += 0.4) {
+    const y = o.y + d.y * k - t.base;
+    const out = Math.hypot(o.x + d.x * k - t.x, o.z + d.z * k - t.z);
+    if (y >= 0 && y <= CROWN && out <= t.r * (1 - y / CROWN)) return true;
+    if (out > t.r * 1.5 && k > from + t.r * 3) return false;
+  }
+  return false;
+}
+
+/// The way from `a` to `b`: { yaw, pitch, dist }, and back.
+function wayTo(a, b) {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const dz = b.z - a.z;
+  const flat = Math.hypot(dx, dz);
+  return { yaw: Math.atan2(-dx, -dz), pitch: Math.atan2(dy, flat), dist: Math.hypot(flat, dy) };
+}
+function along(a, { yaw, pitch, dist }) {
+  const c = Math.cos(pitch) * dist;
+  return { x: a.x - Math.sin(yaw) * c, y: a.y + Math.sin(pitch) * dist, z: a.z - Math.cos(yaw) * c };
+}
+
 export class Director {
-  /// world: { height(x, z), lineOfSight(a, b), half }, rand: () => [0, 1).
+  /// world: a World (world.js), rand: () => [0, 1).
   constructor(world, rand = Math.random) {
     this.world = world;
+    this.things = new Things(world);
+    this.aspect = 16 / 9; // the picture's width to its height (see update)
     this.rand = rand;
     this.reset();
   }
@@ -66,7 +159,9 @@ export class Director {
     this.side = 1;
     this.heading = 0;
     this.want = null; // where the shot wants the camera (kept to linger on)
-    this.way = [0, 0]; // which SWING / PULL gave a clear view last
+    this.way = WAYS[0]; // where the camera is around the player
+    this.lookedAt = -1; // when it last looked for a better place
+    this.at = null; // the player as the camera follows them (smoothed)
     this.t = 0;
   }
 
@@ -167,30 +262,72 @@ export class Director {
     this.spin = (this.rand() < 0.5 ? -1 : 1) * (this.shot === 'crane' ? 0.12 : 0.3);
     this.side = this.rand() < 0.5 ? -1 : 1;
     this.heading = p.yaw;
-    this.way = [0, 0];
+    this.way = WAYS[0];
+    this.lookedAt = -1;
     if (this.pos) {
       // Start circling from the side the camera is already on.
       this.angle = Math.atan2(this.pos.x - p.x, this.pos.z - p.z);
-      this.fly = { from: { ...this.pos }, lookFrom: { ...this.look }, fovFrom: this.fov, t: 0, dur: 0, arc: 0 };
+      this.fly = { from: { ...this.pos }, view: wayTo(this.pos, this.look), fovFrom: this.fov, t: 0, dur: 0, arc: 0, turn: null, lift: 0 };
     } else this.angle = p.yaw + 0.6;
   }
 
-  /// Nothing between the subject and the camera, and the camera above ground.
-  clear(pos, target) {
-    if (pos.y < this.world.height(pos.x, pos.z) + 0.8) return false;
-    return this.world.lineOfSight(target, pos);
+  /// What is wrong with a place for the camera, looking from there at `look`:
+  /// how much of the picture is taken up by something right in front of it,
+  /// from 0 to 1, and more when `p` cannot be seen. (null: under the ground.)
+  fault(pos, look, p, fov) {
+    if (pos.y < this.world.height(pos.x, pos.z) + 0.8) return null;
+    const up = p.sneak ? 1.3 : 1.75;
+    const dist = Math.hypot(p.x - pos.x, p.y + up - pos.y, p.z - pos.z);
+    const things = this.things.near({ x: (p.x + pos.x) / 2, z: (p.z + pos.z) / 2 }, REACH + dist / 2);
+    let bad = 0;
+    // Head and chest.
+    for (const [y, cost] of [[up, 0.7], [up - 0.6, 0.3]]) {
+      const w = wayTo(pos, { x: p.x, y: p.y + y, z: p.z });
+      const d = along({ x: 0, y: 0, z: 0 }, { ...w, dist: 1 });
+      if (meets(things, pos, d, w.dist - 0.05) || this.world.rayTerrain(pos, d, w.dist - 0.05) !== null) bad += cost;
+    }
+    // The picture, in 5 × 5 places.
+    const { yaw, pitch } = wayTo(pos, look);
+    const v = Math.tan((fov * Math.PI) / 360);
+    const h = v * this.aspect;
+    const [sy, cy, sp, cp] = [Math.sin(yaw), Math.cos(yaw), Math.sin(pitch), Math.cos(pitch)];
+    const max = Math.min(REACH, dist * 0.75);
+    let filled = 0;
+    for (let i = -2; i <= 2; i++) {
+      for (let j = -2; j <= 2; j++) {
+        const a = (i / 2.5) * h;
+        const b = (j / 2.5) * v;
+        const len = Math.hypot(1, a, b);
+        const d = { x: (-sy * cp + cy * a + sy * sp * b) / len, y: (sp + cp * b) / len, z: (-cy * cp - sy * a + cy * sp * b) / len };
+        if (meets(things, pos, d, max)) filled++;
+      }
+    }
+    return bad + filled / 25;
+  }
+
+  /// The point to look at from `pos` instead of `look`, so that the player
+  /// (their chest) stays well inside the picture.
+  keepIn(pos, look, chest, fov, inside = INSIDE) {
+    const to = wayTo(pos, look);
+    const them = wayTo(pos, chest);
+    const v = (fov * Math.PI) / 360;
+    const h = Math.atan(Math.tan(v) * this.aspect);
+    const yaw = them.yaw + clamp(wrap(to.yaw - them.yaw), -h * inside, h * inside);
+    const pitch = them.pitch + clamp(to.pitch - them.pitch, -v * inside, v * inside);
+    return along(pos, { yaw, pitch, dist: to.dist });
   }
 
   /// The camera `off` from the player, swung around them and pulled in
-  /// (and so a little higher).
-  place(p, off, swing, pull) {
+  /// (and so a little higher), or close to them.
+  place(p, off, { swing, pull, close }) {
     const half = this.world.half - 1;
     const s = Math.sin(swing);
     const c = Math.cos(swing);
+    const k = close ? close / Math.hypot(off.x, off.z) : pull;
     return {
-      x: clamp(p.x + (off.x * c + off.z * s) * pull, -half, half),
-      y: p.y + off.y * (pull < 1 ? 1 + (1 - pull) * 0.6 : 1),
-      z: clamp(p.z + (off.z * c - off.x * s) * pull, -half, half),
+      x: clamp(p.x + (off.x * c + off.z * s) * k, -half, half),
+      y: p.y + (close ? INDOORS : off.y * (1 + (1 - pull) * 0.6)),
+      z: clamp(p.z + (off.z * c - off.x * s) * k, -half, half),
     };
   }
 
@@ -228,33 +365,40 @@ export class Director {
       // Circling diagonally above.
       off = { x: s * 7.5, y: 4.2, z: c * 7.5 };
     }
-    // Until nothing stands between the camera and them: the way that worked
-    // last, else swing around and come in.
-    const head = { x: p.x, y: p.y + (p.sneak ? 1.3 : 1.75), z: p.z };
-    let pos = this.place(p, off, SWING[this.way[0]], PULL[this.way[1]]);
-    if (this.way[0] + this.way[1] > 0 || !this.clear(pos, head)) {
-      pos = null;
-      for (let i = 0; i < SWING.length && !pos; i++) {
-        for (let j = 0; j < PULL.length; j++) {
-          const q = this.place(p, off, SWING[i], PULL[j]);
-          if (this.clear(q, head)) {
-            pos = q;
-            this.way = [i, j];
-            break;
-          }
+    const { fov } = SHOTS[this.shot];
+    const from = (way) => {
+      const pos = this.place(p, off, way);
+      return { pos, look: this.keepIn(pos, look, chest, fov) };
+    };
+    // Something in the way: the place around them with the best view, and
+    // the one it has unless another is a good deal better.
+    if (this.t - this.lookedAt >= LOOK_AGAIN) {
+      this.lookedAt = this.t;
+      const cost = (way) => {
+        const at = from(way);
+        const bad = this.fault(at.pos, at.look, p, fov);
+        return bad === null ? 2 : bad;
+      };
+      const now = cost(this.way);
+      if (now > 0 || this.way !== WAYS[0]) {
+        let best = { way: this.way, v: now + this.way.cost - BETTER };
+        for (const way of WAYS) {
+          if (way.cost >= best.v) continue;
+          const v = cost(way) + way.cost;
+          if (v < best.v) best = { way, v };
         }
+        this.way = best.way;
       }
     }
-    // Boxed in on every side: from right above.
-    if (!pos) pos = { x: p.x + off.x * 0.1, y: p.y + 9, z: p.z + off.z * 0.1 };
-    return { pos, look };
+    return from(this.way);
   }
 
   /// One frame. players: those alive ({id, x, y, z, yaw, sneak, ads, mv}).
-  /// Returns { cam: {x, y, z, yaw, pitch, fov}, subject, rival, shot }, or
-  /// null while there is nobody to show.
-  update(now, dt, players) {
+  /// aspect: the picture's width to its height. Returns { cam: {x, y, z, yaw,
+  /// pitch, fov}, subject, rival, shot }, or null while there is nobody to show.
+  update(now, dt, players, aspect = this.aspect) {
     this.t = now;
+    this.aspect = aspect;
     const decay = 0.5 ** (dt / HEAT_HALF);
     for (const [id, h] of this.heat) {
       if (h * decay < 0.01) this.heat.delete(id);
@@ -298,44 +442,83 @@ export class Director {
     return this.pose(dt, subj, rival);
   }
 
+  /// The lowest a camera passing over (x, z) may be: over what stands there.
+  floor(x, z) {
+    let y = this.world.height(x, z) + 2;
+    for (const t of this.things.near({ x, z }, 2.5)) y = Math.max(y, t.hi.y + 2.5);
+    return y;
+  }
+
+  /// On the way to a new shot: ease there, rising over what is in between.
+  /// The view turns the short way round, a little down from up there.
+  glide(dt, want) {
+    const f = this.fly;
+    if (!f.dur) {
+      const d = Math.hypot(want.pos.x - f.from.x, want.pos.y - f.from.y, want.pos.z - f.from.z);
+      f.dur = clamp(d / 40, 1.2, 4);
+      f.arc = Math.min(30, d * 0.2);
+    }
+    f.t += dt;
+    const mix = (a, b, k) => a + (b - a) * k;
+    const at = (t) => {
+      const k = smooth(clamp(t / f.dur, 0, 1));
+      const bow = Math.sin(Math.PI * k);
+      return { k, bow, x: mix(f.from.x, want.pos.x, k), y: mix(f.from.y, want.pos.y, k) + bow * f.arc, z: mix(f.from.z, want.pos.z, k) };
+    };
+    const here = at(f.t);
+    // What is under the way for the next moment, but for its two ends.
+    let lift = 0;
+    for (let i = 0; i <= 5; i++) {
+      const q = at(f.t + i * 0.12);
+      const end = Math.min(Math.hypot(q.x - want.pos.x, q.z - want.pos.z), Math.hypot(q.x - f.from.x, q.z - f.from.z));
+      lift = Math.max(lift, (this.floor(q.x, q.z) - q.y) * clamp(end / 5, 0, 1));
+    }
+    f.lift += (lift - f.lift) * (1 - Math.exp(-dt * 7));
+    f.lift *= 1 - here.k ** 8;
+    this.pos = { x: here.x, y: here.y + f.lift, z: here.z };
+    const to = wayTo(want.pos, want.look);
+    // (Which way round is settled once: the player moves on meanwhile.)
+    const turn = wrap(to.yaw - f.view.yaw);
+    f.turn = f.turn === null ? turn : f.turn + wrap(turn - f.turn);
+    const down = 0.5 * clamp((here.bow * f.arc + f.lift) / 30, 0, 1);
+    this.look = along(this.pos, { yaw: f.view.yaw + f.turn * here.k, pitch: clamp(mix(f.view.pitch, to.pitch, here.k) - down, -1.5, 1.5), dist: mix(f.view.dist, to.dist, here.k) });
+    this.fov = mix(f.fovFrom, SHOTS[this.shot].fov, here.k);
+    if (f.t >= f.dur) this.fly = null;
+  }
+
+  /// With the player: the camera goes round them (never through them) to
+  /// where the shot wants it.
+  follow(dt, want) {
+    const kp = 1 - Math.exp(-dt * 5);
+    const kl = 1 - Math.exp(-dt * 8);
+    const was = this.at;
+    this.at = { x: was.x + (want.at.x - was.x) * kl, y: was.y + (want.at.y - was.y) * kl, z: was.z + (want.at.z - was.z) * kl };
+    const now = { x: this.pos.x - was.x, z: this.pos.z - was.z };
+    const to = { x: want.pos.x - want.at.x, z: want.pos.z - want.at.z };
+    const a = Math.atan2(now.x, now.z);
+    const angle = a + clamp(wrap(Math.atan2(to.x, to.z) - a) * kp, -ROUND * dt, ROUND * dt);
+    const r = Math.hypot(now.x, now.z);
+    const out = r + (Math.hypot(to.x, to.z) - r) * kp;
+    const up = this.pos.y - was.y;
+    this.pos = { x: this.at.x + Math.sin(angle) * out, y: this.at.y + up + (want.pos.y - want.at.y - up) * kp, z: this.at.z + Math.cos(angle) * out };
+    for (const c of ['x', 'y', 'z']) this.look[c] += (want.look[c] - this.look[c]) * kl;
+    this.fov += (SHOTS[this.shot].fov - this.fov) * kp;
+    // (On its way round them it still has them in the picture.)
+    this.look = this.keepIn(this.pos, this.look, { ...this.at, y: this.at.y + 1.2 }, this.fov, 0.75);
+  }
+
   pose(dt, subj, rival) {
     // With the subject gone, finish the move to where they last were.
-    if (subj) this.want = this.frame(subj, rival);
+    if (subj) this.want = { ...this.frame(subj, rival), at: { x: subj.x, y: subj.y, z: subj.z } };
     const want = this.want;
     if (want) {
-      const wantFov = SHOTS[this.shot].fov;
       if (!this.pos) {
         this.pos = { ...want.pos };
         this.look = { ...want.look };
-        this.fov = wantFov;
-      } else if (this.fly) {
-        // Flying to a new shot: ease there, rising over what is in between.
-        const f = this.fly;
-        if (!f.dur) {
-          const d = Math.hypot(want.pos.x - f.from.x, want.pos.y - f.from.y, want.pos.z - f.from.z);
-          f.dur = clamp(d / 40, 1.2, 4);
-          f.arc = Math.min(30, d * 0.2);
-        }
-        f.t += dt;
-        const k = smooth(clamp(f.t / f.dur, 0, 1));
-        const mix = (a, b) => a + (b - a) * k;
-        this.pos = {
-          x: mix(f.from.x, want.pos.x),
-          y: mix(f.from.y, want.pos.y) + Math.sin(Math.PI * k) * f.arc,
-          z: mix(f.from.z, want.pos.z),
-        };
-        this.look = { x: mix(f.lookFrom.x, want.look.x), y: mix(f.lookFrom.y, want.look.y), z: mix(f.lookFrom.z, want.look.z) };
-        this.fov = mix(f.fovFrom, wantFov);
-        if (f.t >= f.dur) this.fly = null;
-      } else {
-        const kp = 1 - Math.exp(-dt * 5);
-        const kl = 1 - Math.exp(-dt * 8);
-        for (const a of ['x', 'y', 'z']) {
-          this.pos[a] += (want.pos[a] - this.pos[a]) * kp;
-          this.look[a] += (want.look[a] - this.look[a]) * kl;
-        }
-        this.fov += (wantFov - this.fov) * kp;
-      }
+        this.fov = SHOTS[this.shot].fov;
+      } else if (this.fly) this.glide(dt, want);
+      else if (this.at) this.follow(dt, want);
+      if (!this.at || this.fly) this.at = { ...want.at };
     }
     this.pos.y = Math.max(this.pos.y, this.world.height(this.pos.x, this.pos.z) + 1);
     const dx = this.look.x - this.pos.x;

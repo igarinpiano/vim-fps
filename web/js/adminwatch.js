@@ -588,7 +588,7 @@ function moveFree(fwd, side, up) {
 }
 
 /// The camera this frame.
-function camPose(now, dt) {
+function camPose(now, dt, aspect) {
   const c = S.cam;
   if (c.mode === 'free') {
     const f = c.free;
@@ -610,7 +610,7 @@ function camPose(now, dt) {
     : players()
         .filter((p) => p.alive && S.view.has(p.id))
         .map((p) => ({ ...p, ...S.view.get(p.id) }));
-  const out = c.director.update(now / 1000, dt, alive);
+  const out = c.director.update(now / 1000, dt, alive, aspect);
   if (out) {
     c.out = out;
     c.last = out.cam;
@@ -802,7 +802,7 @@ function drawTiles(dt) {
     return q.width >= 8 && q.height >= 8 ? { x: q.left - base.left, y: q.top - base.top, w: q.width, h: q.height } : null;
   };
   const camAt = place(CAM);
-  if (camAt) renderer.renderInset({ cam: camPose(performance.now(), dt), rect: camAt, hide: null });
+  if (camAt) renderer.renderInset({ cam: camPose(performance.now(), dt, camAt.w / camAt.h), rect: camAt, hide: null });
   if (waiting()) return;
   for (const p of shown()) {
     const v = S.view.get(p.id);
