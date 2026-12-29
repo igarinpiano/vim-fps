@@ -8,24 +8,31 @@
 
 import { rayBox } from './world.js';
 
-/// The shots, and the field of view each uses (degrees).
+/// The shots, and the field of view each uses (degrees); `tall`: on an upright
+/// screen, where two of them need more of it.
 export const SHOTS = {
-  orbit: { fov: 62 },
-  chase: { fov: 72 },
-  duel: { fov: 56 },
-  crane: { fov: 66 },
+  orbit: { fov: 62, tall: 62 },
+  chase: { fov: 72, tall: 72 },
+  duel: { fov: 56, tall: 70 },
+  crane: { fov: 66, tall: 74 },
 };
 
 /// How long one shot is held before the director looks for the next (s).
 const HOLD = [7, 12];
-/// The least time on a subject before hotter action elsewhere may cut in (s).
-const MIN_HOLD = 3.5;
+/// The least time on a subject before hotter action elsewhere may cut in (s),
+/// and how much hotter it must be. (The way there is time without a player to
+/// see: not for every fight on a crowded field.)
+const MIN_HOLD = 5;
+const HOTTER = 5;
 /// After the subject falls, stay on the scene this long (s).
 const LINGER = 1.2;
 /// An enemy this close makes a pair worth framing together (m); one they
-/// are trading fire with, from farther still.
+/// are trading fire with (for so long, s), from farther still.
 const RIVAL_RANGE = 120;
 const FOE_RANGE = 260;
+const FIGHT = 6;
+/// The shots that show both sides of a fight.
+const BOTH = new Set(['duel', 'crane']);
 /// When something is in the way: swing around the player by these angles
 /// (radians), and come in by these factors. In a house (under a roof) that
 /// does not help: go in, `close` to them (m). `cost`: what each gives away of
@@ -34,8 +41,15 @@ const SWING = [0, 0.6, -0.6, 1.2, -1.2, 2.1, -2.1, Math.PI];
 const PULL = [1, 0.7, 0.45];
 const CLOSE = [3.6, 2.2];
 const INDOORS = 2.1; // how high the camera is there (m)
+/// Or from higher up and farther back, which keeps an enemy in the picture.
+const LIFT = [
+  [1.25, 1.6],
+  [1.5, 2.3],
+];
 const WAYS = [
-  ...PULL.flatMap((pull, j) => SWING.map((swing, i) => ({ swing, pull, cost: 0.02 * i + 0.05 * j }))),
+  { swing: 0, pull: 1, lift: 1, cost: 0 },
+  ...LIFT.flatMap(([pull, lift], j) => [0, 0.25, -0.25].map((swing, i) => ({ swing, pull, lift, cost: 0.03 + 0.02 * i + 0.04 * j }))),
+  ...PULL.flatMap((pull, j) => SWING.map((swing, i) => ({ swing, pull, lift: 1, cost: 0.02 * i + 0.05 * j }))),
   ...CLOSE.flatMap((close, j) => SWING.map((swing, i) => ({ swing, close, cost: 0.3 + 0.02 * i + 0.05 * j }))),
 ];
 /// How often to look for a better place (s), and how much better it must be
@@ -45,9 +59,13 @@ const BETTER = 0.12;
 /// The player is kept this far inside the picture (of the way to its edge).
 const INSIDE = 0.6;
 /// How much room their body takes around the chest (m): to each side, up, down.
-const BODY = { side: 0.6, up: 0.75, down: 1.3 };
-/// The fastest it goes around the player to a better place (radians/s).
+const BODY = { side: 0.45, up: 0.75, down: 1.25 };
+/// The fastest it goes around the player to a better place, and the fastest
+/// it turns (radians/s).
 const ROUND = 4;
+const PAN = 4;
+/// An enemy once shown with them stays so for this long (s), alive.
+const STAY = 3;
 /// How far things are looked for around a place (m).
 const REACH = 12;
 /// A tree's crown is a cone this high (render.js: buildMap).
@@ -139,7 +157,10 @@ export class Director {
     this.world = world;
     this.things = new Things(world);
     this.aspect = 16 / 9; // the picture's width to its height (see update)
+    // Where in it there is nothing over them (from −1 to 1 across and down):
+    // for the subject, and for the enemy farther off.
     this.free = { left: -1, right: 1, top: -1, bottom: 1 };
+    this.beyond = { left: -1, right: 1, top: -1, bottom: 1 };
     this.rand = rand;
     this.reset();
   }
@@ -149,12 +170,15 @@ export class Director {
     this.foes = new Map(); // id -> { id, t }: whom they last traded fire with
     this.subject = null;
     this.rival = null;
+    this.rivalAt = -Infinity; // since when it is that one
+    this.rivalFights = false; // whether they have traded fire
     this.shot = 'orbit';
     this.since = 0; // when this subject got the camera
     this.cutAt = 0; // when to look for the next shot
     this.pending = null; // { id, at }: a cut waiting for its moment
     this.pos = null; // the camera, and the point it looks at
     this.look = null;
+    this.turned = null; // which way it looked the frame before
     this.fov = SHOTS.orbit.fov;
     this.fly = null; // { from, lookFrom, fovFrom, t, dur, arc }
     this.angle = 0;
@@ -165,6 +189,7 @@ export class Director {
     this.way = WAYS[0]; // where the camera is around the player
     this.lookedAt = -1; // when it last looked for a better place
     this.at = null; // the player as the camera follows them (smoothed)
+    this.fighting = false; // whether they are trading fire now
     this.t = 0;
   }
 
@@ -196,6 +221,7 @@ export class Director {
     this.pos = { x: cam.x, y: cam.y, z: cam.z };
     const c = Math.cos(cam.pitch);
     this.look = { x: cam.x - Math.sin(cam.yaw) * c * 10, y: cam.y + Math.sin(cam.pitch) * 10, z: cam.z - Math.cos(cam.yaw) * c * 10 };
+    this.turned = { yaw: cam.yaw, pitch: cam.pitch };
     this.fov = cam.fov;
   }
 
@@ -224,30 +250,49 @@ export class Director {
     return s;
   }
 
+  /// Whom `p` is trading fire with, or null.
+  foeOf(p, players) {
+    const foe = this.foes.get(p.id);
+    if (!foe || this.t - foe.t >= FIGHT) return null;
+    const q = players.find((x) => x.id === foe.id);
+    return q && Math.hypot(q.x - p.x, q.z - p.z) < FOE_RANGE ? q : null;
+  }
+
   /// The enemy to frame with the subject: whom they are trading fire with,
   /// else the nearest one.
   pickRival(p, players) {
-    const foe = this.foes.get(p.id);
-    if (foe && this.t - foe.t < 6) {
-      const q = players.find((x) => x.id === foe.id);
-      if (q && Math.hypot(q.x - p.x, q.z - p.z) < FOE_RANGE) return q;
-    }
-    const n = this.nearest(p, players);
-    return n && n.d < RIVAL_RANGE ? n.p : null;
+    const foe = this.foeOf(p, players);
+    // (Not from one to the next with every shot; but someone who only stands
+    // near gives way to whom they fight.)
+    const now = p.id === this.subject && this.t - this.rivalAt < STAY ? players.find((q) => q.id === this.rival) : null;
+    if (now && (this.rivalFights || !foe) && Math.hypot(now.x - p.x, now.z - p.z) < FOE_RANGE) return now;
+    if (foe) return foe;
+    // Of the nearest few, one they could shoot at.
+    const near = players
+      .filter((q) => q.id !== p.id)
+      .map((q) => ({ q, d: Math.hypot(q.x - p.x, q.z - p.z) }))
+      .filter((n) => n.d < RIVAL_RANGE)
+      .sort((a, b) => a.d - b.d)
+      .slice(0, 5);
+    const eye = (q) => ({ x: q.x, y: q.y + (q.sneak ? 1.2 : 1.6), z: q.z });
+    const open = near.find(({ q }) => this.world.lineOfSight(eye(p), eye(q)));
+    return open ? open.q : near.length ? near[0].q : null;
   }
 
   pickSubject(players, avoid) {
     let best = null;
     for (const p of players) {
       // A little noise, and a turn for someone else, keep the picture varied.
-      const s = this.score(p, players) + this.rand() * 0.8 - (p.id === avoid ? 1.5 : 0);
+      // (Rather someone near: the way there is short.)
+      const far = this.pos ? Math.min(4, Math.hypot(p.x - this.pos.x, p.z - this.pos.z) / 40) : 0;
+      const s = this.score(p, players) + this.rand() * 0.8 - (p.id === avoid ? 1.5 : 0) - far;
       if (!best || s > best.s) best = { p, s };
     }
     return best ? best.p : null;
   }
 
-  pickShot(hasRival) {
-    const pool = hasRival ? ['duel', 'duel', 'orbit', 'chase', 'crane'] : ['orbit', 'orbit', 'chase', 'crane'];
+  pickShot(hasRival, fighting = false) {
+    const pool = fighting ? ['duel', 'duel', 'duel', 'crane'] : hasRival ? ['duel', 'duel', 'orbit', 'chase', 'crane'] : ['orbit', 'orbit', 'chase', 'crane'];
     const other = pool.filter((s) => s !== this.shot);
     const from = other.length ? other : pool;
     return from[Math.floor(this.rand() * from.length) % from.length];
@@ -259,7 +304,7 @@ export class Director {
     this.subject = p.id;
     if (changed) this.since = this.t;
     const rival = this.pickRival(p, players);
-    this.shot = this.pickShot(!!rival);
+    this.shot = this.pickShot(!!rival, !!this.foeOf(p, players));
     this.cutAt = this.t + HOLD[0] + this.rand() * (HOLD[1] - HOLD[0]);
     this.pending = null;
     this.spin = (this.rand() < 0.5 ? -1 : 1) * (this.shot === 'crane' ? 0.12 : 0.3);
@@ -276,8 +321,9 @@ export class Director {
 
   /// What is wrong with a place for the camera, looking from there at `look`:
   /// how much of the picture is taken up by something right in front of it,
-  /// from 0 to 1, and more when `p` cannot be seen. (null: under the ground.)
-  fault(pos, look, p, fov) {
+  /// from 0 to 1, and more when `p`, or `rival` when they are to be shown as
+  /// well, cannot be seen. (null: under the ground.)
+  fault(pos, look, p, fov, rival = null) {
     if (pos.y < this.world.height(pos.x, pos.z) + 0.8) return null;
     const up = p.sneak ? 1.3 : 1.75;
     const dist = Math.hypot(p.x - pos.x, p.y + up - pos.y, p.z - pos.z);
@@ -294,6 +340,17 @@ export class Director {
     const v = Math.tan((fov * Math.PI) / 360);
     const h = v * this.aspect;
     const [sy, cy, sp, cp] = [Math.sin(yaw), Math.cos(yaw), Math.sin(pitch), Math.cos(pitch)];
+    if (rival) {
+      const w = wayTo(pos, { x: rival.x, y: rival.y + (rival.sneak ? 1.2 : 1.6), z: rival.z });
+      const d = along({ x: 0, y: 0, z: 0 }, { ...w, dist: 1 });
+      // Where they are in the picture, from −1 to 1 across and down.
+      const x = -Math.tan(clamp(wrap(w.yaw - yaw), -1.5, 1.5)) / h;
+      const y = -Math.tan(clamp(w.pitch - pitch, -1.5, 1.5)) / v;
+      const within = (r) => x > r.left && x < r.right && y > r.top && y < r.bottom;
+      if (Math.abs(x) > 1 || Math.abs(y) > 1) bad += 0.5;
+      else if (!within(this.beyond) && !within(this.free)) bad += 0.3;
+      else if (this.hidden(pos, d, w.dist)) bad += 0.35;
+    }
     const max = Math.min(REACH, dist * 0.75);
     let filled = 0;
     for (let i = -2; i <= 2; i++) {
@@ -308,38 +365,72 @@ export class Director {
     return bad + filled / 25;
   }
 
+  /// Whether something stands between `pos` and what is `dist` metres off
+  /// along `d`, however far that is.
+  hidden(pos, d, dist) {
+    if (this.world.rayTerrain(pos, d, dist - 0.05) !== null) return true;
+    // (Square by square: only what is along the way is looked at.)
+    for (let k = 0; k < dist; k += 16) {
+      const o = { x: pos.x + d.x * k, y: pos.y + d.y * k, z: pos.z + d.z * k };
+      const mid = { x: o.x + d.x * 8, z: o.z + d.z * 8 };
+      if (meets(this.things.near(mid, 9), o, d, Math.min(16, dist - k) - 0.05)) return true;
+    }
+    return false;
+  }
+
   /// The point to look at from `pos` instead of `look`, so that the player
   /// (their chest) stays well inside the picture, and their body in the part
   /// of it that is free (this.free).
-  keepIn(pos, look, chest, fov, inside = INSIDE) {
+  /// `other`: someone else to have in it, if there is a way to have both.
+  keepIn(pos, look, chest, fov, inside = INSIDE, other = null) {
     const to = wayTo(pos, look);
-    const them = wayTo(pos, chest);
     const v = Math.tan((fov * Math.PI) / 360);
     const h = v * this.aspect;
-    const { left, right, top, bottom } = this.free;
     // From −1 to 1 across (and down) the picture: where the chest may be.
-    const between = (lo, hi, before, after) => {
-      const [a, b] = [Math.max(-inside, lo + before), Math.min(inside, hi - after)];
+    const between = (most, lo, hi, before, after) => {
+      const [a, b] = [Math.max(-most, lo + before), Math.min(most, hi - after)];
       return a <= b ? [a, b] : [(lo + before + hi - after) / 2, (lo + before + hi - after) / 2];
     };
-    const [x0, x1] = between(left, right, BODY.side / them.dist / h, BODY.side / them.dist / h);
-    const [y0, y1] = between(top, bottom, BODY.up / them.dist / v, BODY.down / them.dist / v);
-    // (Looking farther to the left, or up, they are farther right, or down.)
-    const yaw = them.yaw + clamp(wrap(to.yaw - them.yaw), Math.atan(x0 * h), Math.atan(x1 * h));
-    const pitch = them.pitch + clamp(to.pitch - them.pitch, Math.atan(y0 * v), Math.atan(y1 * v));
+    // Which ways the camera may look, to have them there. (Looking farther to
+    // the left, or up, they are farther right, or down.)
+    const ways = (at, most, { left, right, top, bottom }) => {
+      const w = wayTo(pos, at);
+      const m = 1 / Math.max(1, w.dist);
+      const [x0, x1] = between(most, left, right, (BODY.side * m) / h, (BODY.side * m) / h);
+      const [y0, y1] = between(most, top, bottom, (BODY.up * m) / v, (BODY.down * m) / v);
+      return { yaw: w.yaw, pitch: w.pitch, x: [Math.atan(x0 * h), Math.atan(x1 * h)], y: [Math.atan(y0 * v), Math.atan(y1 * v)] };
+    };
+    const them = ways(chest, inside, this.free);
+    let { x, y } = them;
+    if (other) {
+      const o = ways(other, 0.9, this.beyond);
+      const off = wrap(o.yaw - them.yaw);
+      const both = [Math.max(x[0], off + o.x[0]), Math.min(x[1], off + o.x[1])];
+      if (both[0] <= both[1]) x = both;
+      const up = o.pitch - them.pitch;
+      const also = [Math.max(y[0], up + o.y[0]), Math.min(y[1], up + o.y[1])];
+      if (also[0] <= also[1]) y = also;
+    }
+    const yaw = them.yaw + clamp(wrap(to.yaw - them.yaw), x[0], x[1]);
+    const pitch = them.pitch + clamp(to.pitch - them.pitch, y[0], y[1]);
     return along(pos, { yaw, pitch, dist: to.dist });
+  }
+
+  /// The field of view of the shot now.
+  lens() {
+    return SHOTS[this.shot][this.aspect < 1 ? 'tall' : 'fov'];
   }
 
   /// The camera `off` from the player, swung around them and pulled in
   /// (and so a little higher), or close to them.
-  place(p, off, { swing, pull, close }) {
+  place(p, off, { swing, pull, lift, close }) {
     const half = this.world.half - 1;
     const s = Math.sin(swing);
     const c = Math.cos(swing);
     const k = close ? close / Math.hypot(off.x, off.z) : pull;
     return {
       x: clamp(p.x + (off.x * c + off.z * s) * k, -half, half),
-      y: p.y + (close ? INDOORS : off.y * (1 + (1 - pull) * 0.6)),
+      y: p.y + (close ? INDOORS : off.y * lift * (1 + Math.max(0, 1 - pull) * 0.6)),
       z: clamp(p.z + (off.z * c - off.x * s) * k, -half, half),
     };
   }
@@ -359,7 +450,14 @@ export class Director {
       const d = Math.hypot(dx, dz) || 1;
       const ux = dx / d;
       const uz = dz / d;
-      off = { x: ux * 6 - uz * 2.2 * this.side, y: 3.2, z: uz * 6 + ux * 2.2 * this.side };
+      // (High enough to see the enemy over the name of the subject; on an
+      // upright screen, which is narrow, higher and less to the side.)
+      const [back, up, aside] = this.aspect < 1 ? [7.6, 4.4, 1.7] : [6.6, 3.9, 2.4];
+      // (Where only one side of the picture is free, the subject is on that
+      // side and the enemy on the other.)
+      const lean = this.free.left + this.free.right;
+      const side = Math.abs(lean) > 0.5 ? Math.sign(lean) : this.side;
+      off = { x: ux * back - uz * aside * side, y: up, z: uz * back + ux * aside * side };
       const k = clamp(d / 2, 4, 30) / d;
       look = { x: p.x - dx * k, y: chest.y + (rival.y - p.y) * k, z: p.z - dz * k };
     } else if (this.shot === 'chase') {
@@ -369,19 +467,25 @@ export class Director {
       off = { x: -fx * 5.5 - fz * 1.3 * this.side, y: 2.8, z: -fz * 5.5 + fx * 1.3 * this.side };
       look = { x: p.x + fx * 12, y: chest.y, z: p.z + fz * 12 };
     } else if (this.shot === 'crane') {
-      // High and wide, slowly circling; takes in a nearby enemy too.
-      off = { x: s * 16, y: 14, z: c * 16 };
-      if (rival && Math.hypot(rival.x - p.x, rival.z - p.z) < 50) {
-        look = { x: (p.x + rival.x) / 2, y: (chest.y + rival.y + 1.2) / 2, z: (p.z + rival.z) / 2 };
-      }
+      // High and wide, slowly circling; with an enemy, from behind the subject
+      // (swaying a little), so that both are in it.
+      const d = rival ? Math.hypot(rival.x - p.x, rival.z - p.z) : 0;
+      if (d > 1) {
+        const from = Math.atan2(p.x - rival.x, p.z - rival.z) + (this.aspect < 1 ? 0.15 : 0.45) * Math.sin(this.angle);
+        off = { x: Math.sin(from) * 13, y: 10, z: Math.cos(from) * 13 };
+        const k = Math.min(0.5, 30 / d);
+        look = { x: p.x + (rival.x - p.x) * k, y: chest.y + (rival.y - p.y) * k, z: p.z + (rival.z - p.z) * k };
+      } else off = { x: s * 16, y: 14, z: c * 16 };
     } else {
       // Circling diagonally above.
       off = { x: s * 7.5, y: 4.2, z: c * 7.5 };
     }
-    const { fov } = SHOTS[this.shot];
+    const fov = this.lens();
+    const both = rival && BOTH.has(this.shot) ? rival : null;
+    const other = both && { x: both.x, y: both.y + 1.2, z: both.z };
     const from = (way) => {
       const pos = this.place(p, off, way);
-      return { pos, look: this.keepIn(pos, look, chest, fov) };
+      return { pos, look: this.keepIn(pos, look, chest, fov, INSIDE, other), other };
     };
     // Something in the way: the place around them with the best view, and
     // the one it has unless another is a good deal better.
@@ -389,7 +493,7 @@ export class Director {
       this.lookedAt = this.t;
       const cost = (way) => {
         const at = from(way);
-        const bad = this.fault(at.pos, at.look, p, fov);
+        const bad = this.fault(at.pos, at.look, p, fov, both);
         return bad === null ? 2 : bad;
       };
       const now = cost(this.way);
@@ -407,13 +511,16 @@ export class Director {
   }
 
   /// One frame. players: those alive ({id, x, y, z, yaw, sneak, ads, mv}).
-  /// aspect: the picture's width to its height. free: the part of it with
-  /// nothing over it, from −1 to 1 across and down. Returns { cam: {x, y, z, yaw,
+  /// aspect: the picture's width to its height. free, beyond: see the
+  /// constructor. Returns { cam: {x, y, z, yaw,
   /// pitch, fov}, subject, rival, shot }, or null while there is nobody to show.
-  update(now, dt, players, aspect = this.aspect, free = this.free) {
+  update(now, dt, players, aspect = this.aspect, free = this.free, beyond = free) {
     this.t = now;
     this.aspect = aspect;
-    for (const k of ['left', 'right', 'top', 'bottom']) this.free[k] += (free[k] - this.free[k]) * (1 - Math.exp(-dt * 4));
+    for (const k of ['left', 'right', 'top', 'bottom']) {
+      this.free[k] += (free[k] - this.free[k]) * (1 - Math.exp(-dt * 4));
+      this.beyond[k] += (beyond[k] - this.beyond[k]) * (1 - Math.exp(-dt * 4));
+    }
     const decay = 0.5 ** (dt / HEAT_HALF);
     for (const [id, h] of this.heat) {
       if (h * decay < 0.01) this.heat.delete(id);
@@ -434,7 +541,7 @@ export class Director {
         // Much hotter action elsewhere cuts in early.
         const mine = this.score(subj, players);
         const hot = players.reduce((a, p) => (this.score(p, players) > this.score(a, players) ? p : a), subj);
-        if (hot.id !== subj.id && this.score(hot, players) > mine + 4) next = hot;
+        if (hot.id !== subj.id && this.score(hot, players) > mine + HOTTER) next = hot;
       }
     }
     if (next) {
@@ -450,8 +557,20 @@ export class Director {
     }
 
     const rival = this.pickRival(subj, players);
+    const foe = this.foeOf(subj, players);
+    if (rival && rival.id !== this.rival) {
+      this.rivalAt = now;
+      this.rivalFights = false;
+    }
     this.rival = rival ? rival.id : null;
+    if (rival && foe === rival) this.rivalFights = true;
     if (this.shot === 'duel' && !rival) this.shot = 'orbit';
+    // A fight breaks out: a shot with both of them.
+    this.fighting = !!foe;
+    if (this.fighting && !BOTH.has(this.shot) && !this.fly) {
+      this.shot = 'duel';
+      this.lookedAt = -1;
+    }
     this.angle += this.spin * dt;
     this.heading += wrap(subj.yaw - this.heading) * (1 - Math.exp(-dt * 3));
     return this.pose(dt, subj, rival);
@@ -497,7 +616,7 @@ export class Director {
     f.turn = f.turn === null ? turn : f.turn + wrap(turn - f.turn);
     const down = 0.5 * clamp((here.bow * f.arc + f.lift) / 30, 0, 1);
     this.look = along(this.pos, { yaw: f.view.yaw + f.turn * here.k, pitch: clamp(mix(f.view.pitch, to.pitch, here.k) - down, -1.5, 1.5), dist: mix(f.view.dist, to.dist, here.k) });
-    this.fov = mix(f.fovFrom, SHOTS[this.shot].fov, here.k);
+    this.fov = mix(f.fovFrom, this.lens(), here.k);
     if (f.t >= f.dur) this.fly = null;
   }
 
@@ -517,9 +636,9 @@ export class Director {
     const up = this.pos.y - was.y;
     this.pos = { x: this.at.x + Math.sin(angle) * out, y: this.at.y + up + (want.pos.y - want.at.y - up) * kp, z: this.at.z + Math.cos(angle) * out };
     for (const c of ['x', 'y', 'z']) this.look[c] += (want.look[c] - this.look[c]) * kl;
-    this.fov += (SHOTS[this.shot].fov - this.fov) * kp;
+    this.fov += (this.lens() - this.fov) * kp;
     // (On its way round them it still has them in the picture.)
-    this.look = this.keepIn(this.pos, this.look, { ...this.at, y: this.at.y + 1.2 }, this.fov, 0.75);
+    this.look = this.keepIn(this.pos, this.look, { ...this.at, y: this.at.y + 1.2 }, this.fov, 0.75, want.other);
   }
 
   pose(dt, subj, rival) {
@@ -530,24 +649,22 @@ export class Director {
       if (!this.pos) {
         this.pos = { ...want.pos };
         this.look = { ...want.look };
-        this.fov = SHOTS[this.shot].fov;
+        this.fov = this.lens();
       } else if (this.fly) this.glide(dt, want);
       else if (this.at) this.follow(dt, want);
       if (!this.at || this.fly) this.at = { ...want.at };
     }
     this.pos.y = Math.max(this.pos.y, this.world.height(this.pos.x, this.pos.z) + 1);
-    const dx = this.look.x - this.pos.x;
-    const dy = this.look.y - this.pos.y;
-    const dz = this.look.z - this.pos.z;
+    const to = wayTo(this.pos, this.look);
+    to.pitch = clamp(to.pitch, -1.5, 1.5);
+    // (Never faster than one can follow.)
+    if (this.turned) {
+      to.yaw = this.turned.yaw + clamp(wrap(to.yaw - this.turned.yaw), -PAN * dt, PAN * dt);
+      to.pitch = this.turned.pitch + clamp(to.pitch - this.turned.pitch, -PAN * dt, PAN * dt);
+    }
+    this.turned = { yaw: wrap(to.yaw), pitch: to.pitch };
     return {
-      cam: {
-        x: this.pos.x,
-        y: this.pos.y,
-        z: this.pos.z,
-        yaw: Math.atan2(-dx, -dz),
-        pitch: clamp(Math.atan2(dy, Math.hypot(dx, dz)), -1.5, 1.5),
-        fov: this.fov,
-      },
+      cam: { ...this.pos, ...this.turned, fov: this.fov },
       subject: subj ? subj.id : null,
       rival: subj ? this.rival : null,
       shot: this.shot,

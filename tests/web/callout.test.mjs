@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { project, place, windowSize, wire, freeArea, Callout } from '../../web/js/callout.js';
+import { project, place, windowSize, wire, freeArea, bodyBox, Callout } from '../../web/js/callout.js';
 
 const near = (a, b, d = 0.01) => assert.ok(Math.abs(a - b) <= d, `${a} ≈ ${b}`);
 const box = (left, top, right, bottom) => ({ left, top, right, bottom });
@@ -30,20 +30,24 @@ test('a point of the world on the screen', () => {
   assert.ok(side && side.x > 500 && side.x < 700, `${side && side.x}`);
 });
 
-test('the window goes up and aside, clear of the player and of the boxes', () => {
+test('the window goes beside the player, clear of them and of the boxes', () => {
   for (const [W, H] of [[430, 716], [834, 1070], [1194, 756], [1440, 766]]) {
     const area = box(0, 0, W, H);
     const { w, h } = windowSize(W, H);
     const at = { x: W / 2, y: H / 2, scale: 40 };
     const q = place({ at, area, boxes: [], w, h, side: 1 });
     assert.equal(q.side, 1);
-    assert.ok(q.x > at.x && q.y + h < at.y, `${W}: up on the right`);
+    assert.ok(q.x > at.x + 0.45 * at.scale && q.y < at.y, `${W}: on the right, not lower`);
     assert.equal(place({ at, area, boxes: [], w, h, side: -1 }).side, -1, 'it stays on its side');
     // Something up there on the right: elsewhere.
     const boxes = [box(W / 2 + 10, 0, W, H / 2)];
     const r = place({ at, area, boxes, w, h, side: 1 });
     assert.ok(r && !meets(of(r, w, h), boxes[0]), `${W}: beside the box`);
   }
+  // A phone on its side: between the boxes along the top and the notices.
+  const wide = box(0, 0, 852, 316);
+  const size = windowSize(852, 316);
+  assert.ok(place({ at: { x: 420, y: 190, scale: 28 }, area: wide, boxes: [box(12, 100, 272, 220), box(64, 66, 788, 95), box(464, 180, 664, 310), box(680, 210, 844, 310)], ...size }));
   // Boxes all over: none.
   assert.equal(place({ at: { x: 200, y: 200 }, area: box(0, 0, 400, 400), boxes: [box(0, 0, 400, 400)], w: 130, h: 73 }), null);
 });
@@ -61,16 +65,21 @@ test('it stays while the player moves a little, goes along when they go far, and
   const next = step({ x: 420, y: 470, scale: 30 });
   assert.ok(next.x < first.x - 100 && next.y > first.y + 30, 'far: it follows');
   // Smoothly.
-  const one = c.update(1 / 60, { at: { x: 560, y: 470, scale: 30 }, area, boxes: [] });
-  assert.ok(one.x > next.x && one.x - next.x < 30, `${one.x - next.x} px in a frame`);
+  let x = next.x;
+  for (let i = 0; i < 40; i++) {
+    const q = c.update(1 / 60, { at: { x: 485, y: 470, scale: 30 }, area, boxes: [] });
+    assert.ok(q.x >= x && q.x - x < 20, `${q.x - x} px in a frame`);
+    x = q.x;
+  }
+  assert.ok(x > next.x + 40);
   const now = step({ x: 800, y: 470, scale: 30 });
   const card = of(now, now.w, now.h);
   const away = step({ x: 800, y: 470, scale: 30 }, [card]);
   assert.ok(!meets(of(away, away.w, away.h), card), 'clear of the new box');
   // The player not in sight (on the way to the next one): it is still there.
   assert.ok(step(null));
-  // No room at all: gone, after a moment.
-  assert.ok(c.update(1 / 60, { at: null, area, boxes: [area] }));
+  // Something over all of it: gone at once.
+  assert.equal(c.update(1 / 60, { at: null, area, boxes: [area] }), null);
   assert.equal(step(null, [area]), null);
 });
 
@@ -106,11 +115,40 @@ test('the free part of the picture', () => {
   assert.deepEqual(wide, box(0, 120, 1230, 766));
 });
 
-test('the line goes from beside the player to the nearest corner', () => {
+test('the line goes aslant from beside the player, then level into the side of the window', () => {
   const win = { x: 300, y: 100, w: 160, h: 90 };
-  const l = wire({ x: 200, y: 300 }, win, 10);
-  assert.deepEqual([l.x2, l.y2], [300, 190], 'the lower left corner');
-  near(Math.hypot(l.x1 - 200, l.y1 - 300), 10, 1e-6);
-  assert.deepEqual([wire({ x: 600, y: 300 }, win, 10).x2, wire({ x: 600, y: 40 }, win, 10).y2], [460, 100]);
-  assert.equal(wire({ x: 299, y: 191 }, win, 10), null, 'right at the corner');
+  // Far enough off: 45° up to the middle of its side.
+  assert.deepEqual(wire({ x: 150, y: 220 }, win, 10), [[160, 220], [235, 145], [300, 145]]);
+  // On its other side.
+  assert.deepEqual(wire({ x: 610, y: 220 }, win, 10), [[600, 220], [525, 145], [460, 145]]);
+  // Nearer: as high as that goes, and the last bit is level all the same.
+  const near2 = wire({ x: 240, y: 230 }, win, 10);
+  assert.equal(near2.length, 3);
+  assert.ok(near2[1][1] === near2[2][1] && near2[2][0] - near2[1][0] >= 13.9 && near2[2][1] < 190, `${near2}`);
+  // Level with it: straight.
+  assert.deepEqual(wire({ x: 150, y: 145 }, win, 10), [[160, 145], [160, 145], [300, 145]]);
+  assert.equal(wire({ x: 290, y: 145 }, win, 10), null, 'right beside it');
+});
+
+test('two at once: each beside its player, off the other body, and the lines cross nothing', () => {
+  const at = { x: 500, y: 480, scale: 60 };
+  const foe = { x: 640, y: 300, scale: 9 };
+  const area = box(0, 0, 1194, 756);
+  const { w, h } = windowSize(1194, 756);
+  const first = place({ at, area, boxes: [], bodies: [bodyBox(foe)], w, h });
+  const one = of(first, w, h);
+  assert.ok(!meets(one, bodyBox(foe)) && !meets(one, bodyBox(at)));
+  const s = windowSize(1194, 756, true);
+  assert.ok(s.w < w, 'the other is smaller');
+  const second = place({ at: foe, area, boxes: [one], bodies: [bodyBox(at)], clean: true, ...s });
+  const two = of(second, s.w, s.h);
+  assert.ok(!meets(two, one) && !meets(two, bodyBox(at)) && !meets(two, bodyBox(foe)));
+  // Along both lines, point by point.
+  const over = (line, b) => line.slice(1).some(([x2, y2], i) => Array.from({ length: 50 }, (_, k) => [line[i][0] + ((x2 - line[i][0]) * k) / 49, line[i][1] + ((y2 - line[i][1]) * k) / 49]).some(([x, y]) => x > b.left && x < b.right && y > b.top && y < b.bottom));
+  assert.ok(!over(wire(at, { ...first, w, h }, 10), bodyBox(foe)));
+  assert.ok(!over(wire(foe, { ...second, ...s }, 10), one));
+  // A read-out right over them all the way across: only from beyond it, so none.
+  const bar = box(0, 200, 1194, 262);
+  assert.equal(place({ at: foe, area: box(0, 0, 1194, 300), boxes: [bar], clean: true, ...s }), null);
+  assert.ok(place({ at: foe, area: box(0, 0, 1194, 300), boxes: [bar], ...s }), 'the first is shown all the same');
 });

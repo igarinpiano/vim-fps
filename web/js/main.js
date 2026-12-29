@@ -17,7 +17,7 @@ import { places, placeText } from './ranks.js';
 import { SkinStore, mergeSkins, skinLayer, skinName, readBundle, readZip, writeZip, filesFromDrop, UI_VARS } from './skin.js';
 import { VERSION } from './version.js';
 import { halfWidth } from './lens.js';
-import { Callout, freeArea, project, windowSize, wire } from './callout.js';
+import { Callout, bodyBox, freeArea, project, windowSize, wire } from './callout.js';
 import { BOOT_TIME, deathScreen } from './death.js';
 import { EQ_PRESETS, EQ_TYPE_NAMES, parseEq, formatEq, eqGraph, apoToEq, looksLikeApo } from './eq.js';
 import { THEMES, DEFAULT_THEME, findTheme } from './themes.js';
@@ -169,7 +169,7 @@ function resetGame() {
   foes.clear();
   muzzleAt.clear();
   for (const id of ['ringwarn', 'prompt', 'hull']) show(id, false);
-  showPip(null);
+  placePips([], null, 0, false);
   resetTaskbar();
   game.roster = new Map();
   game.steps = new Map();
@@ -2648,16 +2648,16 @@ function onMessage(m) {
         foes.set(m.attacker, { id: m.victim, t });
         foes.set(m.victim, { id: m.attacker, t });
       }
-      if (m.attacker === pipId && m.victim !== m.attacker) pipMark(m.head ? 'head' : 'hit');
-      if (m.victim === pipId) pipMark('hurt');
-      if ((m.attacker === eyesId() || (game.watching && m.attacker === pipId)) && m.victim !== m.attacker) {
+      if (m.victim !== m.attacker) pipMark(m.attacker, m.head ? 'head' : 'hit');
+      pipMark(m.victim, 'hurt');
+      if ((m.attacker === eyesId() || pips.has(m.attacker)) && m.victim !== m.attacker) {
         if (m.attacker === eyesId()) {
           hitMark(m.head ? 'head' : 'hit');
           sound.hit(m.head);
         }
         const snap = game.snaps[game.snaps.length - 1];
         const v = snap && snap.players.get(m.victim);
-        if (v && renderer && settings.get('dmgnum')) renderer.damageNumber({ x: v.x, y: v.y + (m.head ? 2.0 : 1.4), z: v.z }, m.dmg, m.head);
+        if (v && renderer && settings.get('dmgnum')) renderer.damageNumber({ x: v.x, y: v.y + (m.head ? 2.0 : 1.4), z: v.z }, m.dmg, m.head, m.victim);
       }
       if (game.watching && m.victim === eyesId()) {
         // The one you watch through was hit: the arc toward the shooter (or
@@ -2691,7 +2691,7 @@ function onMessage(m) {
       balloon(head, body, `kill${mine ? ' mine' : ''}`);
       if (mine) game.streak += 1;
       if (!self && m.killer === eyesId()) hitMark('kill');
-      if (!self && m.killer === pipId) pipMark('kill');
+      if (!self) pipMark(m.killer, 'kill');
       if (m.victim === game.myId && !game.watching) {
         game.alive = false;
         sound.event('error');
@@ -4341,107 +4341,163 @@ function setAuto(on) {
   game.autoFree = false;
 }
 
-/// The small view (callout.js): what the player shown from above sees
-/// themselves, in a window up and aside from them, with a line between.
-const callout = new Callout();
-/// Whose eyes it looks through now, or null.
-let pipId = null;
+/// The small views (callout.js): what players shown from above see themselves,
+/// in windows beside them, with a line between. id → { at: the Callout, el,
+/// wire, marks, since }.
+const pips = new Map();
 
-/// Seen from the sky: the one nearest to the middle of the screen, not
-/// behind a box (and it stays with them until another is a good deal nearer).
-let skyPick = null;
-function underMiddle(players, cam, W, H) {
-  const f = frameInsets();
+/// Seen from the sky: the `n` nearest to the middle of the screen, not behind
+/// a box (and it stays with them until others are a good deal nearer).
+function underMiddle(players, cam, n) {
+  const area = viewArea();
+  const W = area.right - area.left;
+  const H = area.bottom - area.top;
   const covered = hudBoxes();
-  let best = null;
-  for (const p of players) {
-    const at = project(cam, { x: p.x, y: p.y + 1, z: p.z }, W, H);
-    if (!at || covered.some((b) => at.x + f.left > b.left - 9 && at.x + f.left < b.right + 9 && at.y + f.top > b.top - 9 && at.y + f.top < b.bottom + 9)) continue;
-    const d = Math.hypot(at.x - W / 2, at.y - H / 2) - (p.id === skyPick ? 40 : 0);
-    if (!best || d < best.d) best = { p, d };
-  }
-  skyPick = best && best.d < Math.max(W, H) * 0.45 ? best.p.id : null;
-  return skyPick != null ? best.p : null;
+  return players
+    .map((p) => {
+      const at = project(cam, { x: p.x, y: p.y + 1, z: p.z }, W, H);
+      if (!at) return null;
+      const [x, y] = [at.x + area.left, at.y + area.top];
+      if (covered.some((b) => x > b.left - 9 && x < b.right + 9 && y > b.top - 9 && y < b.bottom + 9)) return null;
+      return { p, d: Math.hypot(at.x - W / 2, at.y - H / 2) - (pips.has(p.id) ? 50 : 0) };
+    })
+    .filter((q) => q && q.d < Math.max(W, H) * 0.45)
+    .sort((a, b) => a.d - b.d)
+    .slice(0, n)
+    .map((q) => q.p);
 }
 
-/// The part of the view with no box over it, from −1 to 1 across and down;
-/// where there is room, less what the small view takes over the player.
+/// How many small views at once: as the screen has room for, and one when the
+/// page cannot keep up (each is another picture to draw).
+/// (`always`: whatever it costs, for ?debug.)
+const pipBudget = { ms: 16, few: false, always: false };
+function pipCount(dt) {
+  pipBudget.ms += (Math.min(0.2, dt) * 1000 - pipBudget.ms) * 0.02;
+  if (pipBudget.ms > 34) pipBudget.few = true;
+  else if (pipBudget.ms < 24) pipBudget.few = false;
+  if (pipBudget.few && !pipBudget.always) return 1;
+  if (!game.sky) return 2;
+  const { innerWidth: W, innerHeight: H } = window;
+  return Math.min(W, H) < 500 ? 2 : Math.min(W, H) < 900 ? 3 : 4;
+}
+
+/// Where in the view there is nothing over a player, from −1 to 1 across and
+/// down: for the one the automatic camera shows (less what the small view
+/// takes over them), and for whom they are up against, who is farther off and
+/// so higher up: over the notices and the keys.
 function freeView() {
-  const f = frameInsets();
-  const area = { left: f.left, right: window.innerWidth, top: f.top, bottom: window.innerHeight - f.bottom };
-  const r = freeArea(area, hudBoxes());
+  const area = viewArea();
+  const wide = area.right - area.left;
   const tall = area.bottom - area.top;
-  const over = windowSize(area.right - area.left, tall).h + 16;
-  if (settings.get('autopip') && r.bottom - r.top - over > tall * 0.32) r.top += over;
-  const x = (v) => ((v - area.left) / (area.right - area.left)) * 2 - 1;
-  const y = (v) => ((v - area.top) / (area.bottom - area.top)) * 2 - 1;
-  return { left: x(r.left), right: x(r.right), top: y(r.top), bottom: y(r.bottom) };
+  const near = freeArea(area, hudBoxes());
+  const middle = area.top + tall / 2;
+  const far = freeArea(area, hudBoxes().filter((b) => b.top < middle - tall * 0.05));
+  far.bottom = Math.min(far.bottom, noticesAt ? Math.max(noticesAt.top, middle) : far.bottom);
+  // (On an upright screen it has no room beside them.)
+  const over = wide < tall ? windowSize(wide, tall).h + 16 : 0;
+  if (settings.get('autopip') && near.bottom - near.top - over > tall * 0.32) near.top += over;
+  return [near, far].map((r) => ({
+    left: ((r.left - area.left) / wide) * 2 - 1,
+    right: ((r.right - area.left) / wide) * 2 - 1,
+    top: ((r.top - area.top) / tall) * 2 - 1,
+    bottom: ((r.bottom - area.top) / tall) * 2 - 1,
+  }));
 }
 
-/// The window for player `p` this frame (their position as drawn), or null:
-/// { rect: where on the page, at: the player there, line, ring }. `away`: the
-/// camera is still on its way to them.
-function pipFor(p, cam, dt, away) {
-  if (!p || !settings.get('autopip') || vim.mode === 'map') {
-    callout.clear();
-    return null;
-  }
+/// The view on the page (px).
+function viewArea() {
   const f = frameInsets();
-  const area = { left: f.left, right: window.innerWidth, top: f.top, bottom: window.innerHeight - f.bottom };
-  const on = project(cam, { x: p.x, y: p.y + 1.1, z: p.z }, area.right - area.left, area.bottom - area.top);
-  const at = on && { x: on.x + area.left, y: on.y + area.top, scale: on.scale };
-  const rect = callout.update(dt, { at: away ? null : at, area, boxes: hudBoxes() });
-  if (!rect) return null;
-  const inside = at && at.x > area.left && at.x < area.right && at.y > area.top && at.y < area.bottom;
-  // Around someone small a ring, else from their shoulder.
-  const ring = on && on.scale < 14 ? 9 : 0;
-  const line = inside && !away ? wire(at, rect, ring || Math.min(40, on.scale * 0.34)) : null;
-  return { rect, at, line, ring: line ? ring : 0 };
+  return { left: f.left, right: window.innerWidth, top: f.top, bottom: window.innerHeight - f.bottom };
 }
 
-let pipKey = '';
-function showPip(pip, name = '') {
-  const { rect } = pip || {};
-  if (!pip) pipId = null;
-  if (rect) setText($('pip-name'), name);
-  const key = pip ? JSON.stringify([rect, pip.line, pip.ring]) : '';
-  if (key === pipKey) return;
-  pipKey = key;
-  show('pip', !!pip);
-  show('wire', !!pip && !!pip.line);
-  if (!pip) return;
-  const el = $('pip');
-  el.style.left = `${rect.x}px`;
-  el.style.top = `${rect.y}px`;
-  el.style.width = `${rect.w}px`;
-  el.style.height = `${rect.h}px`;
-  if (!pip.line) return;
-  const { x1, y1, x2, y2 } = pip.line;
-  for (const l of $('wire').querySelectorAll('path')) l.setAttribute('d', `M${x1.toFixed(1)} ${y1.toFixed(1)}L${x2} ${y2}`);
-  for (const c of $('wire').querySelectorAll('circle')) {
-    c.setAttribute('cx', (pip.ring ? pip.at.x : x1).toFixed(1));
-    c.setAttribute('cy', (pip.ring ? pip.at.y : y1).toFixed(1));
-    c.setAttribute('r', pip.ring || 3);
-    c.classList.toggle('ring', !!pip.ring);
+/// The windows for `players` (the first is the one that counts most) this
+/// frame. `away`: the camera is still on its way to them. Returns those shown:
+/// [{ p, rect }].
+function placePips(players, cam, dt, away) {
+  const wanted = settings.get('autopip') && vim.mode !== 'map' ? players : [];
+  const area = viewArea();
+  const spots = wanted.map((p) => {
+    const on = project(cam, { x: p.x, y: p.y + 1.1, z: p.z }, area.right - area.left, area.bottom - area.top);
+    const at = on && { x: on.x + area.left, y: on.y + area.top, scale: on.scale };
+    return { p, at: at && at.x > area.left && at.x < area.right && at.y > area.top && at.y < area.bottom ? at : null };
+  });
+  const taken = [];
+  const shown = [];
+  for (const { p, at } of spots) {
+    if (!at && !away) continue;
+    let pip = pips.get(p.id);
+    if (!pip) pips.set(p.id, (pip = makePip()));
+    // Nobody's body is covered: not theirs, nor another's who is shown.
+    const others = spots.filter((q) => q.p !== p && q.at).map((q) => bodyBox(q.at));
+    const rect = pip.callout.update(dt, { at: away ? null : at, area, boxes: [...hudBoxes(), ...taken], bodies: others, small: shown.length > 0 });
+    if (!rect) continue;
+    taken.push({ left: rect.x, right: rect.x + rect.w, top: rect.y, bottom: rect.y + rect.h });
+    // Around someone small a ring, else from their shoulder.
+    const ring = at && at.scale < 14 ? 9 : 0;
+    drawPip(pip, nameOf(p.id), rect, away ? null : at, ring);
+    shown.push({ p, rect });
+  }
+  for (const [id, pip] of pips) {
+    if (shown.some((q) => q.p.id === id)) continue;
+    pip.el.remove();
+    pip.wire.remove();
+    pips.delete(id);
+  }
+  return shown;
+}
+
+function makePip() {
+  const el = document.createElement('div');
+  el.className = 'pip';
+  el.innerHTML = '<span class="pip-name"></span><b class="pip-mark mark"></b>';
+  $('hud').insertBefore(el, $('netstat'));
+  const wire = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+  wire.innerHTML = '<path class="edge"/><circle class="edge"/><path/><circle/>';
+  $('wire').append(wire);
+  return { callout: new Callout(), el, wire, marks: new Map(), key: '' };
+}
+
+/// The frame of a small view, and its line from the player at `at` (null:
+/// not in sight), with a ring around them or from their shoulder.
+function drawPip(pip, name, rect, at, ring) {
+  const { el, wire: g } = pip;
+  setText(el.firstChild, name);
+  const line = at && wire(at, rect, ring || Math.min(40, at.scale * 0.34));
+  const key = JSON.stringify([rect, line]);
+  if (key === pip.key) return;
+  pip.key = key;
+  for (const [k, v] of Object.entries({ left: rect.x, top: rect.y, width: rect.w, height: rect.h })) el.style[k] = `${v}px`;
+  g.style.display = line ? '' : 'none';
+  if (!line) return;
+  const d = `M${line.map((q) => q.map((v) => v.toFixed(1)).join(' ')).join('L')}`;
+  for (const l of g.querySelectorAll('path')) l.setAttribute('d', d);
+  const [x, y] = ring ? [at.x, at.y] : line[0];
+  for (const c of g.querySelectorAll('circle')) {
+    c.setAttribute('cx', x.toFixed(1));
+    c.setAttribute('cy', y.toFixed(1));
+    c.setAttribute('r', ring || 3);
+    c.classList.toggle('ring', !!ring);
   }
 }
 
-/// A mark in the small view: 'hit', 'head', 'kill' or 'hurt'.
-const pipMarks = new Map();
-function pipMark(kind) {
-  const el = $('pip');
+/// A mark in the small view of player `id`, if there is one: 'hit', 'head',
+/// 'kill' or 'hurt'.
+function pipMark(id, kind) {
+  const pip = pips.get(id);
+  if (!pip) return;
+  const { el, marks } = pip;
   const group = kind === 'hurt' ? 'hurt' : 'hit';
   // (The mark of a kill stays its time, as in hitMark.)
   if (group === 'hit' && kind !== 'kill' && el.dataset.mark === 'kill' && el.classList.contains('hit')) return;
-  clearTimeout(pipMarks.get(group));
+  clearTimeout(marks.get(group));
   if (group === 'hit') el.dataset.mark = kind;
   el.classList.add(group);
-  pipMarks.set(group, setTimeout(() => el.classList.remove(group), MARK_MS[kind]));
+  marks.set(group, setTimeout(() => el.classList.remove(group), MARK_MS[kind]));
 }
 
 function stopWatching() {
   show('followcard', false);
-  showPip(null);
+  placePips([], null, 0, false);
   game.auto = false;
   game.watching = false;
   game.follow = null;
@@ -4501,7 +4557,7 @@ function watchFrame(now, dt) {
   let auto = null;
   if (game.auto) {
     const alive = [...view.values()].filter((p) => p.alive && p.id !== game.myId);
-    auto = director().update(now / 1000, dt, alive, renderer.camera.aspect, freeView());
+    auto = director().update(now / 1000, dt, alive, renderer.camera.aspect, ...freeView());
     if (auto) {
       game.free = null;
       game.sky = null;
@@ -4530,9 +4586,15 @@ function watchFrame(now, dt) {
   renderer.labelScale = game.sky ? Math.max(1, game.sky.h / 22) : 1;
   for (const [id, p] of view) {
     if (id === game.myId) continue;
-    // The automatic camera marks the one it follows (yellow ▼).
-    const mark = auto ? (p.alive && id === auto.subject ? 'spotted' : null) : game.sky ? (p.alive ? 'seen' : null) : markOf(id, p, now);
-    renderer.setPlayer(id, p, nameOf(id), mark);
+    // The automatic camera marks the one it follows (yellow ▼) and whom they
+    // are up against (red), the others in sight smaller. From above with the
+    // free camera or from the sky: everyone, whatever is in between.
+    const pair = auto && p.alive && (id === auto.subject ? 'spotted' : id === auto.rival ? 'seen' : null);
+    const mark = pair || (game.sky || (game.free && !auto) ? (p.alive && settings.get('markers') ? 'seen' : null) : markOf(id, p, now));
+    // (Near the automatic camera a name is no larger than from 12 m: whom
+    // they are up against is behind it.)
+    const near = auto ? Math.max(0.3, Math.min(1, Math.hypot(p.x - auto.cam.x, p.y + 2 - auto.cam.y, p.z - auto.cam.z) / 12)) : 1;
+    renderer.setPlayer(id, p, nameOf(id), mark, auto && !pair ? 0.5 : 1, near);
   }
   renderer.setTanks(interpolatedTanks(now), game.specs && game.specs.tank_hp, null, tankLabel);
   renderer.setRing(game.ring);
@@ -4552,24 +4614,23 @@ function watchFrame(now, dt) {
   let cam;
   let vm = { ads: 0, hide: true, bob: 0, kick: 0 };
   let scoped = false;
-  let inset = null;
-  // The small view: what the player shown from above sees, gun and all.
-  const second = (p, away) => {
-    const pip = pipFor(p, cam, dt, away);
-    pipId = pip ? p.id : null;
-    showPip(pip, p ? nameOf(p.id) : '');
-    if (!pip) return null;
-    const flash = performance.now() - (muzzleAt.get(p.id) || -1e9) < 50;
-    const inTank = p.tank != null;
-    const scope = p.ads && p.gun === 'sr';
-    // (The frame is placed on the page, the view in the canvas.)
-    const at = frameInsets();
-    return { cam: eyesOf(p), rect: { ...pip.rect, x: pip.rect.x - at.left, y: pip.rect.y - at.top }, hide: p.id, vm: { held: inTank ? null : p.gun, ads: p.ads ? 1 : 0, kick: flash ? 0.04 : 0, flash, hide: inTank || scope } };
-  };
+  let small = [];
+  // The small views: what those shown from above see, gun and all.
+  const insets = (players, away) =>
+    placePips(players, cam, dt, away).map(({ p, rect }) => {
+      const flash = performance.now() - (muzzleAt.get(p.id) || -1e9) < 50;
+      const inTank = p.tank != null;
+      const scope = p.ads && p.gun === 'sr';
+      // (The frame is placed on the page, the view in the canvas.)
+      const at = frameInsets();
+      return { cam: eyesOf(p), rect: { ...rect, x: rect.x - at.left, y: rect.y - at.top }, hide: p.id, vm: { held: inTank ? null : p.gun, ads: p.ads ? 1 : 0, kick: flash ? 0.04 : 0, flash, hide: inTank || scope } };
+    });
   if (auto) {
     cam = auto.cam;
     renderer.setHeld(null);
-    inset = second(target && target.alive ? target : null, auto.flying);
+    // The one it shows, and whom they are up against once the camera is there.
+    const other = !auto.flying && auto.rival != null && pipCount(dt) > 1 ? view.get(auto.rival) : null;
+    small = insets([target, other].filter((p) => p && p.alive), auto.flying);
   } else if (game.sky) {
     const k = game.sky;
     if (game.turnLeft) {
@@ -4597,8 +4658,7 @@ function watchFrame(now, dt) {
     const cy = Math.max(ground - k.h * Math.sin(k.pitch), game.world.height(cx, cz) + 2);
     cam = { x: cx, y: cy, z: cz, yaw: k.yaw, pitch: k.pitch, fov: settings.get('fov'), lift: cy - ground };
     renderer.setHeld(null);
-    const { clientWidth: W, clientHeight: H } = renderer.renderer.domElement;
-    inset = second(underMiddle([...view.values()].filter((p) => p.alive && p.id !== game.myId), cam, W, H), false);
+    small = insets(underMiddle([...view.values()].filter((p) => p.alive && p.id !== game.myId), cam, pipCount(dt)), false);
   } else if (game.free || !target) {
     const f = game.free;
     if (game.turnLeft) {
@@ -4631,10 +4691,7 @@ function watchFrame(now, dt) {
     // Their shots kick the gun as your own do (see 'shot').
     vm = { ads: target.ads ? 1 : 0, hide: scoped || inTank, bob: 0, kick: game.kick };
   }
-  if (!auto && !game.sky) {
-    showPip(null);
-    callout.clear();
-  }
+  if (!auto && !game.sky) placePips([], null, 0, false);
   show('scope', scoped);
   // In their hands as in yours: the gun's own sight while they aim.
   const aiming = !!target && target.ads;
@@ -4649,7 +4706,7 @@ function watchFrame(now, dt) {
   game.fov = cam.fov;
   game.kick = settings.get('bob') ? Math.max(0, game.kick - dt * 0.6) : 0;
   renderer.updateEffects(dt);
-  renderer.render(cam, vm, inset);
+  renderer.render(cam, vm, small);
   sound.listener(cam.x, cam.y, cam.z, cam.yaw, cam.pitch || 0);
   if (vim.mode === 'map') drawMap();
 }
@@ -4770,8 +4827,9 @@ function markOf(id, p, now) {
   if (!settings.get('markers') || !game.world) return null;
   const dx = p.x - game.pos.x;
   const dz = p.z - game.pos.z;
-  const dist = Math.hypot(dx, dz);
-  if (dist > 150 || Math.abs(bearing(dx, dz, game.yaw)) > (game.fov * DEG) * 0.75) return null;
+  // (Those watching see them however far off, and looking down too, where
+  // someone behind the camera may be in the picture.)
+  if (!game.watching && (Math.hypot(dx, dz) > 150 || Math.abs(bearing(dx, dz, game.yaw)) > (game.fov * DEG) * 0.75)) return null;
   // Line of sight, checked a few times a second per enemy.
   const c = game.seen.get(id);
   if (c && now - c.t < 150) return c.v ? 'seen' : null;
@@ -4967,7 +5025,7 @@ for (const [id, fn] of Object.entries(CLOSERS)) {
 }
 
 // ?debug: expose the state for automated browser tests (nothing else changes).
-if (new URLSearchParams(location.search).has('debug')) window.vimfps = { game, settings, profile, sourceText, importBundle, skins, bench, onMessage: (m) => onMessage(m), startPractice, addTextures, touch: () => touch.scene, sound };
+if (new URLSearchParams(location.search).has('debug')) window.vimfps = { game, settings, profile, sourceText, importBundle, skins, bench, onMessage: (m) => onMessage(m), startPractice, addTextures, touch: () => touch.scene, sound, pipBudget };
 
 /// Asks the host whose page this is what it is, and what it has set for
 /// everyone. On any other page (GitHub Pages, file://) there is none: only

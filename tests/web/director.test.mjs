@@ -250,6 +250,58 @@ test('and in the part of it that nothing lies over', () => {
   }
 });
 
+test('a fight: both of them are in the picture, upright too, with nothing over them', () => {
+  const screens = [
+    [0.6, { left: -1, right: 0.09, top: 0.02, bottom: 0.75 }, { left: -1, right: 1, top: -0.24, bottom: 0.11 }],
+    [16 / 9, { left: -1, right: 0.7, top: -0.68, bottom: 1 }, { left: -1, right: 1, top: -0.68, bottom: 0.33 }],
+  ];
+  for (const [aspect, free, beyond] of screens) {
+    for (const [x, z] of [[0, -18], [40, 10], [-55, 60]]) {
+      // (Someone nearer, who has no part in it.)
+      const all = [P(1, 0, 0), P(2, x, z), P(3, 6, 9)];
+      const d = new Director(world(), seq(0.99));
+      for (let t = 0; t < 7; t += 1 / 60) {
+        if (Math.round(t * 60) % 60 === 0) d.note('hit', 1, 2);
+        d.heat.set(1, 12);
+        const r = d.update(t, 1 / 60, all, aspect, free, beyond);
+        if (t < 5) continue;
+        assert.deepEqual([r.subject, r.rival], [1, 2]);
+        const H = 700;
+        const W = H * aspect;
+        const on = (p, y) => {
+          const at = project(r.cam, { x: p.x, y, z: p.z }, W, H);
+          return [(at.x / W) * 2 - 1, (at.y / H) * 2 - 1];
+        };
+        const [u, v] = on(all[0], 1.2);
+        assert.ok(u > free.left && u < free.right && v > free.top && v < free.bottom, `${aspect} ${r.shot}: the subject at ${u.toFixed(2)}, ${v.toFixed(2)}`);
+        const [a, b] = on(all[1], 1.2);
+        assert.ok(a > beyond.left && a < beyond.right && b > beyond.top - 0.03 && b < beyond.bottom + 0.03, `${aspect} ${r.shot} ${x},${z}: the enemy at ${a.toFixed(2)}, ${b.toFixed(2)}`);
+      }
+    }
+  }
+});
+
+test('it stays with one enemy for a while, and turns no faster than one can follow', () => {
+  const d = new Director(world(), seq(0.99));
+  const all = [P(1, 0, 0), P(2, 30, 0), P(3, -30, 0)];
+  let changes = 0;
+  let last = null;
+  let turn = 0;
+  let yaw = null;
+  for (let t = 0; t < 12; t += 1 / 60) {
+    // Hit by the one and the other in turn, several times a second.
+    if (Math.round(t * 60) % 10 === 0) d.note('hit', Math.round(t * 6) % 2 ? 2 : 3, 1);
+    d.heat.set(1, 12);
+    const r = d.update(t, 1 / 60, all);
+    if (r.rival !== last) changes++;
+    last = r.rival;
+    if (yaw !== null) turn = Math.max(turn, Math.abs(Math.atan2(Math.sin(r.cam.yaw - yaw), Math.cos(r.cam.yaw - yaw))) * 60);
+    yaw = r.cam.yaw;
+  }
+  assert.ok(changes <= 6, `${changes} changes in 12 s`);
+  assert.ok(turn < 4.1, `${turn} radians/s`);
+});
+
 test('the way to the next one goes over the houses and trees between', () => {
   const w = world([box('wall', -20, 20, 0, 14, -8, 8)], [[-30, 0, 3, 9]]);
   const d = new Director(w, seq(0.5));

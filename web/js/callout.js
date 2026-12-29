@@ -1,6 +1,6 @@
 // The small second view while watching from above (the automatic camera, the
-// sky): a line goes up and aside from the player to a window with what they
-// see. Here: where a point of the world is on the screen, and where the
+// sky): a line goes aslant and then level from the player to a window beside
+// them with what they see. Here: where a point of the world is on the screen, and where the
 // window goes. Pure: numbers in, numbers out.
 
 import { lensScale, lensStrength } from './lens.js';
@@ -24,19 +24,23 @@ export function project(cam, p, W, H) {
   return { x: W / 2 + right * k, y: H / 2 - up * k, scale: H / 2 / lensScale(cam.fov) / Math.max(0.1, Math.hypot(off, ahead)) };
 }
 
-/// The size of the window in a view of W × H px: 16 : 9.
-export function windowSize(W, H) {
-  const w = Math.round(clamp(Math.min(W * 0.36, 130 + W * 0.16, (H * 0.27 * 16) / 9), 130, 400));
-  return { w, h: Math.round((w * 9) / 16) };
+/// The size of the window in a view of W × H px: 16 : 9. `small`: of the ones
+/// beside the first.
+export function windowSize(W, H, small = false) {
+  const w = (small ? 0.8 : 1) * Math.round(clamp(Math.min(W * 0.36, 130 + W * 0.16, (H * 0.23 * 16) / 9), 124, 400));
+  return { w: Math.round(w), h: Math.round((w * 9) / 16) };
 }
 
 const MARGIN = 10;
+/// How long the level part of the line is at least (px).
+const LEVEL = 14;
 const meet = (a, b, gap) => a.left < b.right + gap && a.right > b.left - gap && a.top < b.bottom + gap && a.bottom > b.top - gap;
 
-/// Where a window of w × h goes: up and aside from `at` ({ x, y, scale: px a
+/// Where a window of w × h goes: beside `at`, a little up ({ x, y, scale: px a
 /// metre there }), inside `area` and clear of `boxes` ({left, right, top,
-/// bottom} each). `side`: 1 right, -1 left, where it has been. { x, y, side },
-/// or null when there is no room.
+/// bottom} each) and of `bodies` (others'). The line keeps off them too, if
+/// it can; `clean`: rather no window. `side`: 1 right, -1 left, where it has
+/// been. { x, y, side }, or null when there is no room.
 export function place(o) {
   // Beside the player and the name over them (2 m wide); on a small screen
   // over an end of that.
@@ -44,31 +48,66 @@ export function place(o) {
 }
 
 /// The player on the screen, `half` metres to each side, their name included.
-function bodyOf(at, half) {
+export function bodyBox(at, half = 0.45) {
   const m = at.scale || 0;
   return { left: at.x - Math.max(30, half * m), right: at.x + Math.max(30, half * m), top: at.y - Math.max(40, 1.9 * m), bottom: at.y + Math.max(40, 1.2 * m) };
 }
 
-function fit({ at, area, boxes, w, h, side = 1 }, half) {
+/// Whether the line through `points` passes over `box`.
+function crosses(points, box) {
+  for (let i = 1; i < points.length; i++) {
+    const [[ax, ay], [bx, by]] = [points[i - 1], points[i]];
+    // From where to where along it (0 to 1) it is within both sides.
+    let [from, to] = [0, 1];
+    for (const [a, d, lo, hi] of [
+      [ax, bx - ax, box.left, box.right],
+      [ay, by - ay, box.top, box.bottom],
+    ]) {
+      if (Math.abs(d) < 1e-6) {
+        if (a <= lo || a >= hi) to = -1;
+      } else {
+        from = Math.max(from, Math.min((lo - a) / d, (hi - a) / d));
+        to = Math.min(to, Math.max((lo - a) / d, (hi - a) / d));
+      }
+    }
+    if (from < to) return true;
+  }
+  return false;
+}
+
+/// Where a window may go around the player, the best first: [across, up,
+/// what it gives away], in steps of STEP px.
+const STEP = 22;
+const PLACES = [];
+for (let i = -1; i <= 11; i++) for (let j = -10; j <= 13; j++) PLACES.push([i, j, STEP * (Math.abs(i) + Math.abs(j))]);
+PLACES.sort((a, b) => a[2] - b[2]);
+/// The line over something else, and going over to the other side.
+const CROSSED = 150;
+const OVER = 60;
+
+function fit({ at, area, boxes, bodies = [], clean = false, w, h, side = 1 }, half) {
   const reach = Math.min(area.right - area.left, area.bottom - area.top);
-  const body = bodyOf(at, half);
-  const run = Math.max(clamp(reach * 0.13, 36, 130), at.x - body.left + 12);
-  const rise = clamp(reach * 0.16, 30, 130);
+  const body = bodyBox(at, half);
+  const run = Math.max(clamp(reach * 0.13, 40, 130), at.x - body.left + 12);
+  // (Its lower edge over their chest: at the height of the head and the name.)
+  const rise = clamp(reach * 0.05, 6, 40) - h * 0.2;
   let best = null;
   for (const s of [side, -side]) {
-    for (let i = 0; i <= 12; i++) {
-      for (let j = -13; j <= 10; j++) {
-        const out = run + (i - 1) * 22;
-        const up = rise + j * 22;
-        const cost = Math.abs(out - run) + Math.abs(up - rise) * (up < rise ? 1.4 : 1) + (s === side ? 0 : 60);
+    for (const [i, j, away] of PLACES) {
+      let cost = away + (s === side ? 0 : OVER);
+      if (best && cost >= best.cost) break;
+      const x = s > 0 ? at.x + run + i * STEP : at.x - run - i * STEP - w;
+      const y = at.y - rise - j * STEP - h;
+      const box = { left: x, right: x + w, top: y, bottom: y + h };
+      if (x < area.left + MARGIN || x + w > area.right - MARGIN || y < area.top + MARGIN || y + h > area.bottom - MARGIN) continue;
+      if (meet(box, body, 0) || boxes.some((b) => meet(box, b, 5)) || bodies.some((b) => meet(box, b, 2))) continue;
+      const line = wire(at, { x, y, w, h }, 10);
+      if (!line || [...boxes, ...bodies].some((b) => crosses(line, b))) {
+        if (clean) continue;
+        cost += CROSSED;
         if (best && cost >= best.cost) continue;
-        const x = s > 0 ? at.x + out : at.x - out - w;
-        const y = at.y - up - h;
-        const box = { left: x, right: x + w, top: y, bottom: y + h };
-        if (x < area.left + MARGIN || x + w > area.right - MARGIN || y < area.top + MARGIN || y + h > area.bottom - MARGIN) continue;
-        if (meet(box, body, 0) || boxes.some((b) => meet(box, b, 8))) continue;
-        best = { x, y, side: s, cost };
       }
+      best = { x, y, side: s, cost };
     }
   }
   return best && { x: best.x, y: best.y, side: best.side };
@@ -103,35 +142,45 @@ export class Callout {
     this.pos = null; // where it is
     this.goal = null; // where it goes
     this.side = 1;
-    this.gone = 0; // how long there has been no room (s)
+    this.room = false; // whether there is any
+    this.gone = 0; // how long there has been none (s)
+    this.looked = 0; // how long ago it looked for a place (s)
   }
 
   /// at: the player on the screen ({x, y, scale}), or null while they are not
-  /// (on the way to the next one). Returns { x, y, w, h, side }, or null.
-  update(dt, { at, area, boxes }) {
-    const { w, h } = windowSize(area.right - area.left, area.bottom - area.top);
+  /// (on the way to the next one). bodies: as in place. small: one beside
+  /// the first. Returns { x, y, w, h, side }, or null.
+  update(dt, { at, area, boxes, bodies = [], small = false }) {
+    const { w, h } = windowSize(area.right - area.left, area.bottom - area.top, small);
     const middle = { x: (area.left + area.right) / 2, y: (area.top + area.bottom) / 2 };
     const inside = at && at.x > area.left && at.x < area.right && at.y > area.top && at.y < area.bottom;
-    const now = place({ at: inside ? at : middle, area, boxes, w, h, side: this.side });
-    this.gone = now ? 0 : this.gone + dt;
-    if (!now) {
-      if (this.gone > 0.4) this.pos = null;
-      return this.pos && { ...this.round(), w, h, side: this.side };
-    }
     const rect = (p) => ({ left: p.x, right: p.x + w, top: p.y, bottom: p.y + h });
     // (The body counts as a box: it is never covered.)
-    const all = inside ? [...boxes, bodyOf(at, 0.45)] : boxes;
+    const all = [...boxes, ...bodies, ...(inside ? [bodyBox(at)] : [])];
     const here = this.goal && rect(this.goal);
     const fits = here && !all.some((b) => meet(here, b, 4)) && here.right <= area.right - 4 && here.left >= area.left + 4;
-    if (!fits || Math.hypot(now.x - this.goal.x, now.y - this.goal.y) > Math.max(30, w * 0.22)) {
-      // To their other side it does not slide over them: it is there at once.
-      if (now.side !== this.side) this.pos = null;
-      this.goal = { x: now.x, y: now.y };
-      this.side = now.side;
+    // Whether there is a better place: a few times a second.
+    this.looked += dt;
+    if (!fits || !this.pos || this.looked > 0.12) {
+      this.looked = 0;
+      const now = place({ at: inside ? at : middle, area, boxes, bodies, clean: small, w, h, side: this.side });
+      this.room = !!now;
+      if (now && (!fits || Math.hypot(now.x - this.goal.x, now.y - this.goal.y) > Math.max(30, w * 0.22))) {
+        // To their other side it does not slide over them: it is there at once.
+        if (now.side !== this.side) this.pos = null;
+        this.goal = { x: now.x, y: now.y };
+        this.side = now.side;
+      }
+    }
+    this.gone = this.room ? 0 : this.gone + dt;
+    if (!this.room) {
+      if (this.gone > 0.4 || (this.pos && all.some((b) => meet(rect(this.pos), b, 0)))) this.pos = null;
+      return this.pos && { ...this.round(), w, h, side: this.side };
     }
     if (!this.pos) this.pos = { ...this.goal };
-    // (Quickly when something has come up where it is.)
-    const k = 1 - Math.exp(-dt * (all.some((b) => meet(rect(this.pos), b, 0)) ? 18 : 6));
+    // Over something that has come up where it is: away at once.
+    if (all.some((b) => meet(rect(this.pos), b, 0))) this.pos = { ...this.goal };
+    const k = 1 - Math.exp(-dt * 6);
     this.pos.x += (this.goal.x - this.pos.x) * k;
     this.pos.y += (this.goal.y - this.pos.y) * k;
     return { ...this.round(), w, h, side: this.side };
@@ -142,11 +191,24 @@ export class Callout {
   }
 }
 
-/// The line: from the player to the nearest corner of the window.
+/// The line from the player to the window: aslant, then level into its side.
+/// It begins `start` px from the middle of the player ({ x, y }). Three points
+/// [[x, y] …], or null when there is no room for one.
 export function wire(at, win, start) {
-  const corner = { x: at.x < win.x + win.w / 2 ? win.x : win.x + win.w, y: at.y > win.y + win.h / 2 ? win.y + win.h : win.y };
-  const d = Math.hypot(corner.x - at.x, corner.y - at.y);
-  if (d < start + 6) return null;
-  const k = start / d;
-  return { x1: at.x + (corner.x - at.x) * k, y1: at.y + (corner.y - at.y) * k, x2: corner.x, y2: corner.y };
+  const s = win.x + win.w / 2 > at.x ? 1 : -1;
+  const side = s > 0 ? win.x : win.x + win.w;
+  const room = (side - at.x) * s - start;
+  if (room < LEVEL) return null;
+  // Into the middle of its side, or as near to that as a slant of 45° gets.
+  const inset = Math.min(14, win.h / 4);
+  const middle = win.y + win.h / 2;
+  const steep = clamp(middle, at.y - room + LEVEL, at.y + room - LEVEL);
+  const y = clamp(steep, win.y + inset, win.y + win.h - inset);
+  const slant = Math.min(Math.abs(at.y - y), room - LEVEL);
+  const x = at.x + s * start;
+  return [
+    [x, at.y],
+    [x + s * slant, y],
+    [side, y],
+  ];
 }
