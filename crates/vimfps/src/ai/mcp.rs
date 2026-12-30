@@ -373,8 +373,8 @@ pub struct Door {
     pub hub: Arc<Hub>,
     /// The addresses people join at: pages from there may call, too.
     pub join: crate::server::Join,
-    /// `--tunnel`: who calls is in a header.
-    pub tunnel: bool,
+    /// Behind cloudflared: who calls is in a header.
+    pub tunnel: Arc<std::sync::atomic::AtomicBool>,
 }
 
 struct Here {
@@ -415,9 +415,7 @@ fn known_origin(origin: &str, join: &crate::server::Join) -> bool {
         return false;
     };
     matches!(host, "localhost" | "127.0.0.1" | "::1")
-        || join
-            .get()
-            .is_some_and(|(urls, _)| urls.iter().any(|j| host_of(&j.url) == Some(host)))
+        || join.now().0.iter().any(|j| host_of(&j.url) == Some(host))
 }
 
 /// Err: turn it away. Ok: the headers that let a page of ours read the
@@ -495,10 +493,14 @@ pub async fn post(
     let here = Here {
         hub: door.hub.clone(),
         caller: Caller {
-            who: Visitor::new(peer.ip(), &headers, door.tunnel),
+            who: Visitor::new(
+                peer.ip(),
+                &headers,
+                door.tunnel.load(std::sync::atomic::Ordering::Relaxed),
+            ),
             password: query.get("pw").filter(|p| !p.is_empty()).cloned(),
         },
-        base: base(&headers),
+        base: base(&headers, &door.join),
     };
     answer(handle(&msg, Some(&head), &here).await, extra)
 }
@@ -512,8 +514,24 @@ pub async fn options(State(door): State<Door>, headers: HeaderMap) -> Response {
 }
 
 /// The address of this host, as whoever sent these headers wrote it.
-fn base(headers: &HeaderMap) -> String {
+fn base(headers: &HeaderMap, join: &crate::server::Join) -> String {
+    use vimfps_core::protocol::Reach;
     let get = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    // From the internet: at the address people join at there. (What passes
+    // it on may call this host by the name it has here.)
+    let (urls, _) = join.now();
+    if let Some(out) = urls.iter().find(|j| j.reach == Reach::Internet) {
+        let named = |h: &str| host_of(&format!("x://{h}")).map(str::to_string);
+        let asked = get("host").and_then(named);
+        let here = matches!(asked.as_deref(), Some("localhost" | "127.0.0.1" | "::1"));
+        let passed = ["x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"];
+        if asked.as_deref() == host_of(&out.url)
+            || (here && passed.iter().any(|h| headers.contains_key(*h)))
+        {
+            let url = out.url.split('#').next().unwrap_or(&out.url);
+            return url.trim_end_matches('/').to_string();
+        }
+    }
     let host = get("host")
         .filter(|h| {
             h.chars()
@@ -548,7 +566,7 @@ pub async fn clip(State(door): State<Door>, Path(name): Path<String>) -> Respons
 
 /// Somebody (or some AI) opened the address to see what it is. An MCP client
 /// asking for a stream of events is told there is none.
-pub async fn get(headers: HeaderMap) -> Response {
+pub async fn get(State(door): State<Door>, headers: HeaderMap) -> Response {
     let stream = headers
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
@@ -556,7 +574,7 @@ pub async fn get(headers: HeaderMap) -> Response {
     if stream {
         return no_method().await;
     }
-    let here = base(&headers);
+    let here = base(&headers, &door.join);
     (
         [
             (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
@@ -835,7 +853,7 @@ mod tests {
             for (k, v) in list {
                 h.insert(*k, HeaderValue::from_static(v));
             }
-            base(&h)
+            base(&h, &crate::server::Join::default())
         };
         assert_eq!(
             at(&[("host", "192.168.0.5:7777")]),
@@ -853,17 +871,47 @@ mod tests {
     }
 
     #[test]
+    fn files_are_where_people_join() {
+        let join = crate::server::Join::default();
+        join.internet(Some("https://trout-7777.app.github.dev/#pw=x".into()));
+        let at = |all: &[(&'static str, &'static str)]| {
+            let mut h = HeaderMap::new();
+            for (k, v) in all {
+                h.insert(*k, HeaderValue::from_static(v));
+            }
+            base(&h, &join)
+        };
+        let out = "https://trout-7777.app.github.dev";
+        // The forwarded port may keep the name it was asked by, or not.
+        assert_eq!(at(&[("host", "trout-7777.app.github.dev")]), out);
+        for passed in [
+            ("x-forwarded-for", "203.0.113.9"),
+            ("x-forwarded-host", "trout-7777.app.github.dev"),
+            ("x-forwarded-proto", "https"),
+        ] {
+            assert_eq!(at(&[("host", "localhost:7777"), passed]), out);
+        }
+        // From this machine, and from the same network.
+        assert_eq!(at(&[("host", "localhost:7777")]), "http://localhost:7777");
+        let lan = ("host", "192.168.0.5:7777");
+        assert_eq!(at(&[lan]), "http://192.168.0.5:7777");
+        // It is gone.
+        join.internet(None);
+        let passed = ("x-forwarded-for", "203.0.113.9");
+        assert_eq!(
+            at(&[("host", "localhost:7777"), passed]),
+            "http://localhost:7777"
+        );
+    }
+
+    #[test]
     fn origins() {
         let join = crate::server::Join::default();
         assert!(known_origin("http://localhost:6274", &join));
         assert!(known_origin("http://[::1]:3000", &join));
         assert!(!known_origin("https://a.trycloudflare.com", &join));
-        let url = vimfps_core::protocol::JoinUrl {
-            reach: vimfps_core::protocol::Reach::Internet,
-            url: "https://a.trycloudflare.com/#pw=x".into(),
-            qr: Vec::new(),
-        };
-        let _ = join.set((vec![url], None));
+        let url = "https://a.trycloudflare.com/#pw=x".to_string();
+        join.internet(Some(url));
         assert!(known_origin("https://a.trycloudflare.com", &join));
         for bad in [
             "null",
