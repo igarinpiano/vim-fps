@@ -84,7 +84,9 @@ enum Seen {
 }
 
 impl Ask {
-    /// Whether the name servers know `host`. None: none of them can be asked.
+    /// Whether a name server knows `host`. (Each of them may remember for a
+    /// minute that it did not: one that does will do.) None: none of them can
+    /// be asked.
     fn named(&self, host: &str) -> Option<bool> {
         let ask = |dns: &String| {
             let v = crate::update::agent(10)
@@ -98,7 +100,14 @@ impl Ask {
             let found = v["Answer"].as_array().is_some_and(|a| !a.is_empty());
             Some(v["Status"].as_i64()? == 0 && found)
         };
-        self.dns.iter().find_map(ask)
+        let mut said = None;
+        for dns in &self.dns {
+            said = said.max(ask(dns));
+            if said == Some(true) {
+                break;
+            }
+        }
+        said
     }
 
     fn look(&self, url: &str) -> Seen {
@@ -142,6 +151,9 @@ async fn opened(ask: Ask, url: String, look: Duration, say: impl Fn(Duration)) -
     let start = Instant::now();
     let mut said = start;
     let mut odd: Option<Instant> = None;
+    // (Not at once: a name server asked too soon remembers that there is
+    // nothing.)
+    tokio::time::sleep(look / 2).await;
     loop {
         let (a, u) = (ask.clone(), url.clone());
         let seen = tokio::task::spawn_blocking(move || a.look(&u)).await;
@@ -409,8 +421,22 @@ mod tests {
             dns: vec![gone.clone(), format!("http://{at}/dns")],
         };
         assert_eq!(ask.named("127.0.0.1"), Some(true));
-        let ask = Ask { dns: vec![gone] };
+        let ask = Ask {
+            dns: vec![gone.clone()],
+        };
         assert_eq!(ask.named("127.0.0.1"), None);
+        // One still remembers that there was no such name; and none does.
+        let (old, _) = server(vec![NO_NAME]);
+        let (at, _) = server(vec![NAME]);
+        let old = format!("http://{old}/dns");
+        let both = Ask {
+            dns: vec![old.clone(), format!("http://{at}/dns")],
+        };
+        assert_eq!(both.named("127.0.0.1"), Some(true));
+        let only = Ask {
+            dns: vec![gone, old],
+        };
+        assert_eq!(only.named("127.0.0.1"), Some(false));
         assert_eq!(ask.look("http://127.0.0.1:1"), Seen::Unknown);
         // Somebody else's page is not ours.
         let (at, _) = server(vec![("/server-info.json", 200, "{}")]);
