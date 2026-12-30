@@ -20,11 +20,11 @@ async function begin(data = bytes) {
   return { p, said, last: (t) => said.filter((m) => m.t === t).at(-1) };
 }
 
-/// Lets it play so many frames of a 60th of a second.
+/// Lets it play so many frames of a 60th of a second. (While a block is being
+/// unpacked it stands: such a frame does not count, however busy the machine.)
 async function run(p, frames) {
-  for (let i = 0; i < frames && p.playing; i++) {
-    p.advance(1 / 60);
-    // (Unpacking goes on in between.)
+  for (let i = 0; i < frames && p.playing; ) {
+    if (p.advance(1 / 60) > 0) i++;
     await new Promise((go) => setImmediate(go));
   }
 }
