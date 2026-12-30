@@ -307,16 +307,28 @@ pub type Status = Arc<std::sync::RwLock<Arc<str>>>;
 /// the one that gets farthest first, and what to add to the admin page's own
 /// (see `AdminWelcome`). The one on the internet comes later, or goes.
 #[derive(Clone, Default)]
-pub struct Join(Arc<std::sync::RwLock<(Vec<JoinUrl>, Option<String>)>>);
+pub struct Join {
+    all: Arc<std::sync::RwLock<(Vec<JoinUrl>, Option<String>)>>,
+    /// Where this port is found from outside even if nobody asked for that
+    /// (a codespace forwards it by itself).
+    pub relay: Option<String>,
+}
 
 impl Join {
+    pub fn relayed(relay: Option<String>) -> Join {
+        Join {
+            relay,
+            ..Join::default()
+        }
+    }
+
     pub fn now(&self) -> (Vec<JoinUrl>, Option<String>) {
-        let v = self.0.read();
+        let v = self.all.read();
         v.unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     fn change(&self, how: impl FnOnce(&mut (Vec<JoinUrl>, Option<String>))) {
-        let v = self.0.write();
+        let v = self.all.write();
         how(&mut v.unwrap_or_else(std::sync::PoisonError::into_inner));
     }
 
@@ -524,7 +536,7 @@ async fn host(args: HostArgs) -> i32 {
         status: status.clone(),
     };
     let server_name = args.name.clone();
-    let join = Join::default();
+    let join = Join::relayed(space.as_ref().map(|s| s.url(args.port)));
     let replay = crate::replay::Switch::new(args.replay.as_deref());
     let ai = Arc::new(crate::ai::Terms::new(
         if args.no_ai { 0 } else { args.ai_skill },

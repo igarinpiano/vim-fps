@@ -517,30 +517,81 @@ pub async fn options(State(door): State<Door>, headers: HeaderMap) -> Response {
 fn base(headers: &HeaderMap, join: &crate::server::Join) -> String {
     use vimfps_core::protocol::Reach;
     let get = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-    // From the internet: at the address people join at there. (What passes
-    // it on may call this host by the name it has here.)
+    let plain = |h: &&str| {
+        h.chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(c))
+    };
+    let asked = get("host").filter(plain);
+    // What passes it on may call this host by the name it has here.
+    let relayed = passed_on(headers) && asked.is_some_and(is_here);
+    // From the internet: at the address people join at there.
     let (urls, _) = join.now();
-    if let Some(out) = urls.iter().find(|j| j.reach == Reach::Internet) {
-        let named = |h: &str| host_of(&format!("x://{h}")).map(str::to_string);
-        let asked = get("host").and_then(named);
-        let here = matches!(asked.as_deref(), Some("localhost" | "127.0.0.1" | "::1"));
-        let passed = ["x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"];
-        if asked.as_deref() == host_of(&out.url)
-            || (here && passed.iter().any(|h| headers.contains_key(*h)))
-        {
-            let url = out.url.split('#').next().unwrap_or(&out.url);
-            return url.trim_end_matches('/').to_string();
-        }
+    if let Some(out) = urls.iter().find(|j| j.reach == Reach::Internet)
+        && (relayed || asked.is_some_and(|h| host_of(&format!("x://{h}")) == host_of(&out.url)))
+    {
+        let url = out.url.split('#').next().unwrap_or(&out.url);
+        return url.trim_end_matches('/').to_string();
     }
-    let host = get("host")
-        .filter(|h| {
-            h.chars()
-                .all(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(c))
-        })
-        .unwrap_or("localhost:7777");
+    if relayed && let Some(url) = &join.relay {
+        return url.clone();
+    }
+    let known = get("x-forwarded-host").filter(|h| relayed && plain(h) && !is_here(h));
+    let host = known.or(asked).unwrap_or("localhost:7777");
     // (A tunnel says how it was reached.)
     let safe = host.ends_with(".trycloudflare.com") || get("x-forwarded-proto") == Some("https");
     format!("{}://{host}", if safe { "https" } else { "http" })
+}
+
+/// Whether a host's name, as in an address, is that of the very computer.
+fn is_here(host: &str) -> bool {
+    matches!(
+        host_of(&format!("x://{host}")),
+        Some("localhost" | "127.0.0.1" | "::1")
+    )
+}
+
+/// Whether somebody in between handed this on (a tunnel, a forwarded port).
+fn passed_on(headers: &HeaderMap) -> bool {
+    let marks = ["x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"];
+    marks.iter().any(|h| headers.contains_key(*h))
+}
+
+/// What the page says besides, and the address it gives, where the one it
+/// was opened at (`here`) is of no use elsewhere: English, Japanese.
+fn near_only(here: &str, headers: &HeaderMap, join: &crate::server::Join) -> [String; 3] {
+    let at = format!("{here}/mcp");
+    if !here.split("://").nth(1).is_some_and(is_here) {
+        return [at, String::new(), String::new()];
+    }
+    if passed_on(headers) {
+        // Who passed it on has not said by what name.
+        return [
+            "the address you opened this page at".into(),
+            String::new(),
+            "このページを開いた URL (アドレス欄のもの) を、そのまま渡してください。\n".into(),
+        ];
+    }
+    let (urls, _) = join.now();
+    let out = urls
+        .iter()
+        .find(|j| j.reach == vimfps_core::protocol::Reach::Internet);
+    let out = out.and_then(|j| crate::server::mcp_url(&j.url));
+    let (en, ja) = match out {
+        Some(url) => (format!("use {url}"), format!("{url} を渡してください")),
+        None => (
+            "start the host with --tunnel and use the address it prints".into(),
+            "vimfps host --tunnel で起動し、端末の「AI:」に出る URL を渡してください".into(),
+        ),
+    };
+    [
+        at,
+        format!(
+            "localhost is the computer this host runs on: only an AI on that computer can connect to it. From anywhere else {en}.\n\n"
+        ),
+        format!(
+            "localhost は「このコンピューター自身」という意味です。この URL でつなげるのは、ホストと同じコンピューターで動く AI (手元の Claude Code など) だけです。ほかのコンピューターやクラウドの AI (Muse など) には、{ja}。\n"
+        ),
+    ]
 }
 
 /// A picture taken for an AI, for people to open.
@@ -575,6 +626,7 @@ pub async fn get(State(door): State<Door>, headers: HeaderMap) -> Response {
         return no_method().await;
     }
     let here = base(&headers, &door.join);
+    let [at, en, ja] = near_only(&here, &headers, &door.join);
     (
         [
             (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
@@ -582,11 +634,17 @@ pub async fn get(State(door): State<Door>, headers: HeaderMap) -> Response {
         ],
         format!(
             "vim-fps {} - MCP server (Streamable HTTP)\n\n\
-This address is for an AI: connect an MCP client to {here}/mcp and it can play in the match on this host. No sign-in; a match with a password takes it as an argument of the join tool (or ?pw=... in the address).\n\n\
-Claude Code: claude mcp add --transport http vimfps {here}/mcp\n\
+This address is for an AI: connect an MCP client to {at} and it can play in the match on this host. No sign-in; a match with a password takes it as an argument of the join tool (or ?pw=... in the address).\n\n\
+Claude Code: claude mcp add --transport http vimfps {}\n\
 Others: give them the address and ask them to connect to it as a remote MCP server over Streamable HTTP. With the official SDK, a StreamableHTTPClientTransport with this address is all it takes. Then call join, and act again and again.\n\n\
-これは AI に渡すための URL です。AI (MCP クライアント) がここにつなぐと、このホストの試合に参加して遊べます。\n",
-            vimfps_core::VERSION
+{en}\
+これは AI に渡すための URL です。AI (MCP クライアント) がここにつなぐと、このホストの試合に参加して遊べます。\n{ja}",
+            vimfps_core::VERSION,
+            if at.starts_with("http") {
+                &at
+            } else {
+                "<address>"
+            },
         ),
     )
         .into_response()
@@ -902,6 +960,48 @@ mod tests {
             at(&[("host", "localhost:7777"), passed]),
             "http://localhost:7777"
         );
+    }
+
+    /// The port is forwarded without `--tunnel`: by a codespace, or by
+    /// something that names itself.
+    #[test]
+    fn forwarded_by_others() {
+        let at = |join: &crate::server::Join, all: &[(&'static str, &'static str)]| {
+            let mut h = HeaderMap::new();
+            for (k, v) in all {
+                h.insert(*k, HeaderValue::from_static(v));
+            }
+            let here = base(&h, join);
+            let [at, en, ja] = near_only(&here, &h, join);
+            (at, en + &ja)
+        };
+        let here = ("host", "localhost:7777");
+        let https = ("x-forwarded-proto", "https");
+        let none = crate::server::Join::default();
+        let relay = "https://trout-7777.app.github.dev".to_string();
+        let space = crate::server::Join::relayed(Some(relay));
+        let out = "https://trout-7777.app.github.dev/mcp".to_string();
+        assert_eq!(at(&space, &[here, https]), (out.clone(), String::new()));
+        let named = ("x-forwarded-host", "trout-7777.app.github.dev");
+        assert_eq!(at(&none, &[here, https, named]), (out, String::new()));
+        // It does not say by what name: not one that is of no use.
+        for named in ["localhost:7777", "x/<b>"] {
+            let (url, more) = at(&none, &[here, https, ("x-forwarded-host", named)]);
+            assert_eq!(url, "the address you opened this page at");
+            assert!(more.contains("アドレス欄"), "{more}");
+        }
+        // Opened on the very computer: what that means, and what to give.
+        let (url, more) = at(&space, &[here]);
+        assert_eq!(url, "http://localhost:7777/mcp");
+        assert!(more.contains("このコンピューター自身") && more.contains("--tunnel"));
+        space.internet(Some("https://a-b.trycloudflare.com/#pw=x".into()));
+        let (_, more) = at(&space, &[here]);
+        let url = "https://a-b.trycloudflare.com/mcp";
+        assert_eq!(more.matches(url).count(), 2, "{more}");
+        assert!(!more.contains("--tunnel") && !more.contains("pw=x"));
+        // From the same network there is nothing to add.
+        let lan = at(&none, &[("host", "192.168.0.5:7777")]);
+        assert_eq!(lan, ("http://192.168.0.5:7777/mcp".into(), String::new()));
     }
 
     #[test]

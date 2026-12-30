@@ -259,7 +259,7 @@ Claude Code や Muse のような AI が、プレイヤーとして試合に参�
 
 | AI | 登録のしかた |
 |---|---|
-| Claude Code (URL で) | `claude mcp add --transport http vimfps http://localhost:7777/mcp` |
+| Claude Code (URL で) | `claude mcp add --transport http vimfps http://localhost:7777/mcp` (ホストと同じパソコンで動かすとき。別のパソコンなら、`http://localhost:7777` を端末に出る URL に替える) |
 | Claude Code (コマンドで) | `claude mcp add vimfps -- vimfps mcp` |
 | Claude Desktop など | 設定ファイルの `mcpServers` に `"vimfps": {"command": "vimfps", "args": ["mcp"]}` |
 | URL を登録できる AI | ホストの端末の「AI:」に出る URL (`https://….trycloudflare.com/mcp` や `https://….app.github.dev/mcp`) を登録 |
