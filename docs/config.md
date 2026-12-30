@@ -112,7 +112,7 @@ vimfps host --no-config # 設定ファイルを読まずに起動
 |---|---|---|
 | `port` | `port=7777` | 待ち受けポート |
 | `bind` | `bind=127.0.0.1` | 待ち受けアドレス |
-| `tunnel` | `tunnel` | Cloudflare Quick Tunnel で公開 |
+| `tunnel` | `tunnel`、`tunnel=cloudflare` | インターネットに公開。方法を選ぶなら `tunnel=cloudflare` か `tunnel=codespaces` |
 | `password` | `password=合言葉` | 合言葉 |
 | `bots` | `bots=5` | bot の数 (0〜500) |
 | `bot-skill` | `bot-skill=4` | bot の強さ (1〜5) |

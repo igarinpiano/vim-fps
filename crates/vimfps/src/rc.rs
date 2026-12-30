@@ -13,6 +13,8 @@
 //! `_vimrc` on Windows). The options it gives come before the ones on the
 //! command line, so the command line wins. Same syntax as web/js/rc.js.
 
+use crate::server::Via;
+use clap::ValueEnum;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -39,7 +41,8 @@ const VALUE_KEYS: &[&str] = &[
     "ai-see",
     "set",
 ];
-/// `host` keys that are switches (`tunnel`, or `tunnel=on` / `tunnel=off`).
+/// `host` keys that are switches (`tunnel`, or `tunnel=on` / `tunnel=off`;
+/// `tunnel=cloudflare` also says by which way).
 const FLAG_KEYS: &[&str] = &[
     "tunnel",
     "no-respawn",
@@ -147,6 +150,17 @@ pub fn host_lines(text: &str, base: &Path) -> HostLines {
                 let on = match value.as_deref().map(str::to_ascii_lowercase).as_deref() {
                     None | Some("on" | "yes" | "true" | "1") => true,
                     Some("off" | "no" | "false" | "0") => false,
+                    Some(v) if key == "tunnel" => {
+                        if Via::from_str(v, true).is_ok() {
+                            out.args.push(format!("--{key}={v}"));
+                            out.count += 1;
+                        } else {
+                            out.warnings.push(format!(
+                                "{n}: {key}={v}: on、off、auto、cloudflare、codespaces のどれかで書いてください"
+                            ));
+                        }
+                        continue;
+                    }
                     Some(v) => {
                         out.warnings
                             .push(format!("{n}: {key}={v}: on か off で書いてください"));
@@ -520,6 +534,44 @@ mod tests {
                 "theme=gta6",
                 "fov=90"
             ]
+        );
+    }
+
+    #[test]
+    fn ways_in_from_the_internet() {
+        // The options of a file, then those of the command line.
+        let by = |file: &str, more: &[&str]| {
+            let h = host_lines(file, Path::new("."));
+            assert!(h.warnings.is_empty(), "{:?}", h.warnings);
+            let all = ["vimfps", "host"].into_iter().map(String::from);
+            let all = all.chain(h.args).chain(more.iter().map(|m| m.to_string()));
+            let cli = <crate::Cli as clap::Parser>::try_parse_from(all).ok()?;
+            let Some(crate::Cmd::Host(host)) = cli.cmd else {
+                panic!()
+            };
+            Some((host.tunnel, host.bots))
+        };
+        assert_eq!(by("", &[]), Some((None, 0)));
+        assert_eq!(by("", &["--tunnel"]), Some((Some(Via::Auto), 0)));
+        // With a space or a "=", and with whatever comes after.
+        for way in [&["--tunnel", "cloudflare"][..], &["--tunnel=cloudflare"]] {
+            assert_eq!(by("", way), Some((Some(Via::Cloudflare), 0)));
+            let more = [way, &["--bots", "5"]].concat();
+            assert_eq!(by("", &more), Some((Some(Via::Cloudflare), 5)));
+        }
+        let more = ["--tunnel", "--bots", "5"];
+        assert_eq!(by("", &more), Some((Some(Via::Auto), 5)));
+        assert_eq!(by("", &["--tunnel", "codespace"]), None);
+        // From a file; the command line wins.
+        assert_eq!(by("host tunnel=on", &[]), Some((Some(Via::Auto), 0)));
+        assert_eq!(by("host tunnel=off", &[]), Some((None, 0)));
+        let file = "host tunnel=Cloudflare bots=5";
+        assert_eq!(by(file, &[]), Some((Some(Via::Cloudflare), 5)));
+        let more = ["--tunnel", "codespaces"];
+        assert_eq!(by(file, &more), Some((Some(Via::Codespaces), 5)));
+        assert_eq!(
+            by("host tunnel", &["--tunnel", "cloudflare"]),
+            Some((Some(Via::Cloudflare), 0))
         );
     }
 

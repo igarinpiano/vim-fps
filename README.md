@@ -73,6 +73,19 @@ URL は起動のたびに変わります。
 ブラウザーで初めて開くと GitHub の確認画面が出るので、Continue で進みます。`Ctrl+C` で終えると、ポートは非公開に戻ります (ターミナルごと閉じたときは戻らないので、「ポート」タブで戻してください)。
 公開できないときは、手で公開する方法を案内し、cloudflared で試します。
 
+**公開の方法を選ぶ**には、`--tunnel` の後に書きます (`--tunnel=cloudflare` でも同じです)。
+
+```bash
+vimfps host --tunnel cloudflare   # Codespaces の中でも Cloudflare で公開 (cloudflared が必要)
+vimfps host --tunnel codespaces   # Codespaces のポートだけを使う (だめでも cloudflared では試さない)
+```
+
+| | Codespaces のポート | Cloudflare |
+|---|---|---|
+| URL が出るまで | 数秒 | 数秒〜20 分以上 (Cloudflare の側の状況による) |
+| ブラウザーで初めて開くとき | GitHub の確認画面で Continue | 確認画面なし |
+| URL | 同じ Codespace なら毎回同じ | 起動のたびに変わる |
+
 合言葉は、短い数字より、長めの言葉が安全です。5 回続けて間違えると、同じ接続元 (IP アドレス) からは 12 秒に 1 回しか試せなくなります。ほかの人や AI の参加は止まりません。
 
 #### 管理者 (試合の開始と終了)
@@ -178,7 +191,7 @@ vimfps host --set theme=gta6 fov=90 nocompass   # いくつでも
 |---|---|
 | `--port 7777` | 待ち受けポート |
 | `--bind 127.0.0.1` | LAN に公開しない |
-| `--tunnel` | インターネットに公開 (Cloudflare Quick Tunnel。GitHub Codespaces の中では Codespaces のポート) |
+| `--tunnel` | インターネットに公開 (Cloudflare Quick Tunnel。GitHub Codespaces の中では Codespaces のポート)。`--tunnel cloudflare` / `--tunnel codespaces` で方法を選べます |
 | `--password PW` | 合言葉 (URL の `#pw=` で渡す) |
 | `--bots N` | bot を入れる (0〜500。150 体を超えるとホストの処理が追いつかず、試合がゆっくりになります) |
 | `--bot-skill 1〜5` | bot の強さ (下の表) |
