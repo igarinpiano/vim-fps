@@ -527,6 +527,8 @@ body.touch #balloons { bottom: 380px; }
 /* Held upright, the keys have the bottom of the screen and the title
    window what is over them. */
 @media (orientation: portrait) {
+  /* (Beside the keys on the right, not under them.) */
+  body.touch #chatlog { width: min(460px, calc(100vw - 172px)); }
   body.touch #title { top: calc(var(--mid) - 59px); max-height: calc(100vh - var(--bar) - var(--bar-top) - 134px); max-height: calc(100dvh - var(--bar) - var(--bar-top) - 134px); }
 }
 

@@ -1404,6 +1404,9 @@ pub async fn game_loop(
                         let r = room.join_as(&name, password.as_deref(), protocol, spectate, ai);
                         if let Ok(id) = r {
                             clients.insert(id, tx);
+                            if recorder.runs() {
+                                room.news(Target::One(id), crate::replay::RECORDED);
+                            }
                         }
                         let called = |id| room.name_of(id).unwrap_or_default().to_string();
                         let _ = reply.send(r.map(|id| (id, called(id))));
@@ -1529,7 +1532,9 @@ pub async fn game_loop(
                         }
                     }
                 }
-                recorder.tick(&room, dt, said);
+                if let Some(text) = recorder.tick(&room, dt, said) {
+                    room.news(Target::All, text);
+                }
                 // The public status, a few times a second.
                 if ticks.is_multiple_of(10)
                     && let Some(s) = json(&room.match_status())
