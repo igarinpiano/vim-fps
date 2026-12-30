@@ -1,6 +1,8 @@
 // vim-fps browser client: title menu, connection, input, prediction, HUD.
 
 import { BenchWindow } from './benchwin.js';
+import { Replay, ReplayPlayer, SUFFIX, isReplay, parseTime } from './replay.js';
+import { Reel } from './reel.js';
 import { Settings, OPTIONS, SMOOTH_GROUP, cutText } from './settings.js';
 import { Vim, Aim, MODES, plainKey } from './vim.js';
 import { frames } from './frames.js';
@@ -128,9 +130,14 @@ const game = {
   ring: null,
 };
 
+/// The time of the things in the match (ms): shots, marks, who fought whom. A
+/// replay's stands still when it does, and runs as fast as it.
+const matchNow = () => (game.replay ? game.replay.flow : performance.now());
+
 function resetGame() {
   Object.assign(game, {
     conn: null,
+    replay: null,
     practice: false,
     offlineName: null,
     myId: null,
@@ -470,6 +477,7 @@ const HELP = [
   ['  :watch', '観戦に回る'],
   ['  :play', '観戦から試合へ'],
   ['  :follow 名前', 'その人を追い続ける (倒れても、復活した場所へ。:follow だけでやめる)'],
+  ['  :replay', 'リプレイのファイル (.vfreplay) を選んで再生 (ページに落としても始まります)。再生中の :replay 3:20 は、その時刻へ'],
   ['  :q', 'タイトルへ'],
   ['  :fs', 'フルスクリーン'],
   ['  :texture', '自分の画像を地面・壁などに貼る (:texture だけで使い方と一覧)'],
@@ -492,6 +500,14 @@ const HELP = [
   ['  O', '空から (hjkl 移動、K J 高さ、u d 見下ろす角度、, . 回転)'],
   ['  m', '全員が載ったマップ'],
   '  復活なしの試合で倒されると、倒した相手の視点で観戦します (:set nokillcam で自由視点)',
+  '',
+  ['REPLAY', 'リプレイの再生中 (上の観戦のキーに加えて。止めている間も視点を変えられます)'],
+  ['  Space', '止める / 動かす'],
+  ['  [ ]', '5 秒 戻る / 進む (6] なら 30 秒)'],
+  ['  { }', '前 / 次のキルへ'],
+  ['  ( )', '1 コマ (60 分の 1 秒) 戻る / 進む'],
+  ['  < >', '遅く / 速く (0.1〜8 倍)'],
+  ['  gg G', '最初 / 最後へ'],
   '',
   '設定の一覧と説明は :options',
   'ホストが全員の設定をそろえているときは、そのホストにいる間だけホストの設定が優先です (:set で「(ホスト)」と付くもの)。',
@@ -767,6 +783,7 @@ function numberArg(arg, min, max) {
 /// :watch and :play: over to the spectators, and back into the match. The
 /// server says nothing when that is where you are already.
 function changeSides(cmd) {
+  if (game.replay) return balloon(`E: リプレイでは使えません: ${cmd}`, ':q で終わります', 'err');
   if (!game.conn || !game.map) return balloon(`E: 試合中だけ使えます: ${cmd}`, '', 'err');
   const me = game.roster.get(game.myId);
   const watching = !!me && me.spectator;
@@ -836,6 +853,9 @@ function runCommand(input) {
     case 'net':
     case 'netstat':
       showMsg(':net — 通信統計', netLines(performance.now()));
+      break;
+    case 'replay':
+      replayCommand(args);
       break;
     case 'watch':
     case 'play':
@@ -1249,6 +1269,7 @@ async function importBundle(files, fallbackName) {
 /// Files picked or dropped (not a folder). `loose`: what to do with plain
 /// images: 'textures' (`:texture`, by file name) or 'skin' (a new skin).
 async function importFiles(files, loose) {
+  if (files.length === 1 && (files[0].name.toLowerCase().endsWith(SUFFIX) || (await isReplay(files[0])))) return openReplay(files[0]);
   if (files.length === 1 && /\.zip$/i.test(files[0].name)) {
     try {
       return importBundle(await readZip(await files[0].arrayBuffer()), files[0].name.replace(/\.zip$/i, ''));
@@ -1321,7 +1342,11 @@ function pickFiles(multiple, onFiles, accept = 'image/*') {
     if (files.length) onFiles(files);
   });
   document.body.appendChild(input);
-  input.click();
+  // The keys on the screen work as a finger comes down, and a browser opens
+  // a file chooser only once it is lifted.
+  const open = () => input.click();
+  if (!touch.active || navigator.userActivation?.isActive) open();
+  else window.addEventListener('touchend', open, { once: true, capture: true });
 }
 
 function download(blob, name) {
@@ -1411,8 +1436,8 @@ async function textureCommand(args) {
   return undefined;
 }
 
-// Dropped on the page: a folder or zip → a skin (and its .vimfpsrc), a
-// .vimfpsrc → read, images → textures by file name.
+// Dropped on the page: a replay → played, a folder or zip → a skin (and its
+// .vimfpsrc), a .vimfpsrc → read, images → textures by file name.
 window.addEventListener('dragover', (e) => e.preventDefault());
 window.addEventListener('drop', async (e) => {
   e.preventDefault();
@@ -1766,7 +1791,7 @@ function hostLines() {
     '',
     '  書ける項目: port bind tunnel password bots bot-skill max-players time-limit frag-limit seed name',
     '              no-respawn no-ring no-tanks max-ai ai-skill ai-range ai-see no-ai no-update-check no-network-check web',
-    '              skin admin admin-port admin-bind admin-tunnel autostart',
+    '              skin admin admin-port admin-bind admin-tunnel autostart replay',
     '  全員の設定をそろえる: host set theme=95 fov=90 nocompass (:set と同じ書き方)',
     `  くわしくは ${DOC_URL}`,
   ];
@@ -1831,6 +1856,9 @@ function applyWorld() {
 /// How much of the page the frame around the view takes (px): the bars at
 /// the bottom, the top and the left (style.css: --bar …).
 let frameBox = null;
+/// How high the game is: the page, but for the strip under a replay.
+const pageHeight = () => $('app').clientHeight;
+
 function frameInsets() {
   if (!frameBox) {
     const cs = getComputedStyle(document.documentElement);
@@ -2106,7 +2134,7 @@ function paintMap(ctx, W, col) {
   paintField(ctx, map, W, col);
   for (const p of renderer ? [...lastPickups] : []) paintPickup(ctx, tx(p.x), tx(p.z), 3.5, col, p.kind);
   // Gunfire heard in the last seconds.
-  const now = performance.now();
+  const now = matchNow();
   for (const sh of game.shots) {
     if (now - sh.t > 3500) continue;
     ctx.strokeStyle = col.shot;
@@ -2242,6 +2270,7 @@ function buildMenu() {
   if (!serverInfo) menu.items.push({ label: 'カスタムマッチ', sub: 'オフライン · bot の数・強さ・ルール・時間を選ぶ', run: () => openCustom() });
   menu.items.push({ label: '練習する', sub: `${off} · bot 5 体`, run: () => startPractice(5) });
   menu.items.push({ label: '練習する (復活なし)', sub: `${off} · bot 5 体 · 最後の 1 人が勝ち`, run: () => startPractice(5, { noRespawn: true }) });
+  menu.items.push({ label: 'リプレイを見る', sub: `${SUFFIX} のファイルを選ぶ (ここに落としても始まります)`, run: () => pickReplay() });
   menu.items.push({ label: 'URL を指定して接続', sub: ':connect URL', run: () => openCommand('connect ') });
   menu.items.push({ label: '操作説明', sub: ':help', run: () => showMsg(':help', HELP) });
   menu.items.push({ label: '設定', sub: ':options', run: () => showMsg(':options — :set で変更できます', optionsHelp()) });
@@ -2318,6 +2347,9 @@ function sayShared(change) {
 /// Nothing of the match that was on stays, in play or on the screen.
 function endMatch() {
   hangUp();
+  vim.replay = false;
+  sound.quiet = false;
+  reel.show(null);
   if (game.conn) game.conn.close();
   resetGame();
   lastPickups = [];
@@ -2515,6 +2547,7 @@ function pingLabel() {
 }
 
 function pingBase() {
+  if (game.replay) return 'リプレイ';
   const tag = game.practice ? (game.offlineName || offlineName({})).short : '';
   if (game.ping == null) return tag;
   const ms = `${game.ping < 10 ? game.ping.toFixed(1) : Math.round(game.ping)} ms`;
@@ -2540,6 +2573,90 @@ async function startPractice(bots, mode = {}) {
   } catch (e) {
     showMsg('エラー', [String(e.message || e)], true);
   }
+}
+
+// ---------------------------------------------------------------- replays
+
+const reel = new Reel($('reel'), (key) => vim.reel(key));
+
+function pickReplay() {
+  // (Phones know no such kind of file: any may be picked.)
+  pickFiles(false, (files) => openReplay(files[0]), touch.active ? '' : SUFFIX);
+}
+
+/// Plays a replay from its file, in place of what was on (not of a match on
+/// a server: nobody leaves one for a file that slipped).
+async function openReplay(file) {
+  if (game.conn && !game.practice && !game.replay) return balloon('試合に出ている間は、リプレイを開けません', ':q で抜けてから、もう一度どうぞ', 'err');
+  if (!('DecompressionStream' in window)) return balloon('このブラウザーではリプレイを開けません', '新しい版のブラウザーで開いてください', 'err');
+  balloon('リプレイを読んでいます…', file.name);
+  const was = game.conn;
+  try {
+    const replay = await Replay.open(await file.arrayBuffer());
+    if (game.conn !== was) return undefined;
+    const player = new ReplayPlayer(replay);
+    attach(player, false);
+    game.replay = player;
+    vim.replay = true;
+    player.onjump = jumped;
+    player.onclose = (why) => {
+      if (game.replay !== player) return;
+      leave();
+      showMsg('リプレイ', [why], true);
+    };
+    // (Dropped from another window: the keys are for this one.)
+    window.focus();
+    reel.show(player);
+    await player.start();
+  } catch (e) {
+    balloon('リプレイを開けません', `${file.name}: ${e.message || e}`, 'err');
+  }
+  return undefined;
+}
+
+/// The replay is at another time: what was in the air, on the marks and in
+/// the messages was not of it.
+function jumped() {
+  if (renderer) renderer.clearEffects();
+  foes.clear();
+  muzzleAt.clear();
+  tankSteps.clear();
+  game.steps.clear();
+  game.spotted.clear();
+  game.seen.clear();
+  Object.assign(game, { snaps: [], shots: [], fell: null, kick: 0, intermission: null });
+  if (game.director) game.director.jump();
+  clearPips();
+  for (const id of ['chatlog', 'balloons', 'dmgdir']) $(id).textContent = '';
+  show('resultwin', false);
+}
+
+/// The keys of a replay (and the buttons under it).
+function wind(what, n = 1) {
+  const p = game.replay;
+  if (!p) return;
+  // (Wound on fast there is nothing but noise.)
+  setTimeout(() => (sound.quiet = !!game.replay && game.replay.speed > 2));
+  if (what === 'toggle') p.toggle();
+  else if (what === 'back') p.seek(p.at - 5000 * n);
+  else if (what === 'on') p.seek(p.at + 5000 * n);
+  else if (what === 'kill-') p.kill(-n);
+  else if (what === 'kill+') p.kill(n);
+  else if (what === 'step-') p.step(-n);
+  else if (what === 'step+') p.step(n);
+  else if (what === 'slower') p.faster(-n);
+  else if (what === 'faster') p.faster(n);
+  else if (what === 'start') p.seek(0);
+  else if (what === 'end') p.seek(p.length);
+}
+
+/// :replay — a file to play; :replay 3:20, to that time in the one that is on.
+function replayCommand(arg) {
+  if (!arg) return pickReplay();
+  const at = parseTime(arg);
+  if (at == null) return balloon(`E475: Invalid argument: ${arg}`, ':replay 3:20 のように、分:秒で', 'err');
+  if (!game.replay) return balloon('E: リプレイを見ている間だけ使えます', ':replay だけなら、ファイルを選びます', 'err');
+  return game.replay.seek(at);
 }
 
 /// Back to the title.
@@ -2580,7 +2697,7 @@ async function onWelcome(m) {
   document.body.dataset.scene = 'game';
   show('hud');
   if (takeShared()) sayShared(false);
-  if (!game.practice && !atHome()) awaySkin(conn);
+  if (!game.practice && !game.replay && !atHome()) awaySkin(conn);
   applyWorld();
   renderer.buildMap(m.map);
   applyTextures();
@@ -2588,13 +2705,14 @@ async function onWelcome(m) {
   vim.setMode('normal');
   // (The first snapshot may have seen to it while the renderer loaded.)
   if (m.spectator && !game.watching) startWatching(null);
-  if (game.range) balloon('射撃訓練場', 'うしろの台で y: 銃を持ち替え · 的は 10〜400 m · 弾は減りません · :q で終了');
+  if (game.replay) balloon('リプレイ', touch.active ? '下の帯で、止める・戻す・進める' : 'Space で止める · [ ] で 5 秒戻る・進む · 視点は観戦と同じ (a n o O) · :q で終わる');
+  else if (game.range) balloon('射撃訓練場', 'うしろの台で y: 銃を持ち替え · 的は 10〜400 m · 弾は減りません · :q で終了');
   else
     balloon(
       game.practice ? (game.offlineName || offlineName({})).long : `${serverInfo ? serverInfo.name : 'サーバー'} に${m.spectator ? '観戦で' : ''}参加しました`,
       `${Math.round(m.time_limit / 60)} 分 · ${m.respawn === false ? '復活なし (最後の 1 人が勝ち)' : m.frag_limit > 1e6 ? 'キル数の上限なし' : `${m.frag_limit} キル先取`} · bot の強さ ${m.bot_skill || 3}${m.ring ? ' · リングあり' : ''} · :help で操作説明`,
     );
-  if (m.version !== VERSION) balloon('バージョンが違います', `サーバー v${m.version} / このページ v${VERSION}`, 'err');
+  if (m.version !== VERSION && !game.replay) balloon('バージョンが違います', `サーバー v${m.version} / このページ v${VERSION}`, 'err');
 }
 
 function onMessage(m) {
@@ -2623,8 +2741,8 @@ function onMessage(m) {
       const mine = m.id === game.myId;
       // Through someone's eyes, their shots look and sound like your own.
       const eyes = m.id === eyesId();
-      if (!mine) game.shots.push({ x: m.from.x, z: m.from.z, id: m.id, t: performance.now() });
-      muzzleAt.set(m.id, performance.now());
+      if (!mine) game.shots.push({ x: m.from.x, z: m.from.z, id: m.id, t: matchNow() });
+      muzzleAt.set(m.id, matchNow());
       if (game.director) game.director.note('shot', m.id);
       if (renderer) renderer.tracer(m.from, m.to, eyes, m.vel, game.specs && game.specs.gravity);
       sound.shot(m.gun, eyes ? null : m.from);
@@ -2637,7 +2755,7 @@ function onMessage(m) {
     case 'shell': {
       const mine = m.id === game.myId;
       const eyes = m.id === eyesId();
-      if (!mine) game.shots.push({ x: m.from.x, z: m.from.z, id: m.id, t: performance.now() });
+      if (!mine) game.shots.push({ x: m.from.x, z: m.from.z, id: m.id, t: matchNow() });
       if (game.director) game.director.note('shot', m.id);
       if (renderer) renderer.shell(m.from, m.to, m.vel, game.specs && game.specs.gravity);
       sound.cannon(eyes ? null : m.from);
@@ -2648,7 +2766,7 @@ function onMessage(m) {
       if (game.director && m.victim) game.director.note('hit', m.attacker, m.victim);
       if (m.victim && m.attacker !== m.victim) {
         // Who is fighting whom (the card shows the other side's health).
-        const t = performance.now();
+        const t = matchNow();
         foes.set(m.attacker, { id: m.victim, t });
         foes.set(m.victim, { id: m.attacker, t });
       }
@@ -2722,7 +2840,7 @@ function onMessage(m) {
       }
       if (game.director) game.director.note('kill', m.killer, m.victim);
       // Whom we watched fell: after a moment, on to the one who got them.
-      if (game.watching && m.victim === game.follow) game.fell = { id: m.victim, at: performance.now(), by: m.killer };
+      if (game.watching && m.victim === game.follow) game.fell = { id: m.victim, at: matchNow(), by: m.killer };
       break;
     }
     case 'explode':
@@ -2835,7 +2953,7 @@ function opponentOf(id, view) {
   const d = game.director;
   if (game.auto && d && d.subject === id && d.rival != null && d.rival !== id && view.get(d.rival)?.alive) return d.rival;
   const f = foes.get(id);
-  if (f && performance.now() - f.t < 8000 && view.get(f.id)?.alive) return f.id;
+  if (f && matchNow() - f.t < 8000 && view.get(f.id)?.alive) return f.id;
   return null;
 }
 
@@ -2889,7 +3007,7 @@ function layoutHud(force = false) {
   const touching = document.body.classList.contains('touch');
   const radar = touching && !$('radar').classList.contains('hidden') ? $('radar').getBoundingClientRect() : null;
   const frame = frameInsets();
-  const middle = (frame.top + window.innerHeight - frame.bottom) / 2;
+  const middle = (frame.top + pageHeight() - frame.bottom) / 2;
   // (The task bar, or what stands in for it, is up there in some themes.)
   const bars = BARS.map((id) => $(id).getBoundingClientRect()).filter((p) => p.width && p.height && p.bottom < middle);
   for (const id of TOP_HUD) {
@@ -2964,7 +3082,7 @@ function layoutHud(force = false) {
       const floor = keys.length ? Math.min(...keys.map((k) => k.top)) - 8 : r.bottom;
       const over = middle - 40 - ceil;
       const under = floor - middle - 40;
-      bal.style.bottom = over > under ? 'auto' : `${Math.round(window.innerHeight - floor)}px`;
+      bal.style.bottom = over > under ? 'auto' : `${Math.round(pageHeight() - floor)}px`;
       if (over > under) bal.style.top = `${Math.round(ceil)}px`;
       bal.style.maxHeight = `${Math.max(0, Math.round(Math.max(over, under)))}px`;
       wholeBalloons();
@@ -3294,6 +3412,7 @@ function resultScroll(ev) {
 
 /// The clock in the task bar.
 function clockText() {
+  if (game.replay && game.intermission != null) return fmtTime(0);
   if (game.lobby) return game.countdown != null ? `開始 ${Math.ceil(game.countdown)}` : '待機中';
   if (game.intermission != null) return `${game.toLobby ? '待機へ' : '次'} ${fmtTime(game.intermission)}`;
   return fmtTime(game.left);
@@ -3301,6 +3420,7 @@ function clockText() {
 
 /// Under the result table: what follows it.
 function resultNext() {
+  if (game.replay) return `リプレイはここまでです · ${touch.active ? '▶' : 'Space'} で最初から · :q で終わる`;
   const n = Math.ceil(game.intermission);
   return game.toLobby ? `${n} 秒後に待機画面へ戻ります (次の試合は管理者が開始します)` : `${n} 秒後に次の試合`;
 }
@@ -3372,7 +3492,7 @@ function onSnap(m) {
   game.left = m.left;
   game.intermission = m.intermission;
   game.grenades = m.grenades;
-  const now = performance.now();
+  const now = matchNow();
   const players = new Map(m.players.map((p) => [p.id, p]));
   const tanks = new Map((m.tanks || []).map((t) => [t.id, t]));
   // Engines: a rumble for every couple of metres a tank rolls.
@@ -3428,7 +3548,7 @@ function onSnap(m) {
   // Footsteps of others (positional).
   for (const p of m.players) {
     if (p.id === game.myId || !p.alive || !p.mv) continue;
-    const acc = (game.steps.get(p.id) || 0) + (p.sneak ? SNEAK_SPEED : RUN_SPEED) / 20;
+    const acc = (game.steps.get(p.id) || 0) + (p.sneak ? SNEAK_SPEED : RUN_SPEED) * (m.dt ?? 1 / 20);
     if (acc > 2.2) {
       sound.footstep({ x: p.x, y: p.y, z: p.z }, p.sneak);
       game.steps.set(p.id, 0);
@@ -3557,6 +3677,7 @@ const vim = new Vim(settings, {
   autocam() {
     setAuto(!game.auto);
   },
+  reel: (what, n) => wind(what, n),
   skycam() {
     game.auto = false;
     if (game.sky) {
@@ -3616,7 +3737,7 @@ const vim = new Vim(settings, {
       if (!best || err < best.err) best = { id, err };
     }
     if (best) {
-      game.spotted.set(best.id, performance.now() + 6000);
+      game.spotted.set(best.id, matchNow() + 6000);
       balloon(`${nameOf(best.id)} をマークしました`, '6 秒間、壁越しでも ▼ が見えます');
       sound.click();
     } else balloon('E486: Pattern not found', '照準の近くに見えている敵がいません');
@@ -3625,7 +3746,7 @@ const vim = new Vim(settings, {
     game.zoom = game.zoom === 2 ? 1 : 2;
   },
   invSelect,
-  insert: openChat,
+  insert: () => (game.replay ? balloon('リプレイでは話せません') : openChat()),
   command: () => openCommand(''),
   benchKey(key, n) {
     if (!bench.key(key, n)) closeBench();
@@ -3737,7 +3858,7 @@ for (const ev of ['mousedown', 'wheel', 'contextmenu']) {
     ev,
     (e) => {
       if (vim.mode === 'insert' || vim.mode === 'command') return;
-      if (e.target && e.target.closest && e.target.closest('#touchpad')) return;
+      if (e.target && e.target.closest && e.target.closest('#touchpad, #reel')) return;
       e.preventDefault();
       if (touch.active) return;
       const now = performance.now();
@@ -3831,6 +3952,9 @@ function aimed(msg) {
 
 /// The two snapshots around "100 ms ago" and how far between them that is.
 function snapPair(now) {
+  // (A replay has all of them: it is as it was at this very moment.)
+  const exact = game.replay && game.replay.pair();
+  if (exact) return exact;
   const snaps = game.snaps;
   const t = now - 100;
   let a = snaps[0];
@@ -3966,7 +4090,11 @@ function frame(now) {
   vim.expire();
   syncMode();
   if (game.conn && game.map && renderer && game.watching) {
-    watchFrame(now, dt);
+    const { replay } = game;
+    if (replay) {
+      const gone = replay.advance(dt);
+      if (game.replay === replay) watchFrame(replay.flow, dt, gone);
+    } else watchFrame(now, dt);
   } else if (game.conn && game.map && renderer) {
     // Look (VIEW) and quick turns.
     // Held hjkl: one steady speed at the first stage, speeding up only at
@@ -4088,7 +4216,7 @@ function frame(now) {
   }
   touch.setScene(touchScene());
   if (game.conn && game.map && renderer) {
-    pingTimer += dt;
+    if (!game.replay) pingTimer += dt;
     if (pingTimer > 1) {
       pingTimer = 0;
       game.pingSeq += 1;
@@ -4098,7 +4226,7 @@ function frame(now) {
     }
     updateHud(dt);
     layoutHud();
-    updateCompass(now);
+    updateCompass(game.replay ? matchNow() : now);
     updateNetStats(now);
   }
   if (settings.get('showfps')) {
@@ -4415,7 +4543,8 @@ function underMiddle(players, cam) {
 /// (`always`: whatever it costs, for ?debug.)
 const pipBudget = { ms: 16, most: 2, at: 0, too: { many: 0, until: 0, wait: 0 }, always: false };
 function pipCount(dt) {
-  const { innerWidth: W, innerHeight: H } = window;
+  const W = window.innerWidth;
+  const H = pageHeight();
   const short = Math.min(W, H);
   const room = Math.min(settings.get('pips'), short < 500 ? 3 : short < 700 ? 4 : short < 950 ? 6 : 8);
   if (pipBudget.always) return room;
@@ -4486,7 +4615,7 @@ function freeView() {
 /// The view on the page (px).
 function viewArea() {
   const f = frameInsets();
-  return { left: f.left, right: window.innerWidth, top: f.top, bottom: window.innerHeight - f.bottom };
+  return { left: f.left, right: window.innerWidth, top: f.top, bottom: pageHeight() - f.bottom };
 }
 
 /// The windows for `players` ([{ p, hot }], the most important first; see
@@ -4671,13 +4800,17 @@ function startFree() {
 
 /// One frame while watching: the automatic camera, the followed player's
 /// eyes, or the free camera.
-function watchFrame(now, dt) {
+/// now: the time in the match (ms). gone: how much of it went by since the
+/// last frame (s); the camera goes by dt, whatever a replay does.
+function watchFrame(now, dt, gone = dt) {
   const view = interpolated(now);
   let auto = null;
   if (game.auto) {
     const alive = [...view.values()].filter((p) => p.alive && p.id !== game.myId);
     director().keep(game.keep, game.respawnMode && game.intermission == null);
-    auto = director().update(now / 1000, dt, alive, renderer.camera.aspect, ...freeView());
+    const { replay } = game;
+    director().still = !!replay && !replay.playing;
+    auto = director().update(replay ? replay.watched : now / 1000, Math.min(0.1, Math.max(dt, gone)), alive, renderer.camera.aspect, ...freeView());
     if (auto) {
       game.free = null;
       game.sky = null;
@@ -4745,7 +4878,7 @@ function watchFrame(now, dt) {
   // The small views: what those shown from above see, gun and all.
   const insets = (players, how) =>
     placePips(players, cam, dt, how).map(({ p, rect }) => {
-      const flash = performance.now() - (muzzleAt.get(p.id) || -1e9) < 50;
+      const flash = matchNow() - (muzzleAt.get(p.id) ?? -1e9) < 50;
       const inTank = p.tank != null;
       const scope = p.ads && inHands(p) === 'sr';
       // (The frame is placed on the page, the view in the canvas.)
@@ -4759,7 +4892,7 @@ function watchFrame(now, dt) {
     // and who else is in it.
     const p = target && target.alive ? target : null;
     const rival = p && !auto.flying && auto.rival != null ? view.get(auto.rival) : null;
-    const rest = p && !auto.flying ? othersInIt(p, auto.rival, view, performance.now()) : [];
+    const rest = p && !auto.flying ? othersInIt(p, auto.rival, view, matchNow()) : [];
     const pair = [p, rival].filter((q) => q && q.alive).map((q) => ({ p: q }));
     small = insets([...pair, ...rest], { n: pipCount(dt), sure: pair.length, away: auto.flying });
   } else if (game.sky) {
@@ -4835,8 +4968,8 @@ function watchFrame(now, dt) {
   game.yaw = cam.yaw;
   game.pitch = cam.pitch;
   game.fov = cam.fov;
-  game.kick = settings.get('bob') ? Math.max(0, game.kick - dt * 0.6) : 0;
-  renderer.updateEffects(dt);
+  game.kick = settings.get('bob') ? Math.max(0, game.kick - gone * 0.6) : 0;
+  renderer.updateEffects(gone);
   renderer.render(cam, vm, small);
   sound.listener(cam.x, cam.y, cam.z, cam.yaw, cam.pitch || 0);
   if (vim.mode === 'map') drawMap();
@@ -4858,7 +4991,7 @@ function updateWatchHud() {
   } else if (game.sky) line = '空からの視点 — hjkl 移動 · K/J 高さ · u/d 角度 · Shift で速く · , . 回転 · m マップ · n で選手を追う';
   else if (game.free || !t) line = '自由視点 — k/j 前後 · h/l 旋回 · K/J 上下 · u/d 見上げる・見下ろす · Shift で速く · O 空から · n で選手を追う · a 自動カメラ';
   else line = `${nameOf(t.id)} を${kept ? '追い続けて' : ''}観戦中 — a 自動カメラ · ${kept ? keys : 'n / N 切り替え'} · o 自由視点 · O 空から · m マップ`;
-  const tail = voluntary ? ' · :play で参加' : !game.respawnMode ? ' · 次のラウンドまで観戦' : '';
+  const tail = game.replay ? '' : voluntary ? ' · :play で参加' : !game.respawnMode ? ' · 次のラウンドまで観戦' : '';
   setText($('watchbar'), line + tail);
   // The followed player's card.
   const card = $('followcard');
@@ -4886,8 +5019,12 @@ function updateWatchHud() {
         `</div>`;
     }
   }
-  setText($('tb-weapon'), t && (t.tank != null || t.gun) ? doing(t).what : '観戦中');
-  setText($('tb-items'), t ? nameOf(t.id) : '—');
+  // (A replay has what they carry, too: as in one's own bar.)
+  const inv = t && t.alive && t.tank == null && t.inv;
+  const gun = inv && t.gun && inHands(t) === t.gun && inv.guns.find((g) => g.gun === t.gun);
+  setText($('tb-weapon'), t && (t.tank != null || t.gun) ? `${doing(t).what}${gun ? `  ${gun.ammo} / ${gun.reserve}` : ''}` : '観戦中');
+  setText($('tb-items'), t ? `${nameOf(t.id)}${inv ? `  +${inv.medkits}  G${inv.grenades}` : ''}` : '—');
+  reel.update(game.follow);
   const hp = t && t.hp != null ? Math.max(0, t.hp) : 0;
   $('hp-fill').style.width = `${hp}%`;
   $('hp-fill').classList.toggle('low', hp <= 30);
@@ -4902,7 +5039,7 @@ function updateWatchHud() {
   showProgress(!eyes ? null : tank ? { shell: tank.reload } : t);
   const rows = [...game.roster.values()].filter((x) => !x.spectator);
   const alive = rows.filter((x) => !x.out).length;
-  setText($('rank'), game.lobby ? `待機中 · ${rows.length} 人` : (game.respawnMode ? `観戦中 · ${rows.length} 人` : `残り ${alive} 人 / ${rows.length} 人`) + ringLine());
+  setText($('rank'), game.lobby ? `待機中 · ${rows.length} 人` : (game.respawnMode ? `${game.replay ? 'リプレイ' : '観戦中'} · ${rows.length} 人` : `残り ${alive} 人 / ${rows.length} 人`) + ringLine());
   for (const id of ['ringwarn', 'prompt', 'hull']) show(id, false);
 }
 

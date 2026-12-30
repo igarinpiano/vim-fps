@@ -42,7 +42,7 @@ const VALUE_KEYS: &[&str] = &[
     "set",
 ];
 /// `host` keys that are switches (`tunnel`, or `tunnel=on` / `tunnel=off`;
-/// `tunnel=cloudflare` also says by which way).
+/// `tunnel=cloudflare` also says by which way, `replay=~/replays` where to).
 const FLAG_KEYS: &[&str] = &[
     "tunnel",
     "no-respawn",
@@ -53,6 +53,7 @@ const FLAG_KEYS: &[&str] = &[
     "no-network-check",
     "admin-tunnel",
     "autostart",
+    "replay",
 ];
 /// What the browser reads (the host leaves these lines alone).
 const BROWSER_CMDS: &[&str] = &["set", "se", "skin", "custom"];
@@ -159,6 +160,12 @@ pub fn host_lines(text: &str, base: &Path) -> HostLines {
                                 "{n}: {key}={v}: on、off、auto、cloudflare、codespaces のどれかで書いてください"
                             ));
                         }
+                        continue;
+                    }
+                    Some(_) if key == "replay" => {
+                        let dir = resolve(value.as_deref().unwrap_or_default(), base);
+                        out.args.push(format!("--{key}={}", dir.display()));
+                        out.count += 1;
                         continue;
                     }
                     Some(v) => {
@@ -573,6 +580,30 @@ mod tests {
             by("host tunnel", &["--tunnel", "cloudflare"]),
             Some((Some(Via::Cloudflare), 0))
         );
+    }
+
+    #[test]
+    fn where_replays_go() {
+        let by = |file: &str, more: &[&str]| {
+            let h = host_lines(file, Path::new("/cfg"));
+            assert!(h.warnings.is_empty(), "{:?}", h.warnings);
+            let all = ["vimfps", "host"].into_iter().map(String::from);
+            let all = all.chain(h.args).chain(more.iter().map(|m| m.to_string()));
+            let cli = <crate::Cli as clap::Parser>::try_parse_from(all).unwrap();
+            let Some(crate::Cmd::Host(host)) = cli.cmd else {
+                panic!()
+            };
+            (host.replay, host.bots)
+        };
+        let here = || Some(PathBuf::from(crate::replay::FOLDER));
+        assert_eq!(by("", &[]), (None, 0));
+        assert_eq!(by("", &["--replay", "--bots", "3"]), (here(), 3));
+        assert_eq!(by("", &["--replay", "x"]), (Some("x".into()), 0));
+        assert_eq!(by("host replay bots=3", &[]), (here(), 3));
+        assert_eq!(by("host replay=off", &[]), (None, 0));
+        // (From where the file is.)
+        let there = Path::new("/cfg").join("Mine");
+        assert_eq!(by("host replay=./Mine", &[]), (Some(there), 0));
     }
 
     #[test]

@@ -147,6 +147,7 @@ vimfps host --tunnel codespaces   # Codespaces のポートだけを使う (だ�
 | `ai 1〜5` | AI の腕前をすぐ変える |
 | `ai range 0〜250` | AI に敵の[手がかりを出す距離](#手がかりの距離) (m) をすぐ変える |
 | `ai see both` / `picture` / `text` | AI に渡すもの: [画像とテキスト、画像のみ、テキストのみ](#画像のみテキストのみ) |
+| `replay on` / `off` | 試合ごとに[リプレイ](#リプレイ)のファイルを保存するか |
 | `kick 名前` / `kick 番号` | 退出させる |
 | `watch 名前` / `watch 番号` | 観戦に回す |
 | `say テキスト` | 全員にメッセージ |
@@ -218,6 +219,7 @@ vimfps host --set theme=gta6 fov=90 nocompass   # いくつでも
 | `--admin-bind ADDR` | 管理ページのポートの待ち受けアドレス (既定 `127.0.0.1`) |
 | `--admin-tunnel` | 管理ページを別の Quick Tunnel で公開 (`--admin-port` が無ければ PORT+1) |
 | `--autostart` | 管理者を待たずに試合を始め、結果のあと自動で次の試合へ |
+| `--replay` / `--replay フォルダー` | 試合ごとに[リプレイ](#リプレイ)のファイルを保存する |
 
 これらのオプションは `~/.vimfpsrc` の `host` の行にも書けます (`--` を取った名前。コマンドラインのほうが優先)。
 `vimfps config` で読まれる内容を確認、`vimfps config --init` でひな形を作れます。くわしくは [設定ファイルとスキン](docs/config.md#vimfps-host-で使う)。
@@ -377,6 +379,41 @@ AI は、参加するときと道具を使うたびに、`see` で受け取る�
 - 小窓は、2 人の体・ほかの小窓・まわりの表示にかからない場所にだけ出ます。当てたとき・倒したときの印と、撃たれたときの赤い縁も出ます。空からの視点 (`O`) では、画面の真ん中に近い選手の順に出ます。カメラのほうも、通知などに隠れない場所に選手を映します
 - 映している選手には黄色の ▼、その相手には赤い ▼ が付き (ほかの見えている選手は小さい ▼)、上の帯に「選手 vs 敵」が出ます。観戦中の ▼ に距離の制限はありません。空からと自由視点では、物陰の選手にも付きます
 - `:set noautocam` にすると、観戦は今までどおり選手の視点から始まります。復活なしで倒されたあとは倒した相手の視点から始まり、`a` で自動カメラになります
+
+### リプレイ
+
+試合をまるごとファイルに残して、あとから好きな視点で見られます。止めたまま、だれの目にも、空からにも切り替えられます。
+
+**残す** (ホスト): `--replay` を付けて起動すると、試合ごとに 1 つのファイルを保存します。付けなければ何も残しません。
+
+```bash
+vimfps host --replay              # いまの場所の vimfps-replays フォルダーへ
+vimfps host --replay ~/replays    # 保存先を決める
+```
+
+- 起動したあとでも、管理ページの「準備」にある **リプレイ** か、端末の `replay on` / `replay off` で切り替えられます。試合中に変えると、そこからです。`.vimfpsrc` には `host replay` と書きます
+- 大きさは、10 分の試合で bot 8 体なら約 1 MB、100 体なら約 7 MB です。古いものは消さないので、要らなくなったら消してください
+- GitHub Codespaces では、左のファイル一覧の `vimfps-replays` からファイルを右クリックし、「ダウンロード」で手元に移せます
+- 名前とチャットは入ります。合言葉・管理者の鍵・接続元のアドレスは入りません
+
+**見る**: `.vfreplay` のファイルを、ゲームのページ (https://igarinpiano.github.io/vim-fps/ か、どれかのホストのページ) に**ドラッグ & ドロップ**すると始まります。スマートフォンでは、メニューの「リプレイを見る」(`:replay`) でファイルを選びます。ホストは要らないので、ファイルを送れば相手もそのまま見られます。
+
+[観戦](#観戦)のキー (`a` `n` `N` `o` `O` `m` `:follow` など) が、止めている間もそのまま使えます。リプレイでは、選手の弾数と持ち物も出ます。
+
+| キー | 動作 |
+|---|---|
+| `Space` | 止める / 動かす |
+| `[` / `]` | 5 秒 戻る / 進む (`6]` なら 30 秒) |
+| `{` / `}` | 前 / 次のキルの 2 秒前へ |
+| `(` / `)` | 1 コマ (60 分の 1 秒) 戻る / 進む |
+| `<` / `>` | 遅く / 速く (0.1〜8 倍) |
+| `gg` / `G` | 最初 / 最後へ |
+| `:replay 3:20` | 3 分 20 秒へ |
+| `:q` | 終わる |
+
+画面の下の帯は、マウスや指でも動かせます。縦の線はキルのあった時刻で、追っている選手のキルは黄色、倒されたところは赤です。
+
+起きたことを、試合の計算と同じ 1 秒 60 回そのまま記録しているので、いつ、どのパソコンで見ても同じ試合です。マップと武器の数値もファイルに入っているので、vim-fps が新しくなっても見られます。
 
 ### ベンチマーク
 
@@ -776,6 +813,7 @@ node --test tests/web/*.test.mjs
 | `crates/vimfps-core` | ゲームのルール (マップ生成、武器、当たり判定、bot、通信メッセージ)。サーバーとブラウザで同じものを使います |
 | `crates/vimfps-wasm` | 練習モード用に `vimfps-core` をブラウザで動かす wasm |
 | `crates/vimfps` | CLI (`host` / `mcp` / `config` / `update`)。HTTP + WebSocket サーバー、`.vimfpsrc` の読み込み、Cloudflare Quick Tunnel、自己アップデート |
+| `crates/vimfps-core/src/replay.rs`・`crates/vimfps/src/replay.rs`・`web/js/replay.js` | リプレイ: ファイルの形、書く側、読む側。`tests/web/replays/` に、古い形のファイルも読めることを確かめる見本があります |
 | `crates/vimfps/src/ai/` | AI の参加者: MCP サーバー (`mcp.rs`)、道具 (`tools.rs`)、AI に渡す報告 (`report.rs`)、指示どおりに体を動かす部分 (`pilot.rs`)、画像と動画 (`film.rs`・`scene.rs`・`canvas.rs`)。`cargo test --release -p vimfps ai_score -- --ignored --nocapture` で、体の強さを bot と戦わせて測れます。`SKETCHES=フォルダー cargo test --release -p vimfps sketches -- --ignored` で、絵の見本をファイルに出せます |
 | `web/assets/` | ゲームと一緒に配る素材 (同梱のスキン: `skin.json`、効果音)。[`web/assets/README.md`](web/assets/README.md) |
 | `docs/` | 説明のページ ([`docs/config.md`](docs/config.md): 設定ファイルとスキン、[`docs/ai.md`](docs/ai.md): AI の参加者)。サイトには `scripts/md2html.py` で HTML にして載せます |

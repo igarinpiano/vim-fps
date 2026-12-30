@@ -33,6 +33,26 @@
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); font-family: var(--font); font-size: 14px; color: var(--text); }
 #app { position: fixed; inset: 0; cursor: none; user-select: none; }
+/* The strip under a replay (js/reel.js): below the whole of the game. */
+body.reel #app { bottom: 58px; }
+#reel { position: fixed; left: 0; right: 0; bottom: 0; height: 58px; box-sizing: border-box; padding: 4px 12px 6px; background: #1b1d21; color: #e6e8eb; font: 13px/1 system-ui, "Hiragino Sans", "Noto Sans JP", "Yu Gothic UI", sans-serif; user-select: none; z-index: 120; }
+#reel-line { display: block; width: 100%; height: 20px; cursor: pointer; touch-action: none; }
+#reel-row { display: flex; align-items: center; gap: 6px; height: 28px; white-space: nowrap; overflow: hidden; }
+#reel button { flex: none; min-width: 34px; height: 26px; padding: 0 6px; border: 0; border-radius: 4px; background: #2e3238; color: inherit; font: inherit; cursor: pointer; }
+#reel button:hover { background: #3d434b; }
+#reel button:disabled { opacity: 0.4; cursor: default; }
+#reel button[data-k=" "] { min-width: 46px; background: #e6e8eb; color: #1b1d21; }
+#reel-speed { min-width: 38px; text-align: center; }
+#reel-at { font-variant-numeric: tabular-nums; }
+#reel-what { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; text-align: right; color: #9aa3ad; }
+@media (max-width: 640px) {
+  #reel { padding: 4px 8px 6px; }
+  #reel-row { gap: 4px; justify-content: space-between; }
+  #reel button { min-width: 32px; padding: 0 4px; }
+  #reel button[data-k=" "] { min-width: 42px; }
+  #reel-speed { min-width: 30px; }
+  #reel-what { display: none; }
+}
 #view { position: absolute; left: var(--bar-left); top: var(--bar-top); width: calc(100% - var(--bar-left)); height: calc(100% - var(--bar) - var(--bar-top)); display: block; }
 /* On the title screen there is no match to see (nor what is left of one). */
 body[data-scene="title"] #view { visibility: hidden; }

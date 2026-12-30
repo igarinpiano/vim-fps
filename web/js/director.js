@@ -195,7 +195,17 @@ export class Director {
     this.lookedAt = -1; // when it last looked for a better place
     this.at = null; // the player as the camera follows them (smoothed)
     this.fighting = false; // whether they are trading fire now
+    this.still = false; // nothing moves (a replay stands): do not go round
     this.t = 0;
+  }
+
+  /// The time is another now (a replay went somewhere else): the same player,
+  /// from where they are then.
+  jump() {
+    const { subject } = this;
+    const since = this.t;
+    this.reset();
+    Object.assign(this, { subject, since, t: since, cutAt: since + 7 });
   }
 
   bump(id, v) {
@@ -533,7 +543,7 @@ export class Director {
       this.free[k] += (free[k] - this.free[k]) * (1 - Math.exp(-dt * 4));
       this.beyond[k] += (beyond[k] - this.beyond[k]) * (1 - Math.exp(-dt * 4));
     }
-    const decay = 0.5 ** (dt / HEAT_HALF);
+    const decay = this.still ? 1 : 0.5 ** (dt / HEAT_HALF);
     for (const [id, h] of this.heat) {
       if (h * decay < 0.01) this.heat.delete(id);
       else this.heat.set(id, h * decay);
@@ -594,7 +604,7 @@ export class Director {
       this.shot = 'duel';
       this.lookedAt = -1;
     }
-    this.angle += this.spin * dt;
+    if (!this.still) this.angle += this.spin * dt;
     this.heading += wrap(subj.yaw - this.heading) * (1 - Math.exp(-dt * 3));
     return this.pose(dt, subj, rival);
   }

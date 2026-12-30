@@ -19,6 +19,7 @@ export const HOST_COMMANDS = [
   ['order', '並べ方', 'bot の番号の振り方'],
   ['level', '名前 1〜5', 'bot の強さ (all で全員)'],
   ['ai', 'on / off / 1〜5 / range 距離 / see …', 'AI の参加者 (MCP) を入れるか、腕前、手がかりの距離、画像かテキストか'],
+  ['replay', 'on / off', '試合ごとに、リプレイのファイルをホストに保存する'],
   ['kick', '名前', '退出させる'],
   ['watch', '名前', '観戦に回す'],
   ['say', 'ことば', '全員にメッセージを送る'],
@@ -138,6 +139,9 @@ export function candidates(line, { names = [], bots = [], now = [] } = {}) {
     }
     case 'auto':
       cands = oneOf([['on', '自動で次の試合へ'], ['off', '管理者が開始するまで待機']]);
+      break;
+    case 'replay':
+      cands = oneOf([['on', '試合ごとに保存する'], ['off', '保存しない']]);
       break;
     case 'ai': {
       const more = rest.match(/^(range|see)\s+(\S*)$/);

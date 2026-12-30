@@ -16,7 +16,10 @@
 //   SPECTATE   watching: a automatic camera on/off, n/N next/previous
 //              player, o free camera (hjkl
 //              move, H/L faster, K/J up/down, , . turn), O view from the
-//              sky (hjkl pan, K/J height), m map of everyone, i chat
+//              sky (hjkl pan, K/J height), m map of everyone, i chat.
+//              A replay: Space stop / go, {n}[ ] 5 s back / on, { } the kill
+//              before / after, ( ) one moment, < > slower / faster, gg/G
+//              its start / end
 //   CUSTOM     custom match form: j/k row, h/l value (H/L by 5), Enter
 //              start, Esc back
 //   THEME      (:theme) j/k, gg/G, {n} try a theme on, Enter keep it,
@@ -73,6 +76,8 @@ export class Vim {
     this.held = new Map();
     // The walking keys held when a mode was left: { mode, keys }.
     this.parked = null;
+    // What is watched is a replay: SPECTATE has its keys, too.
+    this.replay = false;
   }
 
   call(name, ...args) {
@@ -450,6 +455,7 @@ export class Vim {
   /// Watching: pick whom to follow, or fly a free camera.
   spectate(ev, key) {
     if (this.digit(key)) return true;
+    if (this.replay && this.reel(key)) return true;
     switch (key) {
       case 'Escape':
         this.count = '';
@@ -521,6 +527,27 @@ export class Vim {
       default:
         this.count = '';
     }
+    this.showcmd();
+    return true;
+  }
+
+  /// A replay is watched: the keys that stop it, wind it on and back.
+  /// Returns whether it was one of them.
+  reel(key) {
+    if (this.pending === 'g') {
+      this.pending = '';
+      this.clear();
+      if (key !== 'g') return false;
+      this.call('reel', 'start');
+      return true;
+    }
+    const by = { ' ': 'toggle', '[': 'back', ']': 'on', '{': 'kill-', '}': 'kill+', '(': 'step-', ')': 'step+', '<': 'slower', '>': 'faster', G: 'end' };
+    if (key === 'g') {
+      this.pend('g');
+      return true;
+    }
+    if (!Object.hasOwn(by, key)) return false;
+    this.call('reel', by[key], this.takeCount(1));
     this.showcmd();
     return true;
   }
