@@ -24,6 +24,17 @@ use tokio::sync::{mpsc, oneshot};
 use vimfps_core::protocol::{AdminMsg, AdminOut, JoinUrl, Reach, Specs};
 use vimfps_core::{ClientId, ClientMsg, Config, Room, ServerMsg, Target, sim::TICK_RATE};
 
+/// `--tunnel`: by which way people come in from the internet.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Via {
+    /// 場所に合うほう: GitHub Codespaces の中では codespaces (だめなら cloudflare)、ほかでは cloudflare
+    Auto,
+    /// Cloudflare Quick Tunnel (cloudflared が必要)
+    Cloudflare,
+    /// GitHub Codespaces のポート (Codespaces の中だけ)
+    Codespaces,
+}
+
 #[derive(clap::Args, Clone)]
 pub struct HostArgs {
     /// 待ち受けポート
@@ -32,10 +43,9 @@ pub struct HostArgs {
     /// 待ち受けアドレス (LAN に公開しないなら 127.0.0.1)
     #[arg(long, default_value = "0.0.0.0")]
     pub bind: IpAddr,
-    /// インターネットに公開する (Cloudflare Quick Tunnel。cloudflared が必要。
-    /// GitHub Codespaces の中では、Codespaces のポートを公開する)
-    #[arg(long)]
-    pub tunnel: bool,
+    /// インターネットに公開する (--tunnel だけなら auto)
+    #[arg(long, value_enum, value_name = "方法", num_args = 0..=1, default_missing_value = "auto")]
+    pub tunnel: Option<Via>,
     /// 合言葉 (招待 URL の #pw=... に入る)
     #[arg(long)]
     pub password: Option<String>,
@@ -149,7 +159,7 @@ impl Default for HostArgs {
         HostArgs {
             port: 7777,
             bind: IpAddr::from([0, 0, 0, 0]),
-            tunnel: false,
+            tunnel: None,
             password: None,
             bots: 0,
             bot_skill: 3,
@@ -428,6 +438,13 @@ async fn host(args: HostArgs) -> i32 {
         );
         return 1;
     }
+    let space = crate::codespace::Codespace::here();
+    if args.tunnel == Some(Via::Codespaces) && space.is_none() {
+        eprintln!(
+            "error: --tunnel codespaces は GitHub Codespaces の中でだけ使えます (ほかでは --tunnel cloudflare)"
+        );
+        return 1;
+    }
     let skin = match args.skin.as_deref().map(open_skin).transpose() {
         Ok(s) => s,
         Err(e) => {
@@ -574,8 +591,7 @@ async fn host(args: HostArgs) -> i32 {
     if let Some(url) = &lan {
         println!("  LAN:      {url}");
     }
-    let space = crate::codespace::Codespace::here();
-    if args.tunnel {
+    if args.tunnel.is_some() {
         println!("  インターネット: 準備中… (開けるようになったら、下に URL を出します)");
     } else if space.is_some() {
         println!(
@@ -587,7 +603,7 @@ async fn host(args: HostArgs) -> i32 {
     let addresses = nearby.into_iter().chain([join_url(Reach::Local, local)]);
     let here = admin_port.is_none().then(|| format!("/{pw_frag}"));
     join.change(|j| *j = (addresses.collect(), here));
-    if !args.no_ai && !args.tunnel {
+    if !args.no_ai && args.tunnel.is_none() {
         tell_ai(&join);
     }
     // Where the admin page is.
@@ -644,8 +660,10 @@ async fn host(args: HostArgs) -> i32 {
     spawn_terminal(ev_tx, bases, gate);
     // (The port of the codespace that is to be closed at the end.)
     let opened = Arc::new(AtomicBool::new(false));
-    if args.tunnel {
-        tokio::spawn(internet(way.clone(), space.clone(), opened.clone(), tunnel));
+    if let Some(via) = args.tunnel {
+        let space = space.clone().filter(|_| via != Via::Cloudflare);
+        let (way, opened) = (way.clone(), opened.clone());
+        tokio::spawn(internet(way, via, space, opened, tunnel));
     }
     if let (Some(p), true) = (admin_port, args.admin_tunnel) {
         tokio::spawn(admin_internet(way, p));
@@ -749,10 +767,12 @@ fn tell_ai(join: &Join) {
     }
 }
 
-/// `--tunnel`: lets people in from the internet, and says where. `opened`:
-/// the codespace's port was closed before. `tunnel`: it is by cloudflared.
+/// `--tunnel`: lets people in from the internet, and says where: by the port
+/// of `space`, if there is one, else by cloudflared. `opened`: that port was
+/// closed before. `tunnel`: it is by cloudflared.
 async fn internet(
     way: Way,
+    via: Via,
     space: Option<crate::codespace::Codespace>,
     opened: Arc<AtomicBool>,
     tunnel: Arc<AtomicBool>,
@@ -772,6 +792,13 @@ async fn internet(
                     way.port,
                     space.url(way.port)
                 );
+                if via == Via::Codespaces {
+                    eprintln!("  (Cloudflare で公開するには --tunnel cloudflare)");
+                    if way.ai {
+                        tell_ai(&way.join);
+                    }
+                    return;
+                }
                 eprintln!("  インターネット: 代わりに cloudflared で試します");
             }
         }
