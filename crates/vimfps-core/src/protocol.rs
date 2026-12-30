@@ -713,6 +713,12 @@ pub enum AdminOut {
         #[serde(default)]
         join_here: Option<String>,
     },
+    /// Where players join has changed (an address on the internet has come,
+    /// or gone).
+    AdminJoin {
+        join: Vec<JoinUrl>,
+        join_here: Option<String>,
+    },
     AdminState {
         #[serde(flatten)]
         state: Box<AdminState>,

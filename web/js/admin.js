@@ -133,6 +133,11 @@ function onMessage(m) {
     case 'admin_welcome':
       onWelcome(m);
       break;
+    case 'admin_join':
+      // (An address on the internet has come, or gone.)
+      S.join = joinUrls(m);
+      renderJoin();
+      break;
     case 'admin_state':
       onState(m);
       break;

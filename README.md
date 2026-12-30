@@ -63,8 +63,15 @@ vimfps host
 vimfps host --tunnel --password 合言葉
 ```
 
-`https://….trycloudflare.com/#pw=合言葉` という URL (と QR コード) が出るので、それを共有します。
+`https://….trycloudflare.com/#pw=合言葉 (開けます)` という URL (と QR コード) が出るので、それを共有します。
 URL は起動のたびに変わります。
+
+- URL は、**本当に開けるようになってから**出します。それまでは「まだ開けません」と、たった時間を表示します。Cloudflare の側で、URL が使えるようになるまで数分、長いと 20 分以上かかることがあるためです ([cloudflared の報告](https://github.com/cloudflare/cloudflared/issues/1835))。止めると最初からやり直しなので、そのまま待ってください
+- リンクを作れなかったときや、途中で切れたときは、自動で作り直します
+
+**GitHub Codespaces の中**では、cloudflared は要りません。同じ `vimfps host --tunnel` で、Codespaces のポートを公開し、`https://….app.github.dev/#pw=合言葉` という URL を数秒で出します。
+ブラウザーで初めて開くと GitHub の確認画面が出るので、Continue で進みます。`Ctrl+C` で終えると、ポートは非公開に戻ります (ターミナルごと閉じたときは戻らないので、「ポート」タブで戻してください)。
+公開できないときは、手で公開する方法を案内し、cloudflared で試します。
 
 合言葉は、短い数字より、長めの言葉が安全です。5 回続けて間違えると、同じ接続元 (IP アドレス) からは 12 秒に 1 回しか試せなくなります。ほかの人や AI の参加は止まりません。
 
@@ -145,7 +152,7 @@ vimfps host --admin-port 7778                  # 管理ページは 7778 だけ 
 vimfps host --tunnel --admin-tunnel            # 参加者用と管理用に別々の Quick Tunnel
 ```
 
-- Codespaces では、参加者用のポート (7777) を公開にし、管理用のポート (7778) は**非公開のまま**にします。非公開のポートは Codespace の持ち主しか開けないので、鍵と合わせて二重に守られます
+- Codespaces では、`vimfps host --tunnel --admin-port 7778` とします。参加者用のポート (7777) だけを公開し、管理用のポート (7778) は**非公開のまま**です。非公開のポートは Codespace の持ち主しか開けないので、鍵と合わせて二重に守られます
 - Codespaces のように、全員が同じ接続元に見えることがある使い方では、合言葉や鍵の間違いは、全員を合わせて 1 分に 30 回までです。超えると、数秒待つことがあります
 - `--admin-tunnel` は管理ページ用の Quick Tunnel をもう 1 つ起動し、その URL を表示します (参加者用の URL では管理できません)
 - `--autostart` にすると以前の動き (起動したら試合が始まり、結果のあと自動で次の試合) になります
@@ -171,7 +178,7 @@ vimfps host --set theme=gta6 fov=90 nocompass   # いくつでも
 |---|---|
 | `--port 7777` | 待ち受けポート |
 | `--bind 127.0.0.1` | LAN に公開しない |
-| `--tunnel` | Cloudflare Quick Tunnel で公開 |
+| `--tunnel` | インターネットに公開 (Cloudflare Quick Tunnel。GitHub Codespaces の中では Codespaces のポート) |
 | `--password PW` | 合言葉 (URL の `#pw=` で渡す) |
 | `--bots N` | bot を入れる (0〜500。150 体を超えるとホストの処理が追いつかず、試合がゆっくりになります) |
 | `--bot-skill 1〜5` | bot の強さ (下の表) |
@@ -240,7 +247,7 @@ Claude Code や Muse のような AI が、プレイヤーとして試合に参�
 | Claude Code (URL で) | `claude mcp add --transport http vimfps http://localhost:7777/mcp` |
 | Claude Code (コマンドで) | `claude mcp add vimfps -- vimfps mcp` |
 | Claude Desktop など | 設定ファイルの `mcpServers` に `"vimfps": {"command": "vimfps", "args": ["mcp"]}` |
-| URL を登録できる AI | `https://….trycloudflare.com/mcp` を登録 |
+| URL を登録できる AI | ホストの端末の「AI:」に出る URL (`https://….trycloudflare.com/mcp` や `https://….app.github.dev/mcp`) を登録 |
 
 - `vimfps mcp` は、AI のプログラムが自分で起動する形です。**試合の URL を会話の中で伝えられる**ので、起動のたびに URL が変わるトンネルでも登録し直さずに済みます (「https://….trycloudflare.com/#pw=合言葉 の試合に参加して」)。何も言わなければ、このパソコンのホストに参加します
 - Claude Code は、道具を使うたびに許可を聞きます。`/permissions` で `mcp__vimfps__*` を許可しておくと、止まらずに遊べます

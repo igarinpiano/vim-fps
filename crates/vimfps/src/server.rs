@@ -6,6 +6,7 @@
 
 use crate::guard::{Guard, No, Visitor, Waiting};
 use crate::shared::Catalog;
+use crate::tunnel::Sure;
 use axum::Router;
 use axum::extract::ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
@@ -17,6 +18,7 @@ use std::io::BufRead;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use vimfps_core::protocol::{AdminMsg, AdminOut, JoinUrl, Reach, Specs};
@@ -30,7 +32,8 @@ pub struct HostArgs {
     /// 待ち受けアドレス (LAN に公開しないなら 127.0.0.1)
     #[arg(long, default_value = "0.0.0.0")]
     pub bind: IpAddr,
-    /// Cloudflare Quick Tunnel でインターネットに公開する (cloudflared が必要)
+    /// インターネットに公開する (Cloudflare Quick Tunnel。cloudflared が必要。
+    /// GitHub Codespaces の中では、Codespaces のポートを公開する)
     #[arg(long)]
     pub tunnel: bool,
     /// 合言葉 (招待 URL の #pw=... に入る)
@@ -253,6 +256,8 @@ pub enum Event {
     },
     AdminMsg(u32, AdminMsg),
     AdminLeave(u32),
+    /// Where players join has changed: the open admin pages are told.
+    Addresses,
     /// A line typed into the host's terminal.
     Terminal {
         line: String,
@@ -264,7 +269,8 @@ pub enum Event {
 struct AppState {
     events: mpsc::Sender<Event>,
     info: Arc<serde_json::Value>,
-    tunnel: bool,
+    /// Behind cloudflared: who calls is in a header of its.
+    tunnel: Arc<AtomicBool>,
     web: crate::webclient::Shared,
     /// `--skin DIR`, resolved (files are read from disk on each request, so
     /// edits show on the next reload).
@@ -282,9 +288,38 @@ struct AppState {
 
 pub type Status = Arc<std::sync::RwLock<Arc<str>>>;
 
-/// Where players join, for the admin page (known once the tunnel is up,
-/// before anybody is let in).
-pub type Join = Arc<std::sync::OnceLock<(Vec<JoinUrl>, Option<String>)>>;
+/// Where players join, for the admin page and for AI players: the addresses,
+/// the one that gets farthest first, and what to add to the admin page's own
+/// (see `AdminWelcome`). The one on the internet comes later, or goes.
+#[derive(Clone, Default)]
+pub struct Join(Arc<std::sync::RwLock<(Vec<JoinUrl>, Option<String>)>>);
+
+impl Join {
+    pub fn now(&self) -> (Vec<JoinUrl>, Option<String>) {
+        let v = self.0.read();
+        v.unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    fn change(&self, how: impl FnOnce(&mut (Vec<JoinUrl>, Option<String>))) {
+        let v = self.0.write();
+        how(&mut v.unwrap_or_else(std::sync::PoisonError::into_inner));
+    }
+
+    /// The address on the internet from now on (None: there is none).
+    pub fn internet(&self, url: Option<String>) {
+        self.change(|(urls, _)| {
+            urls.retain(|j| j.reach != Reach::Internet);
+            if let Some(url) = url {
+                urls.insert(0, join_url(Reach::Internet, url));
+            }
+        });
+    }
+}
+
+fn join_url(reach: Reach, url: String) -> JoinUrl {
+    let qr = crate::tunnel::qr_rows(&url);
+    JoinUrl { reach, url, qr }
+}
 
 /// The skin folder: resolved, with a readable skin.json. Returns (folder,
 /// the skin's name).
@@ -453,11 +488,12 @@ async fn host(args: HostArgs) -> i32 {
     let gate = Arc::new(crate::admin::Gate::new(admins));
     let guard = Arc::new(Guard::new(cfg.password.clone()));
     let status: Status = Arc::new(std::sync::RwLock::new(Arc::from("{}")));
+    let tunnel = Arc::new(AtomicBool::new(false));
     let state = AppState {
         web: web.clone(),
         events: ev_tx.clone(),
         info: Arc::new(info),
-        tunnel: args.tunnel,
+        tunnel: tunnel.clone(),
         skin: skin.as_ref().map(|(root, _)| Arc::new(root.clone())),
         gate: gate.clone(),
         guard: guard.clone(),
@@ -485,7 +521,7 @@ async fn host(args: HostArgs) -> i32 {
     let door = crate::ai::mcp::Door {
         hub: Arc::new(crate::ai::Hub::new(ev_tx.clone(), ai, guard)),
         join: join.clone(),
-        tunnel: args.tunnel,
+        tunnel: tunnel.clone(),
     };
     let mcp = Router::new()
         .route(
@@ -516,7 +552,7 @@ async fn host(args: HostArgs) -> i32 {
             .route("/server-info.json", get(server_info))
             .fallback(static_file)
             .with_state(AppState {
-                tunnel: args.admin_tunnel,
+                tunnel: Arc::new(AtomicBool::new(args.admin_tunnel)),
                 admin: true,
                 admin_root: true,
                 ..state.clone()
@@ -538,67 +574,42 @@ async fn host(args: HostArgs) -> i32 {
     if let Some(url) = &lan {
         println!("  LAN:      {url}");
     }
-    let tunnel = if args.tunnel {
-        crate::tunnel::start(args.port, pw_frag.clone(), "インターネット", true).await
-    } else {
-        None
-    };
-    let internet = tunnel.as_ref().and_then(|(_, url)| url.clone());
-    let mut addresses = Vec::new();
-    for (reach, url) in [
-        (Reach::Internet, internet.map(|u| format!("{u}/{pw_frag}"))),
-        (Reach::Lan, lan),
-        (
-            Reach::Local,
-            Some(format!("http://localhost:{}/{pw_frag}", args.port)),
-        ),
-    ] {
-        if let Some(url) = url {
-            let qr = crate::tunnel::qr_rows(&url);
-            addresses.push(JoinUrl { reach, url, qr });
-        }
+    let space = crate::codespace::Codespace::here();
+    if args.tunnel {
+        println!("  インターネット: 準備中… (開けるようになったら、下に URL を出します)");
+    } else if space.is_some() {
+        println!(
+            "  インターネット: まだ入れません (GitHub Codespaces の中です。--tunnel を付けると公開します)"
+        );
     }
-    if !args.no_ai {
-        // (The address that gets farthest.)
-        for url in addresses.iter().take(1).filter_map(|a| mcp_url(&a.url)) {
-            println!("  AI:       {url} (MCP。AI に渡すと試合に参加できます)");
-        }
-    }
+    let local = format!("http://localhost:{}/{pw_frag}", args.port);
+    let nearby = lan.map(|u| join_url(Reach::Lan, u));
+    let addresses = nearby.into_iter().chain([join_url(Reach::Local, local)]);
     let here = admin_port.is_none().then(|| format!("/{pw_frag}"));
-    let _ = join.set((addresses, here));
+    join.change(|j| *j = (addresses.collect(), here));
+    if !args.no_ai && !args.tunnel {
+        tell_ai(&join);
+    }
     // Where the admin page is.
-    let mut admin_bases: Vec<String> = Vec::new();
-    match admin_port {
+    let bases = match admin_port {
         Some(p) => {
             let host = if args.admin_bind.is_unspecified() || args.admin_bind.is_loopback() {
                 "localhost".to_string()
             } else {
                 args.admin_bind.to_string()
             };
-            admin_bases.push(format!("http://{host}:{p}/admin.html"));
+            // (A forwarded port that only the codespace's owner can open.)
+            let mine = space.as_ref().filter(|_| args.admin_bind.is_loopback());
+            let mine = mine.map(|s| format!("{}/admin.html", s.url(p)));
+            let first = format!("http://{host}:{p}/admin.html");
+            [Some(first), mine].into_iter().flatten().collect()
         }
-        None => {
-            admin_bases.push(format!("http://localhost:{}/admin.html", args.port));
-            if let Some(url) = tunnel.as_ref().and_then(|(_, u)| u.clone()) {
-                admin_bases.push(format!("{url}/admin.html"));
-            }
-        }
-    }
-    let admin_tunnel = match (admin_port, args.admin_tunnel) {
-        (Some(p), true) => {
-            let t = crate::tunnel::start(p, String::new(), "管理ページのトンネル", false).await;
-            if let Some(url) = t.as_ref().and_then(|(_, u)| u.clone()) {
-                admin_bases.push(format!("{url}/admin.html"));
-            }
-            t
-        }
-        _ => None,
+        None => vec![format!("http://localhost:{}/admin.html", args.port)],
     };
-    let _tunnels = (tunnel, admin_tunnel);
-    let admin_urls = admin_urls(&admin_bases, gate.admins());
-    for line in admin_lines(&admin_bases, gate.admins(), false) {
+    for line in admin_lines(&bases, gate.admins(), false) {
         println!("{line}");
     }
+    let bases = Arc::new(std::sync::RwLock::new(bases));
     if !args.no_update_check && std::env::var_os("VIMFPS_NO_UPDATE_CHECK").is_none() {
         tokio::task::spawn_blocking(crate::update::notify_if_newer);
     }
@@ -620,7 +631,25 @@ async fn host(args: HostArgs) -> i32 {
         println!("--autostart: 試合は自動で始まり、続けて次の試合へ進みます");
     }
     println!("この端末で help と入力すると管理コマンドの一覧が出ます。Ctrl+C で終了します");
-    spawn_terminal(ev_tx, admin_urls);
+    let way = Way {
+        port: args.port,
+        frag: pw_frag,
+        join,
+        events: ev_tx.clone(),
+        ai: !args.no_ai,
+        admin: admin_port.is_none(),
+        gate: gate.clone(),
+        bases: bases.clone(),
+    };
+    spawn_terminal(ev_tx, bases, gate);
+    // (The port of the codespace that is to be closed at the end.)
+    let opened = Arc::new(AtomicBool::new(false));
+    if args.tunnel {
+        tokio::spawn(internet(way.clone(), space.clone(), opened.clone(), tunnel));
+    }
+    if let (Some(p), true) = (admin_port, args.admin_tunnel) {
+        tokio::spawn(admin_internet(way, p));
+    }
     if let (Some(listener), Some(app)) = (admin_listener, admin_app) {
         tokio::spawn(async move {
             let _ = axum::serve(
@@ -642,8 +671,152 @@ async fn host(args: HostArgs) -> i32 {
         eprintln!("error: {e}");
         return 1;
     }
+    if let Some(space) = space.filter(|_| opened.load(Relaxed)) {
+        space.close(args.port).await;
+    }
     println!("終了しました");
     0
+}
+
+/// What the ways in from the internet need to tell of themselves.
+#[derive(Clone)]
+struct Way {
+    port: u16,
+    /// `#pw=...`
+    frag: String,
+    join: Join,
+    events: mpsc::Sender<Event>,
+    ai: bool,
+    /// The players' port has the admin page, too.
+    admin: bool,
+    gate: Arc<crate::admin::Gate>,
+    /// Where the admin page is.
+    bases: Bases,
+}
+
+type Bases = Arc<std::sync::RwLock<Vec<String>>>;
+
+impl Way {
+    /// The admin page is at `url`, too.
+    fn admin_at(&self, url: &str) {
+        let base = format!("{url}/admin.html");
+        for line in admin_lines(std::slice::from_ref(&base), self.gate.admins(), false) {
+            println!("{line}");
+        }
+        if let Ok(mut b) = self.bases.write() {
+            b.push(base);
+        }
+    }
+
+    /// People can join at `url` now. `note`: what else there is to know.
+    async fn open(&self, url: &str, sure: Sure, note: &str) {
+        let full = format!("{url}/{}", self.frag);
+        println!(
+            "  インターネット: {full} ({})",
+            match sure {
+                Sure::Yes => "開けます",
+                Sure::No => "開けるかを確かめられませんでした。開けないときは、少し待ってください",
+            }
+        );
+        if let Some(qr) = crate::tunnel::qr_text(&full) {
+            println!("{qr}");
+        }
+        println!("  ({note})");
+        self.join.internet(Some(full));
+        if self.ai {
+            tell_ai(&self.join);
+        }
+        if self.admin {
+            self.admin_at(url);
+        }
+        let _ = self.events.send(Event::Addresses).await;
+    }
+
+    /// That address is gone.
+    async fn gone(&self, url: &str) {
+        self.join.internet(None);
+        if let Ok(mut b) = self.bases.write() {
+            b.retain(|b| !b.starts_with(url));
+        }
+        let _ = self.events.send(Event::Addresses).await;
+    }
+}
+
+/// Where AI players connect, by the address that gets farthest.
+fn tell_ai(join: &Join) {
+    if let Some(url) = join.now().0.first().and_then(|j| mcp_url(&j.url)) {
+        println!("  AI:       {url} (MCP。AI に渡すと試合に参加できます)");
+    }
+}
+
+/// `--tunnel`: lets people in from the internet, and says where. `opened`:
+/// the codespace's port was closed before. `tunnel`: it is by cloudflared.
+async fn internet(
+    way: Way,
+    space: Option<crate::codespace::Codespace>,
+    opened: Arc<AtomicBool>,
+    tunnel: Arc<AtomicBool>,
+) {
+    if let Some(space) = space {
+        match space.open(way.port).await {
+            Ok(new) => {
+                opened.store(new, Relaxed);
+                let note = "GitHub Codespaces のポートを公開しました。ブラウザーで初めて開くと出る確認画面は Continue で進めます";
+                way.open(&space.url(way.port), Sure::Yes, note).await;
+                return;
+            }
+            Err(e) => {
+                eprintln!("  インターネット: Codespaces のポートを公開できませんでした: {e}");
+                eprintln!(
+                    "  (「ポート」タブで {} を右クリックし、「ポートの表示範囲」を Public にすると、{} で入れます)",
+                    way.port,
+                    space.url(way.port)
+                );
+                eprintln!("  インターネット: 代わりに cloudflared で試します");
+            }
+        }
+    }
+    tunnel.store(true, Relaxed);
+    let (tx, mut news) = mpsc::channel::<crate::tunnel::News>(4);
+    let told = async {
+        let mut last: Option<String> = None;
+        while let Some(n) = news.recv().await {
+            match n {
+                Some((url, sure)) => {
+                    let note = "Quick Tunnel の URL は起動のたびに変わります";
+                    way.open(&url, sure, note).await;
+                    last = Some(url);
+                }
+                None => {
+                    if let Some(url) = last.take() {
+                        way.gone(&url).await;
+                    }
+                }
+            }
+        }
+    };
+    tokio::join!(crate::tunnel::keep(way.port, "インターネット", tx), told);
+    if way.ai {
+        tell_ai(&way.join);
+    }
+}
+
+/// `--admin-tunnel`: the same for the admin page on a port of its own.
+async fn admin_internet(way: Way, port: u16) {
+    let (tx, mut news) = mpsc::channel::<crate::tunnel::News>(4);
+    let told = async {
+        let mut last: Option<String> = None;
+        while let Some(n) = news.recv().await {
+            if let (Some(url), Ok(mut b)) = (last.take(), way.bases.write()) {
+                b.retain(|b| !b.starts_with(&url));
+            }
+            if let Some((url, _)) = n {
+                way.admin_at(&url);
+                last = Some(url);
+            }
+        }
+    };
+    tokio::join!(crate::tunnel::keep(port, "管理ページのトンネル", tx), told);
 }
 
 /// The address other machines on the LAN reach this one at (no packet is
@@ -700,7 +873,7 @@ fn admin_lines(bases: &[String], admins: &[crate::admin::Admin], with_keys: bool
 
 /// Lines typed into the terminal, read on a thread of their own (a read
 /// that never ends must not hold up the exit).
-fn spawn_terminal(events: mpsc::Sender<Event>, urls: Vec<String>) {
+fn spawn_terminal(events: mpsc::Sender<Event>, bases: Bases, gate: Arc<crate::admin::Gate>) {
     let (tx, mut rx) = mpsc::channel::<String>(16);
     let _ = std::thread::Builder::new()
         .name("terminal".into())
@@ -717,7 +890,8 @@ fn spawn_terminal(events: mpsc::Sender<Event>, urls: Vec<String>) {
                 "" => continue,
                 "help" | "h" | "?" => println!("{}", crate::admin::HELP),
                 "admins" | "keys" => {
-                    for u in &urls {
+                    let at = bases.read().map(|b| b.clone()).unwrap_or_default();
+                    for u in admin_urls(&at, gate.admins()) {
                         println!("{u}");
                     }
                 }
@@ -872,7 +1046,7 @@ async fn ws_handler(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    let who = Visitor::new(peer.ip(), &headers, st.tunnel);
+    let who = Visitor::new(peer.ip(), &headers, st.tunnel.load(Relaxed));
     let waiting = st.guard.enter(who);
     ws.max_message_size(8 * 1024)
         .max_frame_size(8 * 1024)
@@ -903,7 +1077,7 @@ async fn admin_ws_handler(
     if !st.admin {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     }
-    let who = Visitor::new(peer.ip(), &headers, st.tunnel);
+    let who = Visitor::new(peer.ip(), &headers, st.tunnel.load(Relaxed));
     let waiting = st.guard.enter(who);
     ws.max_message_size(8 * 1024)
         .max_frame_size(8 * 1024)
@@ -1134,11 +1308,8 @@ fn run_line(
     match line.split_whitespace().next() {
         Some("status" | "s") => return Ok(crate::admin::status(&admin_state(room, pings))),
         Some("ai") => {
-            let urls: Vec<String> = around
-                .join
-                .get()
-                .map(|(a, _)| a.iter().filter_map(|j| mcp_url(&j.url)).collect())
-                .unwrap_or_default();
+            let (urls, _) = around.join.now();
+            let urls: Vec<String> = urls.iter().filter_map(|j| mcp_url(&j.url)).collect();
             let word = line.trim().trim_start_matches("ai").trim();
             return crate::admin::ai(room, &around.ai, &urls, word);
         }
@@ -1216,7 +1387,7 @@ pub async fn game_loop(
                     Event::AdminJoin { name, tx, reply } => {
                         let aid = next_admin;
                         next_admin += 1;
-                        let (addresses, here) = join.get().cloned().unwrap_or_default();
+                        let (addresses, here) = join.now();
                         let welcome = AdminOut::AdminWelcome {
                             name: name.clone(),
                             server: server_name.clone(),
@@ -1236,6 +1407,14 @@ pub async fn game_loop(
                     }
                     Event::AdminLeave(aid) => {
                         admins.remove(&aid);
+                    }
+                    Event::Addresses => {
+                        let (addresses, here) = join.now();
+                        if let Some(m) = json(&AdminOut::AdminJoin { join: addresses, join_here: here }) {
+                            for a in admins.values() {
+                                let _ = a.tx.try_send(m.clone());
+                            }
+                        }
                     }
                     Event::AdminMsg(aid, msg) => {
                         let Some(name) = admins.get(&aid).map(|a| a.name.clone()) else { continue };
