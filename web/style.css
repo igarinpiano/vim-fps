@@ -516,6 +516,11 @@ body.touch #balloons { bottom: 380px; }
   /* (Beside them, clear of the keys on the left.) */
   body.touch #progress { left: 200px; top: 58%; width: 160px; min-width: 0; transform: none; }
   body.touch #progress .xpbar { width: 100%; }
+  /* The results have what there is between the two hands, over the rest that
+     is up there; the table gives way, and scrolls. */
+  body.touch #resultwin:not(.hidden) { top: calc(var(--bar-top) + 8px); left: 140px; right: 192px; min-width: 0; max-width: none; transform: none; z-index: 19; display: flex; flex-direction: column; max-height: calc(100% - var(--bar) - var(--bar-top) - 16px); box-sizing: border-box; }
+  body.touch #resultwin .body { display: flex; flex-direction: column; min-height: 0; }
+  body.touch #result-scroll { max-height: none; min-height: 54px; }
   /* The list of themes has its place between the two hands. */
   body.touch #themewin { left: 200px; right: 126px; width: auto; transform: none; max-height: calc(100vh - var(--bar) - var(--bar-top) - 16px); }
 }

@@ -152,3 +152,49 @@ test('a theme tried on while the host sets one does not stay', () => {
   s.share([]);
   assert.equal(s.get('theme'), 'mac');
 });
+
+test('in a replay they are only how it was: what is set here goes over them', () => {
+  const b = browser();
+  const s = b.load();
+  s.command('fov=100 nocompass');
+  s.share(['theme=95', 'fov=70', 'nouserskin', 'minimap=on'], true);
+  assert.deepEqual([s.get('theme'), s.get('fov'), s.get('userskin')], ['95', 70, false]);
+  assert.match(s.command('fov').lines[0], /fov=70 {2}\(リプレイのホスト。自分の設定: fov=100\)/);
+  // From what one sees; and it is one's own from then on, and kept.
+  const heard = [];
+  s.onChange((k, v) => heard.push([k, v]));
+  let r = s.command('fov+=5');
+  assert.deepEqual([r.changed, r.held, s.get('fov'), s.own('fov')], [['fov'], [], 75, 75]);
+  assert.equal(b.load().get('fov'), 75);
+  s.command('userskin!');
+  assert.deepEqual([s.get('userskin'), s.isShared('userskin')], [true, false]);
+  assert.deepEqual(heard, [['fov', 75], ['userskin', true]]);
+  // The very one that one has oneself counts too.
+  r = s.command('theme=xp');
+  assert.deepEqual([r.changed, r.same, s.get('theme')], [['theme'], [], 'xp']);
+  assert.deepEqual(s.sharedWords(), ['minimap=on']);
+  // The host changes something in the middle: not what one has set here.
+  s.share(['theme=gta6', 'fov=60', 'nominimap', 'minimap=off', 'noworldtheme'], true);
+  assert.deepEqual([s.get('theme'), s.get('fov'), s.get('minimap'), s.get('worldtheme')], ['xp', 75, 'off', false]);
+  // The next replay starts from the beginning.
+  s.share([]);
+  assert.deepEqual([s.get('theme'), s.get('fov'), s.get('worldtheme')], ['xp', 75, true]);
+  s.share(['theme=gta6'], true);
+  assert.equal(s.get('theme'), 'gta6');
+  assert.ok(s.command('all&').changed.includes('theme'));
+  assert.equal(s.get('theme'), 'xp');
+});
+
+test('a theme tried on in a replay goes back to that of the replay', () => {
+  const b = browser();
+  const s = b.load();
+  s.command('theme=mac');
+  s.share(['theme=95'], true);
+  s.set('theme', 'gta6', false);
+  assert.equal(s.get('theme'), 'gta6');
+  s.putBack('theme', 'mac', '95');
+  assert.deepEqual([s.get('theme'), s.own('theme'), s.isLent('theme')], ['95', 'mac', true]);
+  s.share(['theme=vim'], true);
+  assert.equal(s.get('theme'), 'vim');
+  assert.equal(b.load().get('theme'), 'mac');
+});

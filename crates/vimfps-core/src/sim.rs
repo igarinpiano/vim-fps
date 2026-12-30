@@ -3468,10 +3468,10 @@ impl Room {
         }
     }
 
-    /// The welcome for those who watch a replay: as nobody (0). (What the
-    /// host sets for everyone is for those who are here.)
+    /// The welcome for those who watch a replay: as nobody (0). (With what
+    /// the host has set for everyone: it is how the match looked.)
     pub fn welcome_to_replay(&self) -> ServerMsg {
-        self.welcome(0, true, Vec::new())
+        self.welcome(0, true, self.cfg.shared.clone())
     }
 
     /// Everything as it is right now, to be written down (replay.rs): as

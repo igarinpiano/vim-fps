@@ -131,6 +131,10 @@ export class Settings {
     for (const [k, o] of Object.entries(OPTIONS)) this.values[k] = o.def;
     // What the host sets for everyone (share).
     this.shared = {};
+    // Whether that is only how it was (a replay): what is set here goes over
+    // it, and which options that has been.
+    this.lent = false;
+    this.taken = new Set();
     this.listeners = [];
     // What was set here since the last save.
     this.unsaved = new Set();
@@ -154,6 +158,10 @@ export class Settings {
 
   /// `keep`: false for one that is only tried on, and not to be saved.
   set(k, v, keep = true) {
+    if (this.lent) {
+      delete this.shared[k];
+      this.taken.add(k);
+    }
     this.values[k] = v;
     if (keep) this.unsaved.add(k);
     if (!this.isShared(k)) for (const fn of this.listeners) fn(k, v);
@@ -163,15 +171,19 @@ export class Settings {
   /// (['theme=95', 'nocompass']; none: nothing). It goes over what is set
   /// here, which stays as it is underneath: in `values`, in the storage, in
   /// .vimfpsrc; and it is in force again once this is called without it.
-  share(words) {
+  /// `lent`: of a match that is only watched again. Whoever watches may set
+  /// it otherwise, and then it stays so.
+  share(words, lent = false) {
     const was = Object.keys(OPTIONS).map((k) => [k, this.get(k)]);
     const theirs = new Settings(null);
     this.shared = {};
+    if (!lent) this.taken.clear();
+    this.lent = lent;
     for (const w of words) {
       const r = theirs.command([w]);
       if (r.error) continue;
       for (const k of [...r.changed, ...r.same]) {
-        if (Object.hasOwn(OPTIONS, k) && !OPTIONS[k].own) this.shared[k] = theirs.get(k);
+        if (Object.hasOwn(OPTIONS, k) && !OPTIONS[k].own && !this.taken.has(k)) this.shared[k] = theirs.get(k);
       }
     }
     for (const [k, v] of was) {
@@ -181,6 +193,27 @@ export class Settings {
 
   isShared(k) {
     return k === 'smooth' ? SMOOTH_GROUP.some((g) => this.isShared(g)) : Object.hasOwn(this.shared, k);
+  }
+
+  /// Whether it is from a replay, and one's own word takes its place.
+  isLent(k) {
+    return this.lent && this.isShared(k);
+  }
+
+  /// What `:set` starts from (`+=`, `!`): what one sees, where one's own is
+  /// what counts.
+  base(k) {
+    return this.isLent(k) ? this.get(k) : this.own(k);
+  }
+
+  /// One that was tried on goes back: `own` is what is set here, `theirs`
+  /// (null: none) what a replay had over it.
+  putBack(k, own, theirs) {
+    this.set(k, own, false);
+    if (theirs === null) return;
+    this.taken.delete(k);
+    this.shared[k] = theirs;
+    for (const fn of this.listeners) fn(k, theirs);
   }
 
   /// All that is shared, as words of `:set`.
@@ -241,7 +274,7 @@ export class Settings {
   /// ... and, where that is the host's, with your own beside it.
   line(k) {
     const own = this.format(k, this.own(k)).trim();
-    return `${this.format(k)}${this.isShared(k) ? `  (ホスト。自分の設定: ${own})` : ''}`;
+    return `${this.format(k)}${this.isShared(k) ? `  (${this.lent ? 'リプレイの' : ''}ホスト。自分の設定: ${own})` : ''}`;
   }
 
   /// The options that differ from their defaults, as `:set` arguments
@@ -296,7 +329,7 @@ export class Settings {
 
   /// Sets an option, unless it is so already.
   put(k, v, changed, same) {
-    if (this.values[k] === v) {
+    if (this.values[k] === v && !this.isLent(k)) {
       same.push(k);
       return;
     }
@@ -311,7 +344,7 @@ export class Settings {
     }
     if (tok === 'all&') {
       for (const [k, o] of Object.entries(OPTIONS)) {
-        if (this.values[k] !== o.def) this.put(k, o.def, changed, same);
+        if (this.values[k] !== o.def || this.isLent(k)) this.put(k, o.def, changed, same);
         // (Another tab may have stored one that is as it was here.)
         this.unsaved.add(k);
       }
@@ -342,10 +375,10 @@ export class Settings {
         lines.push(this.line('smooth'));
         return null;
       } else if (op === '&') v = true;
-      else if (op === '!' || inv) v = !this.own('smooth');
+      else if (op === '!' || inv) v = !this.base('smooth');
       else if (!op) v = !neg;
       else return `E474: Invalid argument: ${tok} (smooth / nosmooth)`;
-      const left = SMOOTH_GROUP.filter((g) => this.values[g] !== v);
+      const left = SMOOTH_GROUP.filter((g) => this.values[g] !== v || this.isLent(g));
       if (!left.length) same.push('smooth');
       for (const g of left) this.put(g, v, changed, same);
       return null;
@@ -362,7 +395,7 @@ export class Settings {
     }
     if (o.type === 'bool') {
       let v;
-      if (op === '!' || inv) v = !this.values[name];
+      if (op === '!' || inv) v = !this.base(name);
       else if (!op) v = !neg;
       // (As in Vim: on and off are names of their own.)
       else return `E474: Invalid argument: ${tok} (${name} / no${name})`;
@@ -379,7 +412,7 @@ export class Settings {
     if (o.type === 'number') {
       const n = val === 'inf' ? Infinity : Number(val);
       if (val === '' || Number.isNaN(n)) return `E521: Number required after =: ${tok}`;
-      const cur = this.values[name];
+      const cur = this.base(name);
       if (op === '+=') v = cur + n;
       else if (op === '-=') v = cur - n;
       else if (op === '^=') v = cur * n;

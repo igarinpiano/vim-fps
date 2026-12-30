@@ -236,6 +236,8 @@ export class Replay {
     /// Who fell when: [ms, { killer, victim, … }].
     this.kills = of('kill');
     this.end = of('match_end')[0] || null;
+    /// What the host set for everyone, from when: [ms, words of `:set`].
+    this.shared = [[0, header.welcome.shared || []], ...of('shared').map(([t, m]) => [t, m.set])];
     this.names = new Map();
     for (const [, m] of [...of('roster'), ...of('roster+')]) for (const p of m.players || m.new) this.names.set(p.id, p);
   }
@@ -291,12 +293,14 @@ export function momentOf(block, i) {
 
 export class ReplayPlayer {
   /// onmessage: what a host would say. onjump: the time is another now, and
-  /// what was on the way (bullets, marks) is not of it.
+  /// what was on the way (bullets, marks) is not of it. onkill: it is that of
+  /// this kill, a little before it.
   constructor(replay) {
     this.replay = replay;
     this.onmessage = () => {};
     this.onclose = () => {};
     this.onjump = () => {};
+    this.onkill = () => {};
     this.stats = { bytesIn: 0, bytesOut: 0, msgsIn: 0, msgsOut: 0, kind: 'リプレイ', url: null };
     /// Where it is (ms).
     this.at = 0;
@@ -367,6 +371,7 @@ export class ReplayPlayer {
       if (m.t === 'roster' || m.t === 'pickups') last[m.t] = m;
     }
     for (const m of Object.values(last)) this.say(m);
+    if (this.replay.shared.length > 1) this.say({ t: 'shared', set: this.replay.shared[lastUpTo(this.replay.shared, this.at, (x) => x[0])][1] });
     this.show();
     const { end } = this.replay;
     if (end && end[0] <= this.at) this.say(end[1]);
@@ -479,14 +484,24 @@ export class ReplayPlayer {
   }
 
   /// To the next kill (or so many before), a little earlier than it.
-  kill(n) {
+  async kill(n) {
     const { kills } = this.replay;
     // (Where one is after going to a kill is before it: that one is not the
     // next. And going back from there, a moment later, is to the one before.)
     const here = this.at + BEFORE + 1;
     const i = n > 0 ? lastUpTo(kills, here, (x) => x[0]) + n : lastUpTo(kills, this.at + 500, (x) => x[0]) + 1 + n;
-    const [t] = kills[Math.max(0, Math.min(kills.length - 1, i))] || [];
-    return t == null ? undefined : this.seek(t - BEFORE);
+    const [t, m] = kills[Math.max(0, Math.min(kills.length - 1, i))] || [];
+    if (t == null) return;
+    await this.seek(t - BEFORE);
+    // (Unless something else has been asked for since.)
+    if (!this.goal && !this.closed && this.at === Math.max(0, t - BEFORE)) this.onkill(m);
+  }
+
+  /// Who hit whom in the last `ms`: [[how long ago (ms), { attacker, victim }]].
+  hits(ms) {
+    const i = this.replay.blockAt(this.at);
+    const told = [i - 1, i].flatMap((k) => this.replay.ready(k)?.told || []);
+    return told.filter(([t, m]) => m.t === 'hit' && t <= this.at && t > this.at - ms).map(([t, m]) => [this.at - t, m]);
   }
 }
 

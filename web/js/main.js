@@ -155,6 +155,8 @@ function resetGame() {
     streak: 0,
     botSkill: 3,
     shared: [],
+    ownLook: false,
+    ranked: 0,
     intermission: null,
     lobby: false,
     countdown: null,
@@ -769,6 +771,7 @@ function heldNote(names) {
 /// When what is yours, underneath the host's, is used again: on the host's
 /// own page, not before the host lets go of it.
 function whenOwn() {
+  if (game.replay) return '、:theme で自分のテーマを選ぶと使われます';
   return `、${homeShared.length ? 'ホストがそろえるのをやめる' : 'このサーバーを出る'}と使われます`;
 }
 
@@ -979,6 +982,7 @@ function runCommand(input) {
 }
 
 async function fullscreen() {
+  if (!document.fullscreenEnabled) return balloon('ここではフルスクリーンにできません', 'アプリの中のブラウザーと iPhone では使えません (パソコンと iPad の Safari や Chrome では使えます)', 'err');
   try {
     if (!document.fullscreenElement) await document.documentElement.requestFullscreen();
     // Keep Esc for the game, and the keys with which Ctrl closes the tab or
@@ -988,6 +992,7 @@ async function fullscreen() {
   } catch (e) {
     balloon('フルスクリーンにできません', String(e.message || e), 'err');
   }
+  return undefined;
 }
 
 // ---------------------------------------------------------------- skins, textures and sounds (your own assets)
@@ -1064,11 +1069,20 @@ function themeLayer() {
 
 /// Whether your own skin and textures are in use: not with :set nouserskin,
 /// nor under a theme that the host has on everyone.
-const ownSkin = () => settings.get('userskin') && !settings.isShared('theme');
+const ownSkin = () => settings.get('userskin') && !hostTheme();
+
+/// Whether the theme is the host's, with the host's skin on it and none of
+/// yours. (In a replay, until you put on one of yours: then it goes over it.)
+const hostTheme = () => settings.isShared('theme') && !game.ownLook;
+function ownLook() {
+  if (!settings.lent) return;
+  game.ownLook = true;
+  if (settings.isLent('userskin')) settings.set('userskin', true, false);
+}
 
 /// The layers merged (skin.js: mergeSkins), as things are now.
 function mergedSkin() {
-  return mergeSkins({ ...skins, theme: themeLayer() }, { world: !!themeWorld(), hostTheme: settings.isShared('theme'), own: ownSkin() });
+  return mergeSkins({ ...skins, theme: themeLayer() }, { world: !!themeWorld(), hostTheme: hostTheme(), own: ownSkin() });
 }
 
 function applyUi(ui) {
@@ -1219,6 +1233,7 @@ async function useSkin(name) {
   if (!rec) return balloon(`E: スキン "${name}" はこのブラウザーにありません`, ':skin で一覧', 'err');
   profile.put('skin', rec.name);
   skins.mine = recordLayer(rec);
+  ownLook();
   await refreshLook();
   return balloon(`スキン: ${rec.name}`, `${skinSummary(rec.manifest)}${asideNote()}`);
 }
@@ -1259,6 +1274,7 @@ async function importBundle(files, fallbackName) {
     }
     profile.put('skin', rec.name);
     skins.mine = recordLayer(rec);
+    ownLook();
     balloon(`スキンを入れました: ${rec.name}${note}`, `${[skinSummary(rec.manifest), ...b.skin.warnings].join(' · ')}${asideNote()}`, b.skin.warnings.length ? 'err' : '');
   }
   if (b.rc != null) sourceText(b.rc, RC_NAME);
@@ -1291,6 +1307,7 @@ async function importFiles(files, loose) {
 /// Takes image files for slots: [[slot, File]]. Kept in this browser
 /// (`:texture`), over every skin.
 async function addTextures(pairs) {
+  ownLook();
   const done = [];
   const failed = [];
   for (const [slot, file] of pairs) {
@@ -1706,7 +1723,7 @@ async function skinLines() {
   const row = (label, layer, extra = '') => L.push([`  ${label}`, `${layer ? `${layer.name}  (${skinSummary(layer)})` : '—'}${extra}`]);
   row('1. 同梱', skins.site);
   row('2. ホスト', skins.host, serverInfo && serverInfo.skin && !skins.host ? '  (読み込めませんでした)' : '');
-  const under = settings.isShared('theme') ? 'ホストが全員でそろえています。使っている間は 1 の代わりで、2 はこの上に重なります' : '使っている間は 1 と 2 の代わり。:theme';
+  const under = hostTheme() ? 'ホストが全員でそろえています。使っている間は 1 の代わりで、2 はこの上に重なります' : '使っている間は 1 と 2 の代わり。:theme';
   L.push(['  3. テーマ', theme.name === DEFAULT_THEME ? '—' : `${theme.title}  (${under})`]);
   row('4. 自分のスキン', skins.mine, profile.get('skin') && !skins.mine ? `  ("${profile.get('skin')}" はこのブラウザーにありません)` : '');
   L.push(['  5. :texture', texOverrides.size ? [...texOverrides.keys()].join(', ') : '—']);
@@ -1871,6 +1888,14 @@ window.addEventListener('resize', () => {
   frameBox = null;
   radarRound = null;
 });
+// Where the page changes its size without the window saying so (a browser
+// inside an app, whose bars come and go): said here, to all who listen.
+let pageSize = '';
+const sizeNow = () => `${$('app').clientWidth} ${pageHeight()}`;
+window.addEventListener('resize', () => (pageSize = sizeNow()));
+new ResizeObserver(() => {
+  if (sizeNow() !== pageSize) window.dispatchEvent(new Event('resize'));
+}).observe($('app'));
 
 /// :theme — alone, the list to try them on; with a name, that one.
 function themeCommand(arg) {
@@ -1902,9 +1927,11 @@ const picker = { sel: 0, back: 'menu', was: DEFAULT_THEME, open: false };
 
 function openThemes() {
   // (Nothing to try on: the host has one on everybody.)
-  if (settings.isShared('theme')) return balloon(`テーマはホストが全員でそろえています: ${theme.title}`, `:theme 名前 で選んだ自分のテーマは${whenOwn()}`);
+  if (settings.isShared('theme') && !settings.lent) return balloon(`テーマはホストが全員でそろえています: ${theme.title}`, `:theme 名前 で選んだ自分のテーマは${whenOwn()}`);
   picker.back = modeBehind();
   picker.was = theme.name;
+  picker.own = settings.own('theme');
+  picker.lent = settings.isLent('theme') ? theme.name : null;
   picker.open = true;
   picker.sel = THEMES.indexOf(theme);
   showBase('theme');
@@ -1947,7 +1974,7 @@ function closeThemes(keep) {
   if (keep) {
     settings.set('theme', theme.name);
     settings.save();
-  } else if (settings.own('theme') !== picker.was) settings.set('theme', picker.was, false);
+  } else if (theme.name !== picker.was || settings.isLent('theme') !== (picker.lent !== null)) settings.putBack('theme', picker.own, picker.lent);
   show('themewin', false);
   if (vim.mode !== 'theme') return;
   showBase(picker.back);
@@ -2324,7 +2351,8 @@ function takeShared() {
   if (atHome()) homeShared = game.shared;
   const was = settings.sharedWords().join(' ');
   const theme0 = settings.isShared('theme');
-  settings.share(game.conn && !game.practice ? game.shared : homeShared);
+  // (In a replay it is how the match looked: one may have it otherwise.)
+  settings.share(game.conn && !game.practice ? game.shared : homeShared, !!game.replay);
   if (settings.sharedWords().join(' ') === was) return false;
   if (settings.isShared('theme') !== theme0) {
     // There is none to choose from the list now; and your own skin goes
@@ -2339,7 +2367,8 @@ function takeShared() {
 /// Says what that is: `change`, when you were there before.
 function sayShared(change) {
   const now = settings.sharedWords().join(' ');
-  if (now && change) balloon('ホストが全員の設定を変えました', now);
+  if (now && game.replay) balloon(change ? 'ホストが全員の設定を変えました' : 'ホストがそろえた設定で再生します', `${now} · :theme や :set で、自分の設定に変えられます`);
+  else if (now && change) balloon('ホストが全員の設定を変えました', now);
   else if (now) balloon('ホストが全員の設定をそろえています', `${now} · ${homeShared.length ? 'このホストのページ' : 'このサーバー'}にいる間だけです (自分の設定は変わりません)`);
   else if (change) balloon('ホストが設定をそろえるのをやめました', '自分の設定に戻りました');
 }
@@ -2599,6 +2628,7 @@ async function openReplay(file) {
     game.replay = player;
     vim.replay = true;
     player.onjump = jumped;
+    player.onkill = showKill;
     player.onclose = (why) => {
       if (game.replay !== player) return;
       leave();
@@ -2626,9 +2656,32 @@ function jumped() {
   game.seen.clear();
   Object.assign(game, { snaps: [], shots: [], fell: null, kick: 0, intermission: null });
   if (game.director) game.director.jump();
+  // (Who was at it with whom then.)
+  for (const [ago, m] of game.replay.hits(6000)) fought(m, ago);
   clearPips();
   for (const id of ['chatlog', 'balloons', 'dmgdir']) $(id).textContent = '';
   show('resultwin', false);
+}
+
+/// It went to a kill: the automatic camera is with the two of it (unless it
+/// is to stay with somebody).
+function showKill({ killer, victim }) {
+  if (!game.auto || game.keep != null) return;
+  fought({ attacker: killer, victim });
+  const there = game.snaps.length ? game.snaps[game.snaps.length - 1].players : new Map();
+  const who = [killer, victim].find((id) => there.get(id)?.alive);
+  if (who != null) director().force(who);
+}
+
+/// Two of them at it, so long ago (ms): for the camera, and for the card,
+/// which shows the other side's health.
+function fought({ attacker, victim }, ago = 0) {
+  if (!victim) return;
+  if (game.director) game.director.note('hit', attacker, victim);
+  if (attacker === victim) return;
+  const t = matchNow() - ago;
+  foes.set(attacker, { id: victim, t });
+  foes.set(victim, { id: attacker, t });
 }
 
 /// The keys of a replay (and the buttons under it).
@@ -2763,13 +2816,7 @@ function onMessage(m) {
       break;
     }
     case 'hit':
-      if (game.director && m.victim) game.director.note('hit', m.attacker, m.victim);
-      if (m.victim && m.attacker !== m.victim) {
-        // Who is fighting whom (the card shows the other side's health).
-        const t = matchNow();
-        foes.set(m.attacker, { id: m.victim, t });
-        foes.set(m.victim, { id: m.attacker, t });
-      }
+      fought(m);
       if (m.victim !== m.attacker) pipMark(m.attacker, m.head ? 'head' : 'hit');
       pipMark(m.victim, 'hurt');
       if ((m.attacker === eyesId() || pips.has(m.attacker)) && m.victim !== m.attacker) {
@@ -2885,6 +2932,9 @@ function onMessage(m) {
       // The match is over now, not at the next snapshot: the death screen
       // must not come back over the results in between.
       game.intermission = m.next_in;
+      // (Those who go now were in it.)
+      game.ranked = m.ranking.length;
+      game.most = Math.max(0, ...m.ranking.map((r) => r.kills));
       // An open map or inventory would lie under the results.
       leaveViews();
       resetControls();
@@ -3419,8 +3469,16 @@ function clockText() {
 }
 
 /// Under the result table: what follows it.
+/// Why the match of a replay ended with time left on the clock.
+function whyOver() {
+  const { frag_limit: most, respawn } = game.replay.replay.header.welcome;
+  if (!(game.left > 1)) return '';
+  if (respawn === false) return `決着がついて終了 (残り ${fmtTime(game.left)}) · `;
+  return game.most >= most ? `${most} キル先取で終了 (残り ${fmtTime(game.left)}) · ` : '';
+}
+
 function resultNext() {
-  if (game.replay) return `リプレイはここまでです · ${touch.active ? '▶' : 'Space'} で最初から · :q で終わる`;
+  if (game.replay) return `${whyOver()}リプレイはここまでです · ${touch.active ? '▶' : 'Space'} で最初から · :q で終わる`;
   const n = Math.ceil(game.intermission);
   return game.toLobby ? `${n} 秒後に待機画面へ戻ります (次の試合は管理者が開始します)` : `${n} 秒後に次の試合`;
 }
@@ -3882,6 +3940,8 @@ settings.onChange((k, v) => {
   if (k === 'showfps') show('fps', v);
   if (k === 'name' && vim.mode === 'menu') renderMenu();
   if (k === 'theme' && v !== theme.name) applyTheme();
+  // (The same one, yours and no longer a replay's: your skin is on it.)
+  else if (k === 'theme' && settings.lent) refreshLook();
   if (k === 'userskin') refreshLook();
   if (k === 'worldtheme') {
     applyWorld();
@@ -4093,8 +4153,8 @@ function frame(now) {
     const { replay } = game;
     if (replay) {
       const gone = replay.advance(dt);
-      if (game.replay === replay) watchFrame(replay.flow, dt, gone);
-    } else watchFrame(now, dt);
+      if (game.replay === replay) watchFrame(replay.flow, dt, gone, passed);
+    } else watchFrame(now, dt, dt, passed);
   } else if (game.conn && game.map && renderer) {
     // Look (VIEW) and quick turns.
     // Held hjkl: one steady speed at the first stage, speeding up only at
@@ -4226,7 +4286,7 @@ function frame(now) {
     }
     updateHud(dt);
     layoutHud();
-    updateCompass(game.replay ? matchNow() : now);
+    updateCompass(now);
     updateNetStats(now);
   }
   if (settings.get('showfps')) {
@@ -4802,7 +4862,9 @@ function startFree() {
 /// eyes, or the free camera.
 /// now: the time in the match (ms). gone: how much of it went by since the
 /// last frame (s); the camera goes by dt, whatever a replay does.
-function watchFrame(now, dt, gone = dt) {
+/// passed: how long the last frame really was (s), where that is longer: the
+/// automatic camera is not to be late with it.
+function watchFrame(now, dt, gone = dt, passed = dt) {
   const view = interpolated(now);
   let auto = null;
   if (game.auto) {
@@ -4810,7 +4872,9 @@ function watchFrame(now, dt, gone = dt) {
     director().keep(game.keep, game.respawnMode && game.intermission == null);
     const { replay } = game;
     director().still = !!replay && !replay.playing;
-    auto = director().update(replay ? replay.watched : now / 1000, Math.min(0.1, Math.max(dt, gone)), alive, renderer.camera.aspect, ...freeView());
+    const on = (step) => director().update(replay ? replay.watched : now / 1000, step, alive, renderer.camera.aspect, ...freeView());
+    auto = on(Math.min(0.1, Math.max(dt, gone)));
+    for (let left = Math.min(0.5, passed) - dt; auto && left > 0.01; left -= 0.1) auto = on(Math.min(0.1, left));
     if (auto) {
       game.free = null;
       game.sky = null;
@@ -5039,7 +5103,8 @@ function updateWatchHud() {
   showProgress(!eyes ? null : tank ? { shell: tank.reload } : t);
   const rows = [...game.roster.values()].filter((x) => !x.spectator);
   const alive = rows.filter((x) => !x.out).length;
-  setText($('rank'), game.lobby ? `待機中 · ${rows.length} 人` : (game.respawnMode ? `${game.replay ? 'リプレイ' : '観戦中'} · ${rows.length} 人` : `残り ${alive} 人 / ${rows.length} 人`) + ringLine());
+  const all = game.intermission != null && game.ranked ? game.ranked : rows.length;
+  setText($('rank'), game.lobby ? `待機中 · ${rows.length} 人` : (game.respawnMode ? `${game.replay ? 'リプレイ' : '観戦中'} · ${all} 人` : `残り ${alive} 人 / ${all} 人`) + ringLine());
   for (const id of ['ringwarn', 'prompt', 'hull']) show(id, false);
 }
 
@@ -5133,7 +5198,7 @@ function updateCompass(now) {
     const name = { 0: 'N', 90: 'E', 180: 'S', 270: 'W' }[d];
     html += `<i class="tick${name ? ' big' : ''}" style="left:${pct(a)}%">${name || (d % 45 === 0 ? d : '')}</i>`;
   }
-  game.shots = game.shots.filter((s) => now - s.t < 3500);
+  game.shots = game.shots.filter((s) => matchNow() - s.t < 3500);
   const dot = (dx, dz, cls, label = '') => {
     const a = bearing(dx, dz, game.yaw);
     const edge = Math.abs(a) > span;

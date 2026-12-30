@@ -438,6 +438,29 @@ mod tests {
     }
 
     #[test]
+    fn what_the_host_sets_for_everyone_is_in_it() {
+        let dir = Dir::new("shared");
+        let mut room = Room::new(Config {
+            shared: vec!["theme=95".into(), "fov=70".into()],
+            ..short(3)
+        });
+        let mut rec = Recorder::new(Switch::new(Some(&dir.0)), "x".into());
+        play(&mut room, &mut rec, 2.0);
+        // Changed while the match is on.
+        room.share(vec!["theme=gta6".into()]);
+        play(&mut room, &mut rec, 1.0);
+        drop(rec);
+        let all = parts(&dir.files()[0]);
+        let head = json_of(&all[0].1);
+        assert_eq!(head["welcome"]["shared"], json!(["theme=95", "fov=70"]));
+        let events = json_of(&all[1].1)["events"].clone();
+        let mut then = events.as_array().unwrap().iter();
+        let set = then.find(|e| e[1]["t"] == "shared").unwrap();
+        assert_eq!(set[1]["set"], json!(["theme=gta6"]));
+        assert!((1_900..2_200).contains(&set[0].as_u64().unwrap()), "{set}");
+    }
+
+    #[test]
     fn only_while_it_is_on_and_somebody_is_there() {
         let dir = Dir::new("on");
         let switch = Switch::new(None);

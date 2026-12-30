@@ -200,12 +200,12 @@ export class Director {
   }
 
   /// The time is another now (a replay went somewhere else): the same player,
-  /// from where they are then.
+  /// from where they are then, and whom they are up against.
   jump() {
     const { subject } = this;
     const since = this.t;
     this.reset();
-    Object.assign(this, { subject, since, t: since, cutAt: since + 7 });
+    Object.assign(this, { subject, since, t: since, cutAt: since + 7, shot: 'duel' });
   }
 
   bump(id, v) {
@@ -326,9 +326,16 @@ export class Director {
     const changed = p.id !== this.subject;
     this.subject = p.id;
     this.gone = false;
-    if (changed) this.since = this.t;
+    if (changed) {
+      this.since = this.t;
+      // (Whom the one before was up against is not theirs.)
+      this.rival = null;
+      this.rivalAt = -Infinity;
+      this.rivalFights = false;
+    }
     const rival = this.pickRival(p, players);
-    this.shot = this.pickShot(!!rival, !!this.foeOf(p, players));
+    // (Where nothing moves, the picture is of both of them.)
+    this.shot = this.still && rival ? 'duel' : this.pickShot(!!rival, !!this.foeOf(p, players));
     this.cutAt = this.t + HOLD[0] + this.rand() * (HOLD[1] - HOLD[0]);
     this.pending = null;
     this.spin = (this.rand() < 0.5 ? -1 : 1) * (this.shot === 'crane' ? 0.12 : 0.3);
@@ -623,7 +630,8 @@ export class Director {
     const f = this.fly;
     if (!f.dur) {
       const d = Math.hypot(want.pos.x - f.from.x, want.pos.y - f.from.y, want.pos.z - f.from.z);
-      f.dur = f.quick ? clamp(d / 80, 1.2, 2.5) : clamp(d / 40, 1.2, 4);
+      // (Nothing goes on meanwhile where nothing moves.)
+      f.dur = this.still ? clamp(d / 160, 0.3, 0.7) : f.quick ? clamp(d / 80, 1.2, 2.5) : clamp(d / 40, 1.2, 4);
       f.arc = Math.min(30, d * 0.2);
     }
     f.t += dt;

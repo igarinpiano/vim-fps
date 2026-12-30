@@ -133,6 +133,22 @@ test('n / :follow: the camera is told whom to show', () => {
   assert.equal(r.subject, other);
 });
 
+test('another player has another enemy, at once', () => {
+  // (1 and 2 stand by each other, 3 and 4 far from them.)
+  const all = [P(1, 0, 0), P(2, 10, 0), P(3, 80, 80), P(4, 80, 90)];
+  for (const still of [false, true]) {
+    const d = new Director(world(), seq(0.5));
+    d.force(1);
+    assert.equal(run(d, all, 0, 1).rival, 2);
+    d.still = still;
+    for (const [id, enemy] of [[2, 1], [3, 4], [4, 3], [1, 2]]) {
+      d.force(id);
+      const r = d.update(1, 1 / 60, all);
+      assert.deepEqual([r.subject, r.rival], [id, enemy]);
+    }
+  }
+});
+
 test(':follow, one to stay with: through a fall, and to where they come back', () => {
   const d = new Director(world(), seq(0.5));
   const a = P(1, 0, 0);
@@ -400,4 +416,38 @@ test('starting from the view on screen: pulled back from, not cut', () => {
   assert.ok(Math.hypot(first.cam.x, first.cam.y - 1.6, first.cam.z) < 0.5, 'begins at the eyes');
   const r = run(d, [a], 1 / 60, 3);
   assert.ok(seen(r.cam, a).dist > 3, 'ends outside');
+});
+
+test('a replay went somewhere else: whom they are up against is in the picture at once', () => {
+  const all = [P(1, 0, 0), P(2, 30, -20), P(3, -60, 70)];
+  const d = new Director(world(), seq(0.1, 0.9, 0.4));
+  run(d, all, 0, 3);
+  const { subject } = d;
+  d.still = true;
+  d.jump();
+  const r = run(d, all, 3, 3.5);
+  assert.deepEqual([r.subject, r.shot, r.flying], [subject, 'duel', false]);
+  const at = project(r.cam, { ...all.find((p) => p.id === r.rival), y: 1.2 }, 1600, 900);
+  assert.ok(at.x > 0 && at.x < 1600 && at.y > 0 && at.y < 900, `${at.x}, ${at.y}`);
+});
+
+test('while nothing moves, the camera is at the next one in a moment, from high up too', () => {
+  const all = [P(1, 0, 0), P(2, 30, -20), P(3, -60, 70)];
+  const d = new Director(world(), seq(0.1, 0.9, 0.4));
+  d.still = true;
+  d.start({ x: 0, y: 120, z: 0, yaw: 0, pitch: -1.57, fov: 90 });
+  // (Its clock stands too.)
+  const wait = (secs) => {
+    let r = null;
+    for (let t = 0; t < secs; t += 1 / 60) r = d.update(5, 1 / 60, all);
+    return r;
+  };
+  let r = wait(0.8);
+  assert.ok(!r.flying && r.cam.y < 15, `${r.cam.y}`);
+  for (const id of [2, 3, 1]) {
+    d.force(id);
+    r = wait(0.8);
+    assert.deepEqual([r.subject, r.shot, r.flying], [id, 'duel', false]);
+    assert.ok(seen(r.cam, all[id - 1]).dist < 12);
+  }
 });

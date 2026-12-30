@@ -570,12 +570,24 @@ export class Renderer {
     this.buildViewmodel();
     this.setLook(null);
     this.resize();
-    if (!fixed) window.addEventListener('resize', () => this.resize());
+    if (!fixed) {
+      // (Not by the window's word alone: some browsers inside an app make the
+      // page lower without one. Before the next picture, as a new size empties
+      // the canvas.)
+      const sized = () => {
+        this.unsized = true;
+        this.stale = true;
+      };
+      window.addEventListener('resize', sized);
+      this.sizes = new ResizeObserver(sized);
+      this.sizes.observe(this.renderer.domElement);
+    }
   }
 
   /// Gives everything back, the graphics context too.
   dispose() {
     this.clear();
+    if (this.sizes) this.sizes.disconnect();
     this.renderer.dispose();
     this.renderer.forceContextLoss();
   }
@@ -583,6 +595,7 @@ export class Renderer {
   /// Draws at the size the canvas is shown at: what is left of the window
   /// beside the task bar and the like.
   resize() {
+    this.unsized = false;
     const r = this.renderer;
     const el = r.domElement;
     const w = this.fixed ? this.fixed.w : Math.max(1, el.clientWidth);
@@ -1395,6 +1408,7 @@ export class Renderer {
   /// {cam, rect: {x, y, w, h} in CSS pixels from the top left, hide: the id
   /// of the player whose eyes it looks through}.
   render(cam, vm, insets = []) {
+    if (this.unsized) this.resize();
     this.stale = false;
     // The fog starts farther away the higher the camera (the sky view).
     const lift = Math.max(0, cam.lift || 0);
