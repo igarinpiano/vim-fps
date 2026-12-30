@@ -25,6 +25,13 @@ const AFTER: f64 = 6.0;
 /// How many moments may wait for the disk: a minute's.
 const WAITING: usize = 3600;
 
+/// What everybody is told of it, in the chat: as a match begins (and whoever
+/// comes later, as they come), or once it is switched on or off in the middle.
+/// (ai/world.rs has the English.)
+pub const RECORDED: &str = "この試合はリプレイとして記録されます (名前とチャットも)";
+pub const FROM_HERE: &str = "ここからリプレイとして記録されます (名前とチャットも)";
+pub const STOPPED: &str = "リプレイの記録を止めました (ここまでの分は残ります)";
+
 /// Whether matches are written down, and where to.
 #[derive(Clone)]
 pub struct Switch {
@@ -86,6 +93,8 @@ pub struct Recorder {
     closing: Vec<JoinHandle<()>>,
     /// The match that is on has been written down, or cannot be.
     done: bool,
+    /// It was off for some of the match that is on.
+    late: bool,
     was: Option<Phase>,
 }
 
@@ -97,6 +106,7 @@ impl Recorder {
             now: None,
             closing: Vec::new(),
             done: false,
+            late: false,
             was: None,
         }
     }
@@ -106,32 +116,47 @@ impl Recorder {
         self.switch.on.load(Relaxed)
     }
 
+    /// Whether the match that is on is being written down.
+    pub fn runs(&self) -> bool {
+        self.now.is_some()
+    }
+
     /// After each tick: `said` is what everybody was told in it, or those
-    /// who watch.
-    pub fn tick(&mut self, room: &Room, dt: f32, said: Vec<ServerMsg>) {
+    /// who watch. Returns what they are to be told of this, if there is news.
+    pub fn tick(&mut self, room: &Room, dt: f32, said: Vec<ServerMsg>) -> Option<&'static str> {
         let phase = room.phase();
         if phase == Phase::Live && self.was != Some(Phase::Live) {
             // Another match.
             self.finish();
             self.done = false;
+            self.late = false;
         }
         self.was = Some(phase);
         let playing = matches!(phase, Phase::Live | Phase::Results);
         if !playing || self.done || !self.listens() {
-            return self.finish();
+            let off = playing && !self.listens();
+            self.late |= off;
+            let news = (off && self.runs()).then_some(STOPPED);
+            self.finish();
+            return news;
         }
         let moment = room.moment();
+        let mut news = None;
         if self.now.is_none() {
             // (Nobody there yet: nothing to see.)
             if phase != Phase::Live || moment.players.is_empty() {
-                return;
+                return None;
             }
             match self.begin(room) {
                 Ok(m) => self.now = Some(m),
-                Err(e) => return self.give_up(&e),
+                Err(e) => {
+                    self.give_up(&e);
+                    return None;
+                }
             }
+            news = Some(if self.late { FROM_HERE } else { RECORDED });
         }
-        let Some(m) = &mut self.now else { return };
+        let m = self.now.as_mut()?;
         let step = f64::from(dt.clamp(0.0, 0.1));
         m.at += step;
         if phase == Phase::Results {
@@ -145,13 +170,18 @@ impl Recorder {
                 self.finish();
             }
             Ok(()) => {}
-            Err(TrySendError::Full(_)) => self.give_up("書き込みが追いつきません"),
+            Err(TrySendError::Full(_)) => {
+                self.give_up("書き込みが追いつきません");
+                news = Some(STOPPED);
+            }
             // (It has said why.)
             Err(TrySendError::Disconnected(_)) => {
                 self.done = true;
                 self.finish();
+                news = Some(STOPPED);
             }
         }
+        news
     }
 
     fn give_up(&mut self, why: &str) {
@@ -365,17 +395,20 @@ mod tests {
     }
 
     /// So many seconds of a room, written down as the host does.
-    fn play(room: &mut Room, rec: &mut Recorder, secs: f32) {
+    /// Returns what everybody was told of it.
+    fn play(room: &mut Room, rec: &mut Recorder, secs: f32) -> Vec<&'static str> {
+        let mut told = Vec::new();
         for _ in 0..(secs * 60.0) as u32 {
             room.tick(1.0 / 60.0);
             let said = room.drain().into_iter();
             let said = said.filter(|(to, _)| !matches!(to, Target::One(_)));
-            rec.tick(room, 1.0 / 60.0, said.map(|(_, m)| m).collect());
+            told.extend(rec.tick(room, 1.0 / 60.0, said.map(|(_, m)| m).collect()));
             // (A minute's worth may wait for the disk: here it goes faster.)
             if room.phase() == Phase::Live {
                 std::thread::sleep(std::time::Duration::from_micros(200));
             }
         }
+        told
     }
 
     /// The parts of a file: what each is, and its content.
@@ -414,7 +447,8 @@ mod tests {
         let mut room = Room::new(short(4));
         let mut rec = Recorder::new(Switch::new(Some(&dir.0)), "ここ".into());
         // One match, its results, and into the next.
-        play(&mut room, &mut rec, 8.0 + 10.0 + 6.0);
+        let told = play(&mut room, &mut rec, 8.0 + 10.0 + 6.0);
+        assert_eq!(told, [RECORDED, RECORDED]);
         drop(rec);
         let files = dir.files();
         assert_eq!(files.len(), 2, "{files:?}");
@@ -438,6 +472,29 @@ mod tests {
     }
 
     #[test]
+    fn what_the_host_sets_for_everyone_is_in_it() {
+        let dir = Dir::new("shared");
+        let mut room = Room::new(Config {
+            shared: vec!["theme=95".into(), "fov=70".into()],
+            ..short(3)
+        });
+        let mut rec = Recorder::new(Switch::new(Some(&dir.0)), "x".into());
+        play(&mut room, &mut rec, 2.0);
+        // Changed while the match is on.
+        room.share(vec!["theme=gta6".into()]);
+        play(&mut room, &mut rec, 1.0);
+        drop(rec);
+        let all = parts(&dir.files()[0]);
+        let head = json_of(&all[0].1);
+        assert_eq!(head["welcome"]["shared"], json!(["theme=95", "fov=70"]));
+        let events = json_of(&all[1].1)["events"].clone();
+        let mut then = events.as_array().unwrap().iter();
+        let set = then.find(|e| e[1]["t"] == "shared").unwrap();
+        assert_eq!(set[1]["set"], json!(["theme=gta6"]));
+        assert!((1_900..2_200).contains(&set[0].as_u64().unwrap()), "{set}");
+    }
+
+    #[test]
     fn only_while_it_is_on_and_somebody_is_there() {
         let dir = Dir::new("on");
         let switch = Switch::new(None);
@@ -451,13 +508,15 @@ mod tests {
             time_limit: 600.0,
             ..short(4)
         });
-        play(&mut room, &mut rec, 1.0);
+        assert!(play(&mut room, &mut rec, 1.0).is_empty());
         assert!(!dir.0.exists());
         // Switched on in the middle: from there, and up to where it is off.
         assert!(switch.command("on").unwrap().contains("保存します"));
-        play(&mut room, &mut rec, 2.0);
+        assert_eq!(play(&mut room, &mut rec, 2.0), [FROM_HERE]);
+        assert!(rec.runs());
         assert!(switch.command("off").unwrap().contains("保存しません"));
-        play(&mut room, &mut rec, 1.0);
+        assert_eq!(play(&mut room, &mut rec, 1.0), [STOPPED]);
+        assert!(!rec.runs());
         assert!(switch.command("maybe").is_err());
         drop(rec);
         let files = dir.files();
@@ -479,8 +538,9 @@ mod tests {
         std::fs::write(&dir.0, "a file").unwrap();
         let mut room = Room::new(short(2));
         let mut rec = Recorder::new(Switch::new(Some(&dir.0)), "x".into());
-        play(&mut room, &mut rec, 2.0);
-        assert!(rec.now.is_none() && rec.done);
+        // (And nobody is told that it is.)
+        assert!(play(&mut room, &mut rec, 2.0).is_empty());
+        assert!(!rec.runs() && rec.done);
         drop(rec);
         let _ = std::fs::remove_file(&dir.0);
     }

@@ -1214,10 +1214,40 @@ fn sys_text(text: &str) -> String {
             "a round is under way: you play from the next one, and watch until then",
         ),
         ("満員", "the match is full"),
+        (
+            "この試合はリプレイとして",
+            "this match is recorded: the host keeps a replay of it, names and chat included",
+        ),
+        (
+            "ここからリプレイとして",
+            "from here on this match is recorded: the host keeps a replay of it, names and chat included",
+        ),
+        (
+            "リプレイの記録を止めました",
+            "this match is no longer recorded (the host keeps what there is so far)",
+        ),
     ] {
         if text.starts_with(ja) {
             return en.into();
         }
     }
     text.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sys_text;
+    use crate::replay::{FROM_HERE, RECORDED, STOPPED};
+
+    #[test]
+    fn that_a_match_is_recorded_is_said_in_english() {
+        for (text, word) in [
+            (RECORDED, "this match is recorded"),
+            (FROM_HERE, "from here on"),
+            (STOPPED, "no longer recorded"),
+        ] {
+            let said = sys_text(text);
+            assert!(said.is_ascii() && said.contains(word), "{said}");
+        }
+    }
 }

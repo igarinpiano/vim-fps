@@ -357,7 +357,6 @@ impl Block {
             }
             // What is for one alone, or not of the match.
             ServerMsg::Welcome { .. }
-            | ServerMsg::Shared { .. }
             | ServerMsg::Error { .. }
             | ServerMsg::Snap { .. }
             | ServerMsg::Respawn { .. }

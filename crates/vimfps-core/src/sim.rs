@@ -2778,6 +2778,11 @@ impl Room {
         }
     }
 
+    /// News in the chat, for everyone or for one of them.
+    pub fn news(&mut self, to: Target, text: &str) {
+        self.send(to, ServerMsg::Sys { text: text.into() });
+    }
+
     /// A message to everyone from the admin.
     pub fn announce(&mut self, from: &str, text: &str) -> Result<String, String> {
         let text = sanitize(text, CHAT_MAX);
@@ -3468,10 +3473,10 @@ impl Room {
         }
     }
 
-    /// The welcome for those who watch a replay: as nobody (0). (What the
-    /// host sets for everyone is for those who are here.)
+    /// The welcome for those who watch a replay: as nobody (0). (With what
+    /// the host has set for everyone: it is how the match looked.)
     pub fn welcome_to_replay(&self) -> ServerMsg {
-        self.welcome(0, true, Vec::new())
+        self.welcome(0, true, self.cfg.shared.clone())
     }
 
     /// Everything as it is right now, to be written down (replay.rs): as

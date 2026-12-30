@@ -157,6 +157,29 @@ test('from kill to kill', async () => {
   assert.equal(p.at, p.replay.kills.at(-1)[0] - 2000);
 });
 
+test('who was at it with whom, just before a time; and whose kill it is', async () => {
+  const { p } = await begin();
+  const of = [];
+  p.onkill = (m) => of.push(m);
+  await p.kill(1);
+  assert.equal(of.length, 1);
+  assert.equal(of[0], p.replay.kills[0][1]);
+  // (Every hit there was, by playing up to there.)
+  const all = [];
+  const q = (await begin()).p;
+  q.onmessage = (m) => m.t === 'hit' && all.push([q.at, m.attacker, m.victim]);
+  await run(q, 600);
+  await p.seek(q.at);
+  const near = p.hits(6000);
+  assert.ok(near.length > 5 && near.every(([ago]) => ago >= 0 && ago < 6000));
+  assert.deepEqual(near.map(([, m]) => [m.attacker, m.victim]), all.filter(([t]) => t > q.at - 6000 + 20).map(([, a, v]) => [a, v]).slice(-near.length));
+  // Asked for something else meanwhile: it is not that kill's time.
+  const one = p.kill(1);
+  await p.seek(0);
+  await one;
+  assert.equal(of.length, 1);
+});
+
 test('faster and slower', async () => {
   const { p, said } = await begin();
   p.faster(1);
@@ -196,6 +219,18 @@ test('a file that breaks off goes as far as it goes', async () => {
     await p.seek(p.length);
     assert.equal(why.length, 1);
     assert.match(why[0], /壊れています/);
+  }
+});
+
+test('what the host set for everyone, as it was at that time', async () => {
+  const { p, said, last } = await begin();
+  // (Nothing was set in the sample: nothing is said of it.)
+  assert.equal(last('shared'), undefined);
+  p.replay.shared = [[0, ['theme=95']], [4000, ['theme=gta6']], [9000, []]];
+  for (const [at, set] of [[5000, ['theme=gta6']], [1000, ['theme=95']], [9000, []], [8999, ['theme=gta6']]]) {
+    await p.seek(at);
+    assert.deepEqual(last('shared').set, set, `${at}`);
+    assert.ok(said.findLastIndex((m) => m.t === 'shared') < said.findLastIndex((m) => m.t === 'snap'));
   }
 });
 
