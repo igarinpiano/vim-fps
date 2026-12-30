@@ -1567,22 +1567,7 @@ impl Room {
         p.ai = ai;
         self.send(
             Target::One(id),
-            ServerMsg::Welcome {
-                id,
-                version: crate::VERSION.into(),
-                protocol: PROTOCOL,
-                map: Box::new(self.map.clone()),
-                time_limit: self.cfg.time_limit,
-                frag_limit: self.cfg.frag_limit,
-                practice: self.cfg.practice,
-                specs: Box::new(Specs::current()),
-                respawn: self.cfg.respawn,
-                range: self.cfg.range,
-                spectator: spectate,
-                bot_skill: self.cfg.bot_skill,
-                ring: self.ring.is_some(),
-                shared: self.cfg.shared.clone(),
-            },
+            self.welcome(id, spectate, self.cfg.shared.clone()),
         );
         let who = if ai { format!("{name} (AI)") } else { name };
         if spectate {
@@ -2237,17 +2222,7 @@ impl Room {
         if self.pickups_dirty && self.pickups_wait >= every {
             self.pickups_dirty = false;
             self.pickups_wait = 0.0;
-            let list = self
-                .pickups
-                .iter()
-                .filter(|p| p.active)
-                .map(|p| PickupState {
-                    id: p.id,
-                    kind: p.kind,
-                    x: r2(p.pos.x),
-                    z: r2(p.pos.z),
-                })
-                .collect();
+            let list = self.lying();
             self.send(Target::All, ServerMsg::Pickups { list });
         }
     }
@@ -2266,7 +2241,19 @@ impl Room {
         entrants.len() >= 2 && entrants.iter().filter(|p| p.alive).count() <= 1
     }
 
-    fn roster(&self) -> Vec<RosterEntry> {
+    /// What lies about to be picked up.
+    pub fn lying(&self) -> Vec<PickupState> {
+        let all = self.pickups.iter().filter(|p| p.active);
+        all.map(|p| PickupState {
+            id: p.id,
+            kind: p.kind,
+            x: r2(p.pos.x),
+            z: r2(p.pos.z),
+        })
+        .collect()
+    }
+
+    pub fn roster(&self) -> Vec<RosterEntry> {
         let mut v: Vec<RosterEntry> = self
             .players
             .values()
@@ -2882,6 +2869,7 @@ impl Room {
             ai_skill: None,
             ai_range: None,
             ai_see: None,
+            replay: None,
             players,
             tanks: self.tank_states(),
             grenades: self.grenade_states(),
@@ -3458,6 +3446,76 @@ impl Room {
             dps: RING_DPS[r.stage.min(RING_DPS.len() - 1)],
             stage: r.stage as u32,
         })
+    }
+
+    /// What a new connection is told of the match.
+    fn welcome(&self, id: ClientId, spectator: bool, shared: Vec<String>) -> ServerMsg {
+        ServerMsg::Welcome {
+            id,
+            version: crate::VERSION.into(),
+            protocol: PROTOCOL,
+            map: Box::new(self.map.clone()),
+            time_limit: self.cfg.time_limit,
+            frag_limit: self.cfg.frag_limit,
+            practice: self.cfg.practice,
+            specs: Box::new(Specs::current()),
+            respawn: self.cfg.respawn,
+            range: self.cfg.range,
+            spectator,
+            bot_skill: self.cfg.bot_skill,
+            ring: self.ring.is_some(),
+            shared,
+        }
+    }
+
+    /// The welcome for those who watch a replay: as nobody (0). (What the
+    /// host sets for everyone is for those who are here.)
+    pub fn welcome_to_replay(&self) -> ServerMsg {
+        self.welcome(0, true, Vec::new())
+    }
+
+    /// Everything as it is right now, to be written down (replay.rs): as
+    /// those who watch see it and finer, and what everybody carries.
+    pub fn moment(&self) -> crate::replay::Moment {
+        let players = self.players.values().filter(|p| !p.spectator);
+        let players = players.map(|p| {
+            let state = PlayerState {
+                id: p.id,
+                // (To the centimetre, the very same as those who watched.)
+                x: r2(p.pos.x),
+                y: r2(p.pos.y),
+                z: r2(p.pos.z),
+                yaw: p.yaw,
+                pitch: p.pitch,
+                alive: p.alive,
+                sneak: p.input.sneak,
+                ads: p.input.ads,
+                mv: p.vel.length_xz() > 0.5 && p.tank.is_none(),
+                gun: p.inv.held_gun(),
+                hp: Some(p.hp.max(0.0).ceil()),
+                scope: p.input.ads && p.input.zoom == 2,
+                item: p.item_in_hand(),
+                reload: p.reloaded(),
+                heal: p.healed(),
+                tank: p.tank,
+            };
+            (state, p.inv.clone())
+        });
+        // (These are rounded for the wire: their directions again.)
+        let mut tanks = self.tank_states();
+        for t in &mut tanks {
+            if let Some(is) = self.tanks.iter().find(|k| k.id == t.id) {
+                (t.yaw, t.aim, t.pitch) = (is.yaw, is.aim, is.pitch);
+            }
+        }
+        crate::replay::Moment {
+            left: self.left.max(0.0).ceil(),
+            intermission: self.intermission.map(|t| t.max(0.0).ceil()),
+            players: players.collect(),
+            tanks,
+            grenades: self.grenade_states(),
+            ring: self.ring_state(),
+        }
     }
 
     fn snapshot(&mut self) {

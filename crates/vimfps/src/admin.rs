@@ -209,6 +209,7 @@ pub const HELP: &str = "\
   ai range 距離       AI に敵の手がかり (文字・▼・地図・銃声) を出す距離 (m、0〜250)。
                       もっと遠い敵は、AI が画像の中から自分で見つける
   ai see picture      AI に渡すもの: picture 画像のみ / text テキストのみ / both 両方
+  replay on|off       試合ごとにリプレイのファイルを保存するか (試合中でも、そこから)
   kick 名前|番号      退出させる
   watch 名前|番号     観戦に回す
   say テキスト        全員にメッセージ

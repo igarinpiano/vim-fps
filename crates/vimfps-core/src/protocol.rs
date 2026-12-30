@@ -660,6 +660,9 @@ pub struct AdminState {
     pub ai_range: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_see: Option<String>,
+    /// Whether each match is written down for a replay (likewise).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<bool>,
     /// Ranked as in the match.
     pub players: Vec<AdminPlayer>,
     pub tanks: Vec<TankState>,

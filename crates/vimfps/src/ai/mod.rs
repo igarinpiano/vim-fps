@@ -1053,9 +1053,12 @@ mod tests {
             rx,
             "test".into(),
             Arc::new(RwLock::new(Arc::from("{}"))),
-            web,
-            Default::default(),
-            terms.clone(),
+            crate::server::Around {
+                web,
+                ai: terms.clone(),
+                join: Default::default(),
+                replay: crate::replay::Switch::new(None),
+            },
         ));
         (Arc::new(Hub::new(tx, terms.clone(), guard)), terms)
     }

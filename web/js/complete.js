@@ -28,6 +28,7 @@ export const COMMANDS = [
   'practice',
   'quit',
   'range',
+  'replay',
   'set',
   'skin',
   'sounds',

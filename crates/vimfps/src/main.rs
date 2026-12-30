@@ -16,6 +16,7 @@ mod flow;
 mod guard;
 mod provenance;
 mod rc;
+mod replay;
 mod server;
 mod shared;
 mod tunnel;

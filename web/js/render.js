@@ -664,8 +664,15 @@ export class Renderer {
     for (const t of this.tanks.values()) this.drop(t.group);
     this.tanks.clear();
     this.setRing(null);
+    this.clearEffects();
+  }
+
+  /// Bullets on their way, smoke, numbers: gone.
+  clearEffects() {
     for (const e of this.effects) this.drop(e.obj);
     this.effects = [];
+    this.flashTime = 0;
+    if (this.flash) this.flash.visible = false;
   }
 
   buildMap(map) {

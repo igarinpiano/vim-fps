@@ -143,6 +143,10 @@ pub struct HostArgs {
     /// 管理者を待たずに試合を始め、結果のあとも自動で次の試合へ進む
     #[arg(long)]
     pub autostart: bool,
+    /// 試合ごとにリプレイのファイルを保存する (ブラウザーのページに落とすと再生できます。
+    /// フォルダーを書かなければ、いまの場所の vimfps-replays)
+    #[arg(long, value_name = "フォルダー", num_args = 0..=1, default_missing_value = crate::replay::FOLDER)]
+    pub replay: Option<std::path::PathBuf>,
 }
 
 /// The length of a match in minutes: half a minute at least.
@@ -188,6 +192,7 @@ impl Default for HostArgs {
             admin_bind: IpAddr::from([127, 0, 0, 1]),
             admin_tunnel: false,
             autostart: false,
+            replay: None,
         }
     }
 }
@@ -520,6 +525,7 @@ async fn host(args: HostArgs) -> i32 {
     };
     let server_name = args.name.clone();
     let join = Join::default();
+    let replay = crate::replay::Switch::new(args.replay.as_deref());
     let ai = Arc::new(crate::ai::Terms::new(
         if args.no_ai { 0 } else { args.ai_skill },
         args.max_ai,
@@ -531,9 +537,12 @@ async fn host(args: HostArgs) -> i32 {
         ev_rx,
         server_name,
         status,
-        web,
-        join.clone(),
-        ai.clone(),
+        Around {
+            web,
+            ai: ai.clone(),
+            join: join.clone(),
+            replay: replay.clone(),
+        },
     ));
     let door = crate::ai::mcp::Door {
         hub: Arc::new(crate::ai::Hub::new(ev_tx.clone(), ai, guard)),
@@ -626,6 +635,11 @@ async fn host(args: HostArgs) -> i32 {
         println!("{line}");
     }
     let bases = Arc::new(std::sync::RwLock::new(bases));
+    if args.replay.is_some()
+        && let Ok(text) = replay.command("")
+    {
+        println!("{text}");
+    }
     if !args.no_update_check && std::env::var_os("VIMFPS_NO_UPDATE_CHECK").is_none() {
         tokio::task::spawn_blocking(crate::update::notify_if_newer);
     }
@@ -1316,11 +1330,12 @@ fn kick(room: &mut Room, clients: &mut Clients, pings: &mut HashMap<ClientId, f3
 }
 
 /// What admin commands may need besides the room.
-struct Around {
-    web: crate::webclient::Shared,
+pub struct Around {
+    pub web: crate::webclient::Shared,
     /// What goes for AI players.
-    ai: Arc<crate::ai::Terms>,
-    join: Join,
+    pub ai: Arc<crate::ai::Terms>,
+    pub join: Join,
+    pub replay: crate::replay::Switch,
 }
 
 /// One admin command line (the terminal's, or `:` on the admin page).
@@ -1339,6 +1354,10 @@ fn run_line(
             let urls: Vec<String> = urls.iter().filter_map(|j| mcp_url(&j.url)).collect();
             let word = line.trim().trim_start_matches("ai").trim();
             return crate::admin::ai(room, &around.ai, &urls, word);
+        }
+        Some("replay") => {
+            let word = line.trim().trim_start_matches("replay").trim();
+            return around.replay.command(word);
         }
         Some(set @ ("set" | "se")) => {
             let words = line.trim_start().trim_start_matches(set);
@@ -1364,15 +1383,9 @@ pub async fn game_loop(
     mut events: mpsc::Receiver<Event>,
     server_name: String,
     status: Status,
-    web: crate::webclient::Shared,
-    join: Join,
-    ai: Arc<crate::ai::Terms>,
+    around: Around,
 ) {
-    let around = Around {
-        web,
-        ai,
-        join: join.clone(),
-    };
+    let mut recorder = crate::replay::Recorder::new(around.replay.clone(), server_name.clone());
     let mut room = Room::new(cfg);
     let mut clients = Clients::new();
     let mut admins: HashMap<u32, AdminConn> = HashMap::new();
@@ -1414,7 +1427,7 @@ pub async fn game_loop(
                     Event::AdminJoin { name, tx, reply } => {
                         let aid = next_admin;
                         next_admin += 1;
-                        let (addresses, here) = join.now();
+                        let (addresses, here) = around.join.now();
                         let welcome = AdminOut::AdminWelcome {
                             name: name.clone(),
                             server: server_name.clone(),
@@ -1436,7 +1449,7 @@ pub async fn game_loop(
                         admins.remove(&aid);
                     }
                     Event::Addresses => {
-                        let (addresses, here) = join.now();
+                        let (addresses, here) = around.join.now();
                         if let Some(m) = json(&AdminOut::AdminJoin { join: addresses, join_here: here }) {
                             for a in admins.values() {
                                 let _ = a.tx.try_send(m.clone());
@@ -1484,7 +1497,11 @@ pub async fn game_loop(
                 ticks += 1;
                 let mut slow = Vec::new();
                 let mut gone = Vec::new();
+                let mut said = Vec::new();
                 for (to, msg) in room.drain() {
+                    if recorder.listens() && !matches!(to, Target::One(_)) {
+                        said.push(msg.clone());
+                    }
                     let mut letter = Letter::new(msg);
                     match to {
                         Target::All => {
@@ -1512,6 +1529,7 @@ pub async fn game_loop(
                         }
                     }
                 }
+                recorder.tick(&room, dt, said);
                 // The public status, a few times a second.
                 if ticks.is_multiple_of(10)
                     && let Some(s) = json(&room.match_status())
@@ -1525,6 +1543,7 @@ pub async fn game_loop(
                         ai_skill: Some(around.ai.skill.load(Ordering::Relaxed)),
                         ai_range: Some(around.ai.range.load(Ordering::Relaxed)),
                         ai_see: Some(around.ai.see().word().into()),
+                        replay: Some(around.replay.on.load(Ordering::Relaxed)),
                         ..admin_state(&room, &pings)
                     }) })
                 {

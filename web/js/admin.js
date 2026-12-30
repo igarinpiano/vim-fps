@@ -251,6 +251,7 @@ function renderAll() {
   // (An older host takes no AI players, or knows no terms for them.)
   for (const el of document.querySelectorAll('[data-row="ai"], #join-ai')) el.hidden = el.id ? !aiSkill() : aiSkill() == null;
   for (const el of document.querySelectorAll('[data-row="aimore"]')) el.hidden = aiRange() == null;
+  for (const el of document.querySelectorAll('[data-row="replay"]')) el.hidden = replay() == null;
   renderCaptions();
   renderPeople();
   renderHints();
@@ -316,6 +317,7 @@ const setup = () => ({
   ai: aiSkill(),
   airange: aiRange(),
   aisee: aiSee(),
+  replay: replay(),
 });
 
 function putBack(names, all) {
@@ -329,6 +331,7 @@ function putBack(names, all) {
     else if (kind === 'ai') putAi(all[name]);
     else if (kind === 'airange') putAiRange(all[name]);
     else if (kind === 'aisee') putAiSee(all[name]);
+    else if (kind === 'replay') putReplay(all[name]);
     else putOrder(all[name]);
   }
   if (Object.keys(rules).length) putRules(rules);
@@ -408,6 +411,16 @@ const auto = () => current('auto', !!(S.state && S.state.auto));
 function putAuto(v) {
   expect('auto', v);
   send({ t: 'auto', on: v }, { quiet: true, of: ['auto'] });
+}
+
+/// Whether each match goes into a file on the host. Null: this host does not
+/// know how.
+const replay = () => current('replay', S.state && S.state.replay != null ? S.state.replay : null);
+
+function putReplay(v) {
+  if (v == null) return;
+  expect('replay', v);
+  command(`replay ${v ? 'on' : 'off'}`, { quiet: true, of: ['replay'] });
 }
 
 // AI players (over MCP): how good their hands are, 0: none are let in, null:
@@ -666,6 +679,19 @@ const matchDefs = [
       const was = auto();
       putAuto(v);
       remember('auto', v ? '結果のあと、自動で次の試合を始めます' : '結果のあと、待機に戻ります', () => putAuto(v), () => putAuto(was));
+    },
+  },
+  {
+    id: 'replay',
+    label: 'リプレイ',
+    title: '試合ごとに、ホストのパソコンへファイルで保存します。ゲームのページに落とすと再生できます。試合中に変えると、そこからです',
+    kind: 'choice',
+    options: [[false, '保存しない'], [true, '保存する']],
+    get: () => !!replay(),
+    set: (v) => {
+      const was = !!replay();
+      putReplay(v);
+      remember('replay', v ? '試合ごとに、リプレイをホストに保存します' : 'リプレイは保存しません', () => putReplay(v), () => putReplay(was));
     },
   },
 ];

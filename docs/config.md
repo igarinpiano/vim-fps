@@ -139,6 +139,7 @@ vimfps host --no-config # 設定ファイルを読まずに起動
 | `admin-bind` | `admin-bind=0.0.0.0` | 管理ページのポートの待ち受けアドレス (既定 `127.0.0.1`) |
 | `admin-tunnel` | `admin-tunnel` | 管理ページを別の Quick Tunnel で公開 |
 | `autostart` | `autostart` | 管理者を待たずに試合を始め、自動で次の試合へ (以前の動き) |
+| `replay` | `replay`、`replay=~/replays` | 試合ごとに[リプレイ](https://github.com/igarinpiano/vim-fps#リプレイ)のファイルを保存する。書かなければ保存しません。フォルダーの既定は、ホストを起動した場所の `vimfps-replays` |
 
 ### 全員の設定をそろえる (host set)
 

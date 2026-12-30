@@ -515,7 +515,7 @@ export class Sound {
   /// headphones; speakers have no height and use the yaw alone).
   listener(x, y, z, yaw, pitch = 0) {
     if (!this.ctx) return;
-    this.master.gain.value = this.s.get('volume') / 100;
+    this.master.gain.value = this.quiet ? 0 : this.s.get('volume') / 100;
     this.lx = x;
     this.ly = y;
     this.lz = z;
