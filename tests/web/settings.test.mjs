@@ -37,10 +37,21 @@ test('booleans: no, inv, !', () => {
   assert.equal(s.get('invert'), true);
   s.command('invinvert');
   assert.equal(s.get('invert'), false);
-  // `=on` is not how (nor in Vim): the error says how it is.
-  for (const [arg, how] of [['compass=on', 'compass / nocompass'], ['invert=off', 'invert / noinvert'], ['smooth=on', 'smooth / nosmooth']]) {
+  // `=on` and `=off` too, as a host's `set` takes them; not what is neither.
+  const words = [['compass=off', 'compass', false], ['compass=On', 'compass', true], ['nocompass', 'compass', false], ['compass=1', 'compass', true], ['invert=yes', 'invert', true], ['invert=no', 'invert', false]];
+  for (const [arg, name, v] of words) {
+    assert.equal(s.command(arg).error, null, arg);
+    assert.equal(s.get(name), v, arg);
+  }
+  s.command('smooth=off');
+  for (const k of SMOOTH_GROUP) assert.equal(s.get(k), false, k);
+  s.command('smooth=on');
+  for (const k of SMOOTH_GROUP) assert.equal(s.get(k), true, k);
+  const was = JSON.stringify(s.values);
+  for (const [arg, how] of [['compass=', 'compass / nocompass'], ['invert=auto', 'invert / noinvert'], ['nocompass=on', 'compass / nocompass'], ['invinvert=on', 'invert / noinvert'], ['compass+=1', 'compass / nocompass'], ['smooth=2', 'smooth / nosmooth'], ['nosmooth=on', 'smooth / nosmooth']]) {
     assert.equal(s.command(arg).error, `E474: Invalid argument: ${arg} (${how})`);
   }
+  assert.equal(JSON.stringify(s.values), was);
 });
 
 test('nosmooth turns every smoothing option off and smooth back on', () => {
@@ -146,7 +157,8 @@ test('Tab: no… and inv… for on/off options only; values, never names', () =>
   assert.deepEqual(s.completeValue('speakers', 'st'), ['stereo']);
   assert.deepEqual(s.completeValue('fov', ''), ['80'], 'the value it has');
   assert.deepEqual(s.completeValue('fov', '9'), []);
-  assert.deepEqual(s.completeValue('compass', ''), []);
+  assert.deepEqual(s.completeValue('compass', ''), ['on', 'off']);
+  assert.deepEqual(s.completeValue('smooth', 'of'), ['off']);
   // All of them are names :set takes.
   for (const n of s.complete('').concat(s.complete('no'), s.complete('inv'))) assert.equal(s.command(n).error, null, n);
 });

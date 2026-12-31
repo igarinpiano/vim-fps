@@ -238,6 +238,12 @@ body.touch .xpbtn { min-height: 40px; font-size: 15px; flex: 1; }
 #msg-body .tbl > div { display: table-row; height: 20px; }
 #msg-body .tbl span { display: table-cell; padding-right: 2.5ch; }
 #msg-body .tbl .num { text-align: right; }
+/* Where a file goes in (main.js: pickFiles): the browser's own field, the one
+   thing here a pointer is for. */
+#msg-body .pick { display: block; box-sizing: border-box; width: 100%; padding: 6px 0; font: 14px var(--font); color: inherit; cursor: pointer; }
+#msg-body .pick::file-selector-button { margin-right: 10px; padding: 6px 14px; font: inherit; cursor: pointer; }
+/* (Nothing there scrolls.) */
+#msgwin:has(.pick) .hint { display: none; }
 /* Death: stop screen and reboot (they cover everything, the taskbar too). */
 #bsod { position: fixed; inset: 0; z-index: 100; background: #0000aa; color: #fff; display: flex; align-items: center; justify-content: center; padding: 16px; }
 #bsod-text { margin: 0; font: 15px/1.45 var(--mono); white-space: pre-wrap; max-width: 760px; width: 100%; }
