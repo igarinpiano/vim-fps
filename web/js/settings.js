@@ -118,6 +118,15 @@ export function resolveName(name) {
   return null;
 }
 
+/// `compass=on`, as a host's `set` has it (crates/vimfps/src/admin.rs).
+const ON = ['on', 'yes', 'true', '1'];
+const OFF = ['off', 'no', 'false', '0'];
+/// ... true, false, or null: neither.
+function switched(v) {
+  const w = v.toLowerCase();
+  return ON.includes(w) ? true : OFF.includes(w) ? false : null;
+}
+
 /// What `v` means for an enum option (some take other spellings), or null.
 function enumValue(o, v) {
   const c = o.canon ? o.canon(v) : v;
@@ -375,8 +384,9 @@ export class Settings {
         lines.push(this.line('smooth'));
         return null;
       } else if (op === '&') v = true;
-      else if (op === '!' || inv) v = !this.base('smooth');
+      else if (op === '!' || (inv && !op)) v = !this.base('smooth');
       else if (!op) v = !neg;
+      else if (op === '=' && !neg && !inv && switched(val) !== null) v = switched(val);
       else return `E474: Invalid argument: ${tok} (smooth / nosmooth)`;
       const left = SMOOTH_GROUP.filter((g) => this.values[g] !== v || this.isLent(g));
       if (!left.length) same.push('smooth');
@@ -395,9 +405,11 @@ export class Settings {
     }
     if (o.type === 'bool') {
       let v;
-      if (op === '!' || inv) v = !this.base(name);
+      if (op === '!' || (inv && !op)) v = !this.base(name);
       else if (!op) v = !neg;
-      // (As in Vim: on and off are names of their own.)
+      // (Vim knows no such thing. But a host's `set` takes it, and some
+      // options here are on, off or auto.)
+      else if (op === '=' && !neg && !inv && switched(val) !== null) v = switched(val);
       else return `E474: Invalid argument: ${tok} (${name} / no${name})`;
       this.put(name, v, changed, same);
       return null;
@@ -448,12 +460,13 @@ export class Settings {
   }
 
   /// ... and for a partial value, after `name=`: the values of an option
-  /// that has a list of them; of any other the value it has now, to change
+  /// that has a list of them (on, off); of any other the value it has now, to change
   /// (as Vim does).
   completeValue(rawName, prefix) {
     const name = resolveName(rawName);
     const o = Object.hasOwn(OPTIONS, name) ? OPTIONS[name] : null;
-    if (!o || o.type === 'bool') return [];
+    if (name === 'smooth' || (o && o.type === 'bool')) return ['on', 'off'].filter((v) => v.startsWith(prefix));
+    if (!o) return [];
     if (o.type === 'enum') return o.values.filter((v) => v.startsWith(prefix));
     const v = this.values[name];
     return prefix || v === '' ? [] : [v === Infinity ? 'inf' : String(v)];

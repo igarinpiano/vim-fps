@@ -511,6 +511,9 @@ const HELP = [
   ['  < >', '遅く / 速く (0.1〜8 倍)'],
   ['  gg G', '最初 / 最後へ'],
   '',
+  'AI に遊んでもらう: Claude Code や Muse などの AI も、MCP でつないで試合に参加できます。',
+  '      vimfps host の端末に「AI:」と出る URL (参加用の URL の後ろに /mcp を付けたもの) を、AI に渡してください。くわしくは :help ai',
+  '',
   '設定の一覧と説明は :options',
   'ホストが全員の設定をそろえているときは、そのホストにいる間だけホストの設定が優先です (:set で「(ホスト)」と付くもの)。',
 ];
@@ -837,6 +840,7 @@ function runCommand(input) {
     case 'h':
     case 'help':
       if (/^(config|rc|vimfpsrc|\.vimfpsrc|skin|skins|mkvimrc|source)$/.test(args)) showMsg(':help config', CONFIG_HELP);
+      else if (/^(ai|mcp)$/i.test(args)) showMsg(':help ai', aiHelp());
       else showMsg(':help', HELP);
       break;
     case 'ls':
@@ -1346,22 +1350,31 @@ function addTexturesByName(files) {
   if (pairs.length) addTextures(pairs);
 }
 
-/// Opens the system's file chooser (the one place a pointer is needed).
-function pickFiles(multiple, onFiles, accept = 'image/*') {
+/// Opens the system's file chooser (the one place a pointer is needed), over
+/// a window that says what is wanted and has the button for it: where a
+/// chooser does not come up by itself (some browsers inside apps, those an AI
+/// has the hands of), the file goes in there.
+function pickFiles({ title, what, many = false, accept = 'image/*' }, onFiles) {
   const input = document.createElement('input');
   input.type = 'file';
   if (accept) input.accept = accept;
-  input.multiple = multiple;
-  input.style.display = 'none';
+  input.multiple = many;
+  input.className = 'pick';
+  input.setAttribute('aria-label', what);
+  const close = () => input.isConnected && vim.mode === 'msg' && closeMsg();
   input.addEventListener('change', () => {
     const files = [...(input.files || [])];
-    input.remove();
+    close();
     if (files.length) onFiles(files);
   });
-  document.body.appendChild(input);
+  input.addEventListener('cancel', close);
+  // (The keys go on being the page's.)
+  input.addEventListener('click', () => input.blur());
+  showMsg(title, touch.active ? [what] : [what, '(このページにドロップしても読めます。Esc で閉じる)']);
+  $('msg-body').appendChild(input);
   // The keys on the screen work as a finger comes down, and a browser opens
   // a file chooser only once it is lifted.
-  const open = () => input.click();
+  const open = () => input.isConnected && input.click();
   if (!touch.active || navigator.userActivation?.isActive) open();
   else window.addEventListener('touchend', open, { once: true, capture: true });
 }
@@ -1400,7 +1413,7 @@ function textureLines() {
 async function textureCommand(args) {
   const [a, b, c] = args.split(/\s+/);
   if (!a || a === 'list' || a === 'ls') return showMsg(':texture — テクスチャ', textureLines());
-  if (a === 'load' || a === 'open') return pickFiles(true, addTexturesByName);
+  if (a === 'load' || a === 'open') return pickFiles({ title: ':texture load — 画像を選ぶ', what: `画像のファイル (名前の始まりで貼る場所が決まります: ${Object.keys(TEXTURE_SLOTS).join(' ')})`, many: true }, addTexturesByName);
   if (a === 'reset' || a === 'clear') {
     texOverrides.clear();
     try {
@@ -1412,7 +1425,7 @@ async function textureCommand(args) {
     return balloon(':texture の画像をすべて外しました', 'スキンの画像か元の色に戻ります');
   }
   if (!Object.hasOwn(TEXTURE_SLOTS, a)) return balloon(`E: 貼る場所が分かりません: ${a}`, Object.keys(TEXTURE_SLOTS).join(' / '), 'err');
-  if (!b) return pickFiles(false, (files) => addTextures([[a, files[0]]]));
+  if (!b) return pickFiles({ title: `:texture ${a} — 画像を選ぶ`, what: `${a} に貼る画像のファイル` }, (files) => addTextures([[a, files[0]]]));
   if (b === 'none' || b === 'off' || b === '-') {
     texOverrides.delete(a);
     try {
@@ -1474,7 +1487,7 @@ window.addEventListener('drop', async (e) => {
 function eqCommand(arg) {
   sound.wake();
   if (arg === 'load' || arg === 'file') {
-    pickFiles(false, async (files) => importEq(await files[0].text(), files[0].name), '.txt,text/plain');
+    pickFiles({ title: ':eq load — ファイルを選ぶ', what: 'イコライザーのファイル (Equalizer APO / AutoEq の .txt)', accept: '.txt,text/plain' }, async (files) => importEq(await files[0].text(), files[0].name));
     return;
   }
   if (arg) {
@@ -1664,7 +1677,7 @@ function sourceText(text, label) {
 
 /// :source — a .vimfpsrc (or a zip with one): picked, or from a URL.
 async function sourceCommand(args) {
-  if (!args) return pickFiles(true, (files) => importFiles(files, 'skin'), '');
+  if (!args) return pickFiles({ title: ':source — ファイルを選ぶ', what: '.vimfpsrc (またはスキンと一緒にまとめた zip)', many: true, accept: '' }, (files) => importFiles(files, 'skin'));
   try {
     const res = await fetch(new URL(args, window.location.href), { cache: 'no-cache' });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -1748,7 +1761,7 @@ async function skinLines() {
 async function skinCommand(args) {
   const [a, b] = tokenize(args);
   if (!a || a === 'list' || a === 'ls') return showMsg(':skin — スキン', await skinLines());
-  if (a === 'load' || a === 'open') return pickFiles(true, (files) => importFiles(files, 'skin'), '');
+  if (a === 'load' || a === 'open') return pickFiles({ title: ':skin load — ファイルを選ぶ', what: 'スキンの zip (または skin.json と、その画像・音のファイル)', many: true, accept: '' }, (files) => importFiles(files, 'skin'));
   if (a === 'export') {
     const name = b || profile.get('skin');
     const rec = name ? await getSkinRecord(name) : null;
@@ -1769,6 +1782,35 @@ async function skinCommand(args) {
   }
   return useSkin(a);
 }
+
+/// :help ai — how an AI gets into a match: the short version of the README.
+function aiHelp() {
+  const { origin, hostname } = window.location;
+  const here = ['localhost', '127.0.0.1', '[::1]'].includes(hostname);
+  // (Hosts take AI players since 1.10.)
+  const [major, minor] = (serverInfo?.version || '0.0').split('.').map(Number);
+  const host = major > 1 || (major === 1 && minor >= 10);
+  return [
+    'AI に遊んでもらう — Claude Code や Muse などの AI が、MCP (AI に道具を渡すための決まり) でつないで、同じ試合に参加できます。',
+    '',
+    '  1. vimfps host で試合を開く (クラウドで動く AI と遊ぶなら vimfps host --tunnel)',
+    '  2. 端末に「AI:」と出る URL を AI に渡す。参加用の URL の後ろに /mcp を付けたものです (合言葉があれば、それも)',
+    '     管理ページの「AI に遊んでもらう: 案内をコピー」なら、そのまま AI との会話に貼れます',
+    ...(host ? ['', `  このホストの URL: ${origin}/mcp${here ? '  (ホストと同じパソコンで動く AI だけがつなげます)' : ''}`] : []),
+    '',
+    ['  Claude Code', `claude mcp add --transport http vimfps ${host ? origin : 'http://localhost:7777'}/mcp`],
+    ['  ほかの AI', 'その URL を、リモートの MCP サーバー (Streamable HTTP、サインイン不要) として登録'],
+    '',
+    'ホストが決められること (vimfps host のオプション。管理ページでも)',
+    ['  --ai-range 10', '敵の手がかりを出す距離 (m、0〜250。既定 10)。もっと遠くの敵は、AI が画像の中から見つけて指します'],
+    ['  --ai-see both', '渡すもの (both 画像とテキスト、picture 画像だけ、text テキストだけ。既定 both)'],
+    ['  --ai-skill 3', '反応と狙いの良さ (1〜5。既定 3)'],
+    ['  --no-ai', 'AI を参加させない'],
+    '',
+    `くわしくは ${AI_DOC_URL}`,
+  ];
+}
+const AI_DOC_URL = 'https://github.com/igarinpiano/vim-fps#ai-に遊んでもらう-mcp';
 
 /// :help config — the short version of docs/config.md.
 const CONFIG_HELP = [
@@ -2610,7 +2652,7 @@ const reel = new Reel($('reel'), (key) => vim.reel(key));
 
 function pickReplay() {
   // (Phones know no such kind of file: any may be picked.)
-  pickFiles(false, (files) => openReplay(files[0]), touch.active ? '' : SUFFIX);
+  pickFiles({ title: 'リプレイを見る', what: `リプレイのファイル (${SUFFIX})`, accept: touch.active ? '' : SUFFIX }, (files) => openReplay(files[0]));
 }
 
 /// Plays a replay from its file, in place of what was on (not of a match on
@@ -3632,6 +3674,14 @@ function applyLook(d) {
   game.pitch = Math.max(-1.45, Math.min(1.45, game.pitch + d.pitch * DEG));
 }
 
+/// A medkit in hand and nothing to heal: it is not used, and nothing would
+/// happen. (A scratch shows as full health, too: only the host knows, so
+/// this is asked again once it has had its say.)
+function atFullHealth() {
+  const { me } = game;
+  return game.alive && !game.watching && game.myTank == null && !!me && me.inv.sel === 'medkit' && me.inv.medkits > 0 && me.heal < 0 && me.hp >= (game.specs?.hp || 100);
+}
+
 const vim = new Vim(settings, {
   // Down: the stop screen covers all of these.
   closed: () => document.body.classList.contains('dead'),
@@ -3697,6 +3747,7 @@ const vim = new Vim(settings, {
   fire(down) {
     game.fire = down;
     if (down) aimed({ t: 'trigger' });
+    if (down && atFullHealth()) setTimeout(() => atFullHealth() && balloon('体力は満タンです', '回復キットは使わずに残ります', 'err'), 200 + (game.ping || 0));
   },
   throw(power) {
     aimed({ t: 'throw', power });
@@ -3916,7 +3967,7 @@ for (const ev of ['mousedown', 'wheel', 'contextmenu']) {
     ev,
     (e) => {
       if (vim.mode === 'insert' || vim.mode === 'command') return;
-      if (e.target && e.target.closest && e.target.closest('#touchpad, #reel')) return;
+      if (e.target && e.target.closest && e.target.closest('#touchpad, #reel, .pick')) return;
       e.preventDefault();
       if (touch.active) return;
       const now = performance.now();
