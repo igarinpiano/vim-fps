@@ -1352,7 +1352,10 @@ mod tests {
             }
         );
         let here = m.p.w.people.values().filter(|p| p.alive).count();
-        assert_eq!(pins(&m.p).len(), here);
+        // (What was just heard has a pin as well.)
+        let pins = pins(&m.p);
+        let people = pins.iter().filter(|p| matches!(p.how, How::Seen(_)));
+        assert_eq!(people.count(), here);
     }
 
     /// Whoever is to be seen in a picture can be pointed at: also in one taken

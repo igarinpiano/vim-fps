@@ -3,10 +3,12 @@
 
 use crate::map::{Map, PickupKind};
 use crate::math::{Aabb, Vec3, ray_sphere, wrap_angle};
+use crate::nav::NavGrid;
 use crate::protocol::*;
 use crate::rng::Rng;
 use crate::weapons::*;
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 pub const TICK_RATE: f32 = 60.0;
 pub const SNAP_RATE: f32 = 20.0;
@@ -419,6 +421,18 @@ struct Bot {
     path_fail: f32,
     /// Plan a route at the next chance (it got stuck).
     replan: bool,
+    /// On foot and on its way somewhere (not aiming or waiting), and whether
+    /// it still has to turn that way.
+    going: bool,
+    turning: bool,
+    /// For so long it has not got on all the same; and where it was a moment
+    /// ago, and how long that is.
+    held: f32,
+    mark: (Vec3, f32),
+    /// Where it was held up last, and for how much longer it looks where it
+    /// goes, whatever its skill.
+    held_at: Vec3,
+    wary: f32,
     /// Hurt, it went behind a tank: that spot, and how much longer to stay
     /// there once the enemy is out of sight (strong bots).
     cover: Option<(Vec3, f32)>,
@@ -700,8 +714,10 @@ pub struct Room {
     bots_wanted: u32,
     /// How the admin wants the bots numbered.
     bot_order: BotOrder,
-    /// Walking routes for bots (built from the map on first use).
-    nav: std::sync::OnceLock<crate::nav::NavGrid>,
+    /// Routes for bots, on foot and in a tank (built from the map with the
+    /// first bot).
+    nav: OnceLock<NavGrid>,
+    nav_tank: OnceLock<NavGrid>,
 }
 
 /// How a bot stands for rounds.
@@ -906,7 +922,8 @@ impl Room {
             roster_wait: 0.0,
             pickups_wait: 0.0,
             out: Vec::new(),
-            nav: std::sync::OnceLock::new(),
+            nav: OnceLock::new(),
+            nav_tank: OnceLock::new(),
         };
         room.reset_field();
         room.sync_bots();
@@ -1786,6 +1803,13 @@ impl Room {
     /// A new bot of this skill (None: the room's), on the field at once
     /// (in the waiting room: when the match starts).
     fn add_bot(&mut self, level: Option<u8>) -> ClientId {
+        // (Now, and not in the middle of the match.)
+        if !self.cfg.range {
+            on_foot(&self.nav, &self.map);
+            if !self.tanks.is_empty() {
+                by_tank(&self.nav_tank, &self.map);
+            }
+        }
         let id = self.alloc_id();
         let count = self.players.values().filter(|p| p.bot.is_some()).count();
         let mut n = count + 1;
@@ -1818,6 +1842,12 @@ impl Room {
             path_check: 0.0,
             path_fail: 0.0,
             replan: false,
+            going: false,
+            turning: false,
+            held: 0.0,
+            mark: (Vec3::ZERO, 0.0),
+            held_at: Vec3::ZERO,
+            wary: 0.0,
             cover: None,
             throw_cd: 0.0,
             heard: None,
@@ -1976,6 +2006,8 @@ impl Room {
                 b.target = None;
                 b.wander_timer = 0.0;
                 b.last_pos = best;
+                b.path.clear();
+                b.going = false;
             }
             let bot = p.bot.is_some();
             if !bot {
@@ -3231,9 +3263,14 @@ impl Room {
             if p.id == id || !p.alive {
                 continue;
             }
+            // (They go on toward what they have just heard, unless this is
+            // nearer: turning to every shot there is they get nowhere.)
+            let far = p.pos.distance(eye);
             if let Some(b) = &mut p.bot
                 && b.target.is_none()
-                && p.pos.distance(eye) < BOT_HEARING
+                && far < BOT_HEARING
+                && b.heard
+                    .is_none_or(|(at, left)| left < 3.0 || far < p.pos.distance(at))
             {
                 b.heard = Some((eye, 5.0));
             }
@@ -3962,28 +3999,18 @@ impl Room {
             b.wander_timer = 20.0;
         }
         b.wander_timer -= dt;
+        // In a tank: does it get anywhere?
         b.stuck_timer += dt;
         if b.stuck_timer > 2.0 {
-            if pos.distance(b.last_pos) < 1.0 {
+            if driving && pos.distance(b.last_pos) < 1.0 {
                 b.stuck_n = b.stuck_n.saturating_add(1);
                 if seen.is_none() {
-                    if driving {
-                        // A tank has no routes (it does not fit through
-                        // doors): try by another waypoint for a while.
-                        b.wander_timer = 0.0;
-                        b.detour = 4.0;
-                    } else {
-                        // Something is in the way: work out the way round.
-                        // Still stuck on a route (a tank or a player in the
-                        // way, no route at all): somewhere else for a while.
-                        b.replan = true;
-                        if b.stuck_n >= 2 || !b.path.is_empty() || b.path_fail > 0.0 {
-                            b.wander_timer = 0.0;
-                            b.detour = 4.0;
-                        }
-                        b.path.clear();
-                        b.no_tank = 20.0;
-                    }
+                    // Something is in the way: try by another waypoint for a
+                    // while.
+                    b.replan = true;
+                    b.path.clear();
+                    b.wander_timer = 0.0;
+                    b.detour = 4.0;
                 }
             } else {
                 b.stuck_n = 0;
@@ -3991,12 +4018,31 @@ impl Room {
             b.stuck_timer = 0.0;
             b.last_pos = pos;
             // A tank that will not come free is left behind.
-            if driving && b.stuck_n >= 3 && seen.is_none() {
+            if b.stuck_n >= 3 && seen.is_none() {
                 b.stuck_n = 0;
                 b.no_tank = 25.0;
                 want_use = true;
             }
         }
+        // On foot: the same, and at once.
+        b.wary = (b.wary - dt).max(0.0);
+        let careful = skill.plans || b.wary > 0.0;
+        if b.held_up(pos, p.vel.length_xz(), careful, dt) {
+            b.replan = true;
+            b.path.clear();
+            b.path_fail = 0.0;
+            // Here again: no way round it (or one that is on no map). Then
+            // somewhere else.
+            if b.wary > 0.0 && (pos - b.held_at).length_xz() < 1.5 {
+                b.wander_timer = 0.0;
+                b.detour = 4.0;
+                b.no_tank = 20.0;
+            }
+            b.held_at = pos;
+            b.wary = 8.0;
+        }
+        b.going = false;
+        let careful = skill.plans || b.wary > 0.0;
         b.no_tank = (b.no_tank - dt).max(0.0);
         b.detour = (b.detour - dt).max(0.0);
         b.throw_cd = (b.throw_cd - dt).max(0.0);
@@ -4087,11 +4133,9 @@ impl Room {
                 // out of rounds, its far side is cover.
                 let enemy = chest;
                 let fall_back = if dry && !throwing {
-                    let nav = self
-                        .nav
-                        .get_or_init(|| crate::nav::NavGrid::build(&self.map));
+                    let nav = on_foot(&self.nav, &self.map);
                     let goal = ammo_goal.map(|(g, _)| g).unwrap_or(b.waypoint);
-                    Some(route(nav, b, pos, goal, skill.plans, dt))
+                    Some(route(nav, b, pos, goal, careful, dt))
                 } else if !skill.tactics || driving || dist < 8.0 {
                     None
                 } else if let Some((t, d)) =
@@ -4134,14 +4178,19 @@ impl Room {
                     b.throw_cd = 3.5;
                 }
                 if let Some(goal) = fall_back {
-                    let d = goal - pos;
-                    if d.length_xz() > 0.8 {
-                        let want = (-d.x).atan2(-d.z);
-                        let dy = wrap_angle(want - p.yaw);
-                        let step = 6.0 * dt;
-                        p.yaw = wrap_angle(p.yaw + dy.clamp(-step, step));
+                    if (goal - pos).length_xz() > 0.8 {
+                        // (By the way round, if something is in between.)
+                        let to = if dry {
+                            goal
+                        } else {
+                            let nav = on_foot(&self.nav, &self.map);
+                            route(nav, b, pos, goal, careful, dt)
+                        };
+                        let to = round_tanks(&self.tanks, pos, to, goal);
+                        let mz;
+                        (p.yaw, mz) = b.walk(&self.map, pos, p.yaw, to, 6.0 * dt, careful);
                         p.input = InputState {
-                            mz: if dy.abs() < 0.8 { 1 } else { 0 },
+                            mz,
                             ..Default::default()
                         };
                     } else if !dry {
@@ -4160,7 +4209,13 @@ impl Room {
                         p.input = InputState::default();
                     }
                 } else if let Some(h) = hull
-                    && (dist < 14.0 || (dist > 90.0 && !aimed))
+                    && (dist < 14.0
+                        || (dist > 90.0
+                            && !aimed
+                            && !self.map.blocked(
+                                pos + Vec3::new(-h.sin(), 0.0, -h.cos()) * 0.6,
+                                TANK_RADIUS,
+                            )))
                 {
                     // Too close for the gun (its own blast): run them over.
                     let (mx, mz) = drive(h, want_yaw);
@@ -4169,7 +4224,8 @@ impl Room {
                         mz,
                         ..Default::default()
                     };
-                } else if dist > 90.0 && !aimed {
+                } else if dist > 90.0 && !aimed && gets_on(&self.map, pos, p.yaw, chest) {
+                    (b.going, b.turning) = (true, false);
                     p.input = InputState {
                         mz: 1,
                         ..Default::default()
@@ -4215,24 +4271,28 @@ impl Room {
                         .or(tank_goal)
                         .unwrap_or(b.waypoint),
                 };
-                // On foot: by the way round when something is in between.
-                let goal = if driving {
-                    goal
-                } else {
-                    let nav = self
-                        .nav
-                        .get_or_init(|| crate::nav::NavGrid::build(&self.map));
-                    route(nav, b, pos, goal, skill.plans, dt)
-                };
-                let d = goal - pos;
-                let want_yaw = (-d.x).atan2(-d.z);
-                let dy = wrap_angle(want_yaw - p.yaw);
-                let step = 2.5 * dt;
-                p.yaw = wrap_angle(p.yaw + dy.clamp(-step, step));
                 p.pitch *= 0.9;
                 let (mx, mut mz) = match hull {
-                    Some(h) => drive(h, want_yaw),
-                    None => (0, if dy.abs() < 0.6 { 1 } else { 0 }),
+                    Some(h) => {
+                        // (It looks at the way whatever the bot's skill: it
+                        // does not fit through doors.)
+                        let nav = by_tank(&self.nav_tank, &self.map);
+                        let to = route(nav, b, pos, goal, true, dt);
+                        let d = to - pos;
+                        let want_yaw = (-d.x).atan2(-d.z);
+                        p.yaw = turned(p.yaw, want_yaw, 2.5 * dt).0;
+                        drive(h, want_yaw)
+                    }
+                    None => {
+                        // On foot: by the way round when something is in
+                        // between.
+                        let nav = on_foot(&self.nav, &self.map);
+                        let to = route(nav, b, pos, goal, careful, dt);
+                        let to = round_tanks(&self.tanks, pos, to, goal);
+                        let mz;
+                        (p.yaw, mz) = b.walk(&self.map, pos, p.yaw, to, 2.5 * dt, careful);
+                        (0, mz)
+                    }
                 };
                 // Strong bots stay down where they are (out of sight) until
                 // the medkit has done its work.
@@ -4243,6 +4303,7 @@ impl Room {
                         || cover.is_some_and(|c| (c - pos).length_xz() < 0.8));
                 if hold {
                     mz = 0;
+                    b.going = false;
                 }
                 p.input = InputState {
                     mx,
@@ -4341,35 +4402,40 @@ impl Room {
     }
 }
 
-/// Where a walking bot heads for this tick on its way to `goal`: the goal
+/// The ground as it is to walk on, and for a tank.
+fn on_foot<'a>(nav: &'a OnceLock<NavGrid>, map: &Map) -> &'a NavGrid {
+    nav.get_or_init(|| NavGrid::build(map))
+}
+
+fn by_tank<'a>(nav: &'a OnceLock<NavGrid>, map: &Map) -> &'a NavGrid {
+    nav.get_or_init(|| NavGrid::build_for(map, TANK_RADIUS + 0.15))
+}
+
+/// Where a bot heads for this tick on its way to `goal`: the goal
 /// itself when the way is straight, else the next corner of a route round
-/// what stands between (nav.rs). `eager`: it checks the straight way every
-/// half second and plans before walking (strong bots); otherwise it plans
-/// only once it has got stuck (`b.replan`).
-fn route(
-    nav: &crate::nav::NavGrid,
-    b: &mut Bot,
-    pos: Vec3,
-    goal: Vec3,
-    eager: bool,
-    dt: f32,
-) -> Vec3 {
+/// what stands between (nav.rs). `careful`: it looks at the way every half
+/// second and plans before walking (strong bots, and whoever has just walked
+/// into something); otherwise it plans only once it has got stuck
+/// (`b.replan`).
+fn route(nav: &NavGrid, b: &mut Bot, pos: Vec3, goal: Vec3, careful: bool, dt: f32) -> Vec3 {
     b.path_check -= dt;
     b.path_fail = (b.path_fail - dt).max(0.0);
-    // A route to somewhere else is no use.
-    if !b.path.is_empty() && (b.path_to - goal).length_xz() > 4.0 {
-        b.path.clear();
-        b.replan = eager;
-    }
-    if b.path.is_empty() && b.path_fail <= 0.0 {
-        let mut want = b.replan;
-        if !want && eager && b.path_check <= 0.0 {
-            b.path_check = 0.5;
-            want = !nav.clear_line(pos, goal);
+    let look = b.path_check <= 0.0;
+    if look {
+        b.path_check = 0.5;
+        // A route to somewhere else is no use, nor one it has come off (in a
+        // fight, or pushed by a tank). Who was on one wants a new one.
+        if let Some(next) = b.path.first()
+            && ((b.path_to - goal).length_xz() > 4.0 || !nav.clear_line(pos, *next))
+        {
+            b.path.clear();
+            b.replan = true;
         }
-        if want {
-            b.replan = false;
-            match nav.path(pos, goal, crate::nav::BUDGET) {
+    }
+    if b.path.is_empty() && b.path_fail <= 0.0 && (b.replan || (careful && look)) {
+        b.replan = false;
+        if !nav.clear_line(pos, goal) {
+            match nav.path(pos, goal) {
                 Some(p) => {
                     b.path = p;
                     b.path_to = goal;
@@ -4378,18 +4444,103 @@ fn route(
             }
         }
     }
-    // Corners reached are behind it.
+    // Corners reached are behind it, and so is one from near which the way to
+    // the next is clear (not before: it would get caught at that corner).
     while let Some(next) = b.path.first() {
-        if (*next - pos).length_xz() < 0.9 && b.path.len() > 1 {
+        let d = (*next - pos).length_xz();
+        if d < 0.25 || (d < 3.0 && b.path.len() > 1 && nav.clear_line(pos, b.path[1])) {
             b.path.remove(0);
         } else {
             break;
         }
     }
-    if b.path.len() == 1 && (b.path[0] - pos).length_xz() < 0.9 {
-        b.path.clear();
-    }
     b.path.first().copied().unwrap_or(goal)
+}
+
+/// From `yaw` toward `want` by `step` at the most, and how far it was off.
+fn turned(yaw: f32, want: f32, step: f32) -> (f32, f32) {
+    let off = wrap_angle(want - yaw);
+    (wrap_angle(yaw + off.clamp(-step, step)), off)
+}
+
+/// Whether a few steps along `yaw` lead any nearer to `to` (along a wall,
+/// maybe), and not just up against something.
+fn gets_on(map: &Map, pos: Vec3, yaw: f32, to: Vec3) -> bool {
+    let step = Vec3::new(-yaw.sin(), 0.0, -yaw.cos()) * 0.3;
+    if !map.blocked(pos + step, crate::map::PLAYER_RADIUS) {
+        return true;
+    }
+    let then = map.slide(pos, step);
+    (to - pos).length_xz() - (to - then).length_xz() > 0.05
+}
+
+/// On the way to `to`, past a tank that stands in it (those are on no map).
+fn round_tanks(tanks: &[Tank], pos: Vec3, to: Vec3, goal: Vec3) -> Vec3 {
+    const ROOM: f32 = TANK_RADIUS + 1.1;
+    let dir = Vec3::new(to.x - pos.x, 0.0, to.z - pos.z).normalize();
+    for t in tanks.iter().filter(|t| t.alive) {
+        let at = Vec3::new(t.pos.x - pos.x, 0.0, t.pos.z - pos.z);
+        let d = at.length_xz();
+        let ahead = at.dot(dir);
+        // (One it wants to get into, or behind, is not in its way.)
+        if d > 0.05 && d < ROOM && ahead > 0.0 && (goal - t.pos).length_xz() > ROOM {
+            let n = at * (1.0 / d);
+            let side = Vec3::new(-n.z, 0.0, n.x);
+            let s = if side.dot(dir) >= 0.0 { 1.0 } else { -1.0 };
+            return pos + (side * s - n * 0.25).normalize() * 2.0;
+        }
+    }
+    to
+}
+
+impl Bot {
+    /// One moment on foot toward `to`, turning by `step` at the most: where
+    /// it looks then, and whether it walks (1). Who is careful does not run
+    /// up against what is beside the way while still turning into it.
+    fn walk(
+        &mut self,
+        map: &Map,
+        pos: Vec3,
+        yaw: f32,
+        to: Vec3,
+        step: f32,
+        careful: bool,
+    ) -> (f32, i8) {
+        let d = to - pos;
+        let (yaw, off) = turned(yaw, (-d.x).atan2(-d.z), step);
+        self.going = true;
+        self.turning = off.abs() >= 0.6;
+        let walks = !self.turning && (!careful || gets_on(map, pos, yaw, to));
+        (yaw, walks as i8)
+    }
+
+    /// Whether something keeps it from getting on, this long already that it
+    /// has to do something about it. `speed`: how fast it really was.
+    fn held_up(&mut self, pos: Vec3, speed: f32, careful: bool, dt: f32) -> bool {
+        if !self.going {
+            self.held = 0.0;
+            self.mark = (pos, 0.0);
+            return false;
+        }
+        if speed >= 1.0 {
+            self.held = 0.0;
+        } else if !self.turning {
+            self.held += dt;
+        }
+        // (To and fro, or round and round, is no way to get on, either.)
+        self.mark.1 += dt;
+        let (patience, span) = if careful { (0.3, 1.8) } else { (1.3, 2.5) };
+        let mut held = self.held > patience;
+        if self.mark.1 >= span {
+            held |= (pos - self.mark.0).length_xz() < 1.0;
+            self.mark = (pos, 0.0);
+        }
+        if held {
+            self.held = 0.0;
+            self.mark = (pos, 0.0);
+        }
+        held
+    }
 }
 
 #[cfg(test)]
@@ -6088,6 +6239,51 @@ mod tests {
         // only once stuck; from 3 up they plan before walking.
         assert!(times[2] + 1.0 < times[0], "{times:?}");
         assert!(times[2] < 4.0, "{times:?}");
+    }
+
+    /// Matches on fields of all kinds: nobody gets caught at a wall or a
+    /// corner and stays there.
+    #[test]
+    fn no_bot_gets_stuck() {
+        const DT: f32 = 1.0 / TICK_RATE;
+        for seed in 300..310 {
+            let skill = (seed % 5) as u8 + 1;
+            let mut r = Room::new(Config {
+                seed,
+                bots: 24,
+                bot_skill: skill,
+                ring: seed % 2 == 0,
+                frag_limit: u32::MAX,
+                ..Default::default()
+            });
+            // For how long each has been around one spot: on its way all the
+            // while, and with nobody to fight.
+            let mut walks: BTreeMap<ClientId, (Vec3, f32)> = BTreeMap::new();
+            let mut idles = walks.clone();
+            let mut far = 0.0;
+            for _ in 0..90 * 60 {
+                r.tick(DT);
+                r.drain();
+                for p in r.players.values() {
+                    let b = p.bot.as_ref().unwrap();
+                    let up = p.alive && p.tank.is_none() && !p.input.ads && !p.input.sneak;
+                    let longest = |of: &mut BTreeMap<ClientId, (Vec3, f32)>, on: bool| {
+                        let e = of.entry(p.id).or_insert((p.pos, 0.0));
+                        let here = on && (p.pos - e.0).length_xz() < 1.0;
+                        *e = if here { (e.0, e.1 + DT) } else { (p.pos, 0.0) };
+                        e.1
+                    };
+                    // (The weak ones walk into things before they think.)
+                    let walk = longest(&mut walks, up && p.input.mz != 0);
+                    let most = if skill >= 3 { 2.5 } else { 5.0 };
+                    assert!(walk < most, "seed {seed}: {} at {:?}", p.name, p.pos);
+                    let idle = longest(&mut idles, up && b.target.is_none());
+                    assert!(idle < 10.0, "seed {seed}: {} at {:?}", p.name, p.pos);
+                    far += p.vel.length_xz() * DT * (up && p.input.mz != 0) as u8 as f32;
+                }
+            }
+            assert!(far > 1000.0, "seed {seed}: they walked {far} m");
+        }
     }
 
     #[test]

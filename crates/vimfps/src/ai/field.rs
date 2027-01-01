@@ -9,7 +9,7 @@ use super::scene::Model;
 use std::sync::OnceLock;
 use vimfps_core::map::{BoxKind, Map};
 use vimfps_core::math::Vec3;
-use vimfps_core::nav::{BUDGET, NavGrid};
+use vimfps_core::nav::NavGrid;
 use vimfps_core::sim::TANK_RADIUS;
 
 /// Degrees clockwise from north of a direction on the ground.
@@ -214,7 +214,7 @@ impl Field {
         if self.foot().clear_line(a, b) {
             return Some((b - a).length_xz());
         }
-        let path = self.foot().path(a, b, BUDGET / 4)?;
+        let path = self.foot().path(a, b)?;
         let mut len = 0.0;
         let mut at = a;
         for p in path {

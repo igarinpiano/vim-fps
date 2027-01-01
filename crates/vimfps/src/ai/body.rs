@@ -5,7 +5,7 @@
 use super::field::Field;
 use vimfps_core::ClientId;
 use vimfps_core::math::{Vec3, wrap_angle};
-use vimfps_core::nav::{BUDGET, NavGrid};
+use vimfps_core::nav::NavGrid;
 use vimfps_core::protocol::TankState;
 use vimfps_core::rng::Rng;
 use vimfps_core::sim::{GRAVITY, TANK_RADIUS, throw_speed};
@@ -206,7 +206,7 @@ impl Walker {
             self.path = if grid.clear_line(pos, goal) {
                 vec![goal]
             } else {
-                match grid.path(pos, goal, BUDGET) {
+                match grid.path(pos, goal) {
                     Some(p) => p,
                     None => {
                         self.lost = true;

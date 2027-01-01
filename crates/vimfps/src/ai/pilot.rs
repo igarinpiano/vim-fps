@@ -1646,7 +1646,7 @@ impl Pilot {
             if !field.foot().walkable(q) {
                 continue;
             }
-            let Some(path) = field.foot().path(here, q, vimfps_core::nav::BUDGET / 4) else {
+            let Some(path) = field.foot().path(here, q) else {
                 continue;
             };
             // (Right behind them is worth a longer way.)
