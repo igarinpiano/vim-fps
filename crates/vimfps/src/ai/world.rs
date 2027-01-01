@@ -656,7 +656,7 @@ impl World {
                 self.grenades = grenades;
                 self.tanks = tanks;
                 self.ring = ring;
-                self.place(players);
+                self.place(&players);
             }
             ServerMsg::Roster { players } => self.roster(players),
             ServerMsg::Pickups { list } => self.pickups = list,
@@ -775,11 +775,11 @@ impl World {
     }
 
     /// Everyone's places from a snapshot, and who of them is in sight.
-    fn place(&mut self, players: Vec<PlayerState>) {
+    fn place(&mut self, players: &[PlayerState]) {
         let dt = ((self.now - self.snap_at) as f32).clamp(0.03, 0.5);
         self.snap_at = self.now;
         self.snaps = self.snaps.wrapping_add(1);
-        for p in &players {
+        for p in players {
             let at = Vec3::new(p.x, p.y, p.z);
             if p.id == self.id {
                 let step = at - self.me.at;
@@ -812,7 +812,7 @@ impl World {
             } else if let (true, Some(w)) = (skip, was) {
                 (w.visible, w.visible && !w.head_only)
             } else {
-                self.can_see(eye, at, &p)
+                self.can_see(eye, at, p)
             };
             let now = self.now;
             let e = self.people.entry(p.id).or_insert_with(|| Person::new(p.id));

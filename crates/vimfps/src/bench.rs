@@ -8,11 +8,14 @@
 //! each tick the faster time counts.
 
 use crate::ai::{field::Field, film, pilot::Pilot, world::World};
+use crate::post::{Admins, Clients, Line, Post};
+use crate::wire::{Out, WIRE};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
 use vimfps_core::sim::{MAX_BOTS, TICK_RATE};
 use vimfps_core::{ClientId, Config, PROTOCOL, Room, ServerMsg, Target};
 
@@ -57,7 +60,7 @@ struct Level {
 struct People {
     people: u32,
     bots: u32,
-    /// A tick (ms), all that is sent written down.
+    /// A tick (ms), with what everybody is told.
     ms: f64,
     worst: f64,
     /// What goes out to all of them (Mbit/s).
@@ -219,44 +222,52 @@ fn levels(mut each: impl FnMut(&Level)) -> Vec<Level> {
 }
 
 /// As many people as a host takes, and as many bots. (Nobody steers them:
-/// they are shot, and come back.)
+/// they are shot, and come back.) What they are told is made as a host makes
+/// it, for pages that read the short form.
 fn people() -> People {
     const PEOPLE: u32 = 100;
     let mut room = Room::bench(SEED);
     room.cfg.max_players = PEOPLE as usize;
+    let mut clients = Clients::new();
+    let mut ends = Vec::new();
     for _ in 0..PEOPLE {
-        let _ = room.join_as("bench", None, PROTOCOL, false, false);
+        if let Ok(id) = room.join_as("bench", None, PROTOCOL, false, false) {
+            let (tx, rx) = mpsc::channel(1000);
+            clients.insert(id, Line::far(tx, WIRE));
+            ends.push(rx);
+        }
     }
     room.crowd(PEOPLE);
-    let mut bytes = 0;
-    let mut tick = |room: &mut Room| {
+    let (mut post, mut admins) = (Post::default(), Admins::new());
+    let mut tick = |ends: &mut Vec<mpsc::Receiver<Out>>| {
         let from = Instant::now();
         room.tick(DT);
-        for (to, m) in room.drain() {
-            let long = serde_json::to_string(&m).map_or(0, |s| s.len());
-            bytes += match to {
-                Target::All => long * PEOPLE as usize,
-                Target::One(_) => long,
-                Target::Watchers => 0,
-            };
+        let said = room.drain();
+        post.deliver(&room, &mut clients, &mut admins, said);
+        let ms = from.elapsed().as_secs_f64() * 1000.0;
+        let mut bytes = 0;
+        for end in ends {
+            while let Ok(out) = end.try_recv() {
+                bytes += match out {
+                    Out::Text(t) => t.len(),
+                    Out::Packed(b) => b.len(),
+                };
+            }
         }
-        from.elapsed().as_secs_f64() * 1000.0
+        (ms, bytes)
     };
     for _ in 0..WARM {
-        tick(&mut room);
+        tick(&mut ends);
     }
-    let mut again = room.clone();
-    let took: Vec<f64> = (0..TICKS * 2).map(|_| tick(&mut room)).collect();
-    let took = took.into_iter().map(|t| t.min(tick(&mut again))).collect();
-    let l = sum_up(PEOPLE, took);
-    // (Counted twice, and while it warmed up.)
-    let secs = (WARM + TICKS * 4) as f64 * DT as f64;
+    let all: Vec<(f64, usize)> = (0..TICKS * 4).map(|_| tick(&mut ends)).collect();
+    let bytes: usize = all.iter().map(|t| t.1).sum();
+    let l = sum_up(PEOPLE, all.iter().map(|t| t.0).collect());
     People {
         people: PEOPLE,
         bots: PEOPLE,
         ms: l.ms,
         worst: l.worst,
-        mbits: bytes as f64 * 8.0 / 1e6 / secs,
+        mbits: bytes as f64 * 8.0 / 1e6 / (all.len() as f64 * DT as f64),
     }
 }
 
@@ -579,5 +590,14 @@ mod tests {
         };
         let one = run();
         assert!(one.len() > 10_000 && one == run());
+    }
+
+    /// `cargo test --release -p vimfps what_people_take -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn what_people_take() {
+        for _ in 0..3 {
+            println!("{}", serde_json::to_string(&people()).unwrap());
+        }
     }
 }

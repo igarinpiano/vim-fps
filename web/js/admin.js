@@ -19,6 +19,7 @@ import { SHARED, candidates, fullName, inviteAi, optionOf } from './admincmd.js'
 import { Row, rows, paintChips } from './adminform.js';
 import { letter, meantKey } from './adminkeys.js';
 import { $, S, SKILLS, own, keep, bots, byName, clamp, emit, esc, fmtTime, gunName, hpClass, label, nameOf, on, person, phase, pingClass, players, setText, urlPieces, waiting, watchers } from './adminstate.js';
+import { Reader, WIRE } from './wire.js';
 import { CAM, MAP, birdsEye, layoutTiles, setCam, startWatch, takeMap, toggleSolo, updateTiles, watchKey, watchMessage, watchState, watchTitle, wearTheme } from './adminwatch.js';
 
 // ---------------------------------------------------------------- log on
@@ -80,16 +81,20 @@ function connect() {
   asked.length = 0;
   sent.clear();
   setLink('接続中…', false);
-  sock.onopen = () => sock.send(JSON.stringify({ t: 'hello', key }));
+  sock.binaryType = 'arraybuffer';
+  const reader = new Reader();
+  sock.onopen = () => sock.send(JSON.stringify({ t: 'hello', key, wire: WIRE }));
   sock.onmessage = (ev) => {
     if (ws !== sock) return;
-    let m;
+    let all;
     try {
-      m = JSON.parse(ev.data);
+      all = reader.read(ev.data);
     } catch {
+      // (What comes after a piece that could not be read cannot be, either.)
+      if (typeof ev.data !== 'string') sock.close();
       return;
     }
-    onMessage(m);
+    for (const m of all) onMessage(m);
   };
   sock.onclose = () => {
     if (ws !== sock) return;

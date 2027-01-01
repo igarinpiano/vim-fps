@@ -2,6 +2,7 @@
 // onmessage(msg) / onclose(reason) callbacks.
 
 import { MAX_BOTS_BROWSER } from './rc.js';
+import { Reader, WIRE } from './wire.js';
 
 export const PROTOCOL = 6;
 
@@ -14,18 +15,31 @@ export class WsConnection {
     this.closed = false;
     this.opened = false;
     this.ws = new WebSocket(url);
+    this.ws.binaryType = 'arraybuffer';
+    this.reader = new Reader();
     this.ws.onopen = () => {
       this.opened = true;
       this.onopen();
     };
     this.stats = { bytesIn: 0, bytesOut: 0, msgsIn: 0, msgsOut: 0, kind: 'WebSocket', url };
     this.ws.onmessage = (e) => {
-      this.stats.bytesIn += e.data.length;
+      this.stats.bytesIn += e.data.length ?? e.data.byteLength;
       this.stats.msgsIn += 1;
+      let all = [];
       try {
-        this.onmessage(JSON.parse(e.data));
+        all = this.reader.read(e.data);
       } catch (err) {
         console.error(err);
+        // (What comes after a piece that could not be read cannot be, either.)
+        if (typeof e.data !== 'string') this.ws.close();
+      }
+      for (const m of all) {
+        if (this.closed) return;
+        try {
+          this.onmessage(m);
+        } catch (err) {
+          console.error(err);
+        }
       }
     };
     this.ws.onclose = () => {
@@ -39,7 +53,8 @@ export class WsConnection {
 
   send(obj) {
     if (this.ws.readyState === WebSocket.OPEN) {
-      const text = JSON.stringify(obj);
+      // (A host that has no short form takes no notice of it.)
+      const text = JSON.stringify(obj.t === 'join' ? { ...obj, wire: WIRE } : obj);
       this.stats.bytesOut += text.length;
       this.stats.msgsOut += 1;
       this.ws.send(text);

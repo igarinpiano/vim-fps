@@ -8,7 +8,7 @@ use crate::protocol::*;
 use crate::rng::Rng;
 use crate::weapons::*;
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 pub const TICK_RATE: f32 = 60.0;
 pub const SNAP_RATE: f32 = 20.0;
@@ -1605,6 +1605,12 @@ impl Room {
     /// Whether this one only watches: as a spectator, or out of the round.
     pub fn is_watching(&self, id: ClientId) -> bool {
         self.players.get(&id).is_some_and(Player::watching)
+    }
+
+    /// Whether this one is shown the match from outside: who only watches, and
+    /// everybody in the waiting room.
+    pub fn watches(&self, id: ClientId) -> bool {
+        self.lobby || self.is_watching(id)
     }
 
     fn sys(&mut self, text: String) {
@@ -3660,7 +3666,7 @@ impl Room {
     }
 
     fn snapshot(&mut self) {
-        let players: Vec<PlayerState> = self
+        let players: Arc<[PlayerState]> = self
             .players
             .values()
             .filter(|p| !p.spectator)
@@ -3684,10 +3690,18 @@ impl Room {
                 tank: p.tank,
             })
             .collect();
+        let humans: Vec<ClientId> = self
+            .players
+            .values()
+            .filter(|p| p.bot.is_none())
+            .map(|p| p.id)
+            .collect();
         // Those watching also see everyone's health, how far they zoom and
         // what they are at.
-        let watched: Vec<PlayerState> = players
+        let all = self.cfg.practice || humans.iter().any(|id| self.watches(*id));
+        let watched: Arc<[PlayerState]> = players
             .iter()
+            .filter(|_| all)
             .map(|st| {
                 let p = &self.players[&st.id];
                 PlayerState {
@@ -3703,15 +3717,9 @@ impl Room {
         let grenades = self.grenade_states();
         let tanks = self.tank_states();
         let ring = self.ring_state();
-        let humans: Vec<ClientId> = self
-            .players
-            .values()
-            .filter(|p| p.bot.is_none())
-            .map(|p| p.id)
-            .collect();
         for id in humans {
             let p = &self.players[&id];
-            if p.watching() || self.lobby {
+            if self.watches(id) {
                 self.out.push((
                     Target::One(id),
                     ServerMsg::Snap {
@@ -4854,7 +4862,7 @@ mod tests {
                 .into_iter()
                 .find_map(|(to, m)| match m {
                     ServerMsg::Snap { players, .. } if to == Target::One(id) => {
-                        players.into_iter().find(|p| p.id == a)
+                        players.iter().find(|p| p.id == a).cloned()
                     }
                     _ => None,
                 })
@@ -4910,7 +4918,7 @@ mod tests {
                 .into_iter()
                 .find_map(|(to, m)| match m {
                     ServerMsg::Snap { players, .. } if to == Target::One(id) => {
-                        players.into_iter().find(|p| p.id == a).map(|p| p.scope)
+                        players.iter().find(|p| p.id == a).map(|p| p.scope)
                     }
                     _ => None,
                 })
