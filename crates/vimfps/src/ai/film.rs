@@ -12,6 +12,7 @@ use super::sight::{Body, Kind, Point, Sight};
 use super::world::{SIGHT, STEPS, Sound, Stage, World};
 use super::{Answer, Picture, lock};
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::Semaphore;
 use vimfps_core::ClientId;
@@ -1058,11 +1059,34 @@ pub struct Shelf {
     hands: Semaphore,
 }
 
+/// A picture being made, as long as this is there.
+struct Busy;
+
+static BUSY: AtomicUsize = AtomicUsize::new(0);
+
+impl Busy {
+    fn new() -> Busy {
+        BUSY.fetch_add(1, Ordering::Relaxed);
+        Busy
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        BUSY.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// How many cores are not at a picture just now: the match may have them.
+pub fn idle() -> usize {
+    let busy = BUSY.load(Ordering::Relaxed);
+    vimfps_core::crew::cores().saturating_sub(busy).max(1)
+}
+
 /// How many pictures are made at a time: three for every four cores. (The
 /// match itself takes a tenth of one, with as many bots as a host takes.)
 pub fn hands() -> usize {
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    (cores * 3 / 4).max(1)
+    (vimfps_core::crew::cores() * 3 / 4).max(1)
 }
 
 impl Default for Shelf {
@@ -1099,7 +1123,12 @@ impl Shelf {
     pub async fn develop(self: &Arc<Self>, plan: Plan) -> Answer {
         let _hands = self.hands.acquire().await;
         let shelf = self.clone();
-        tokio::task::spawn_blocking(move || plan.draw(&shelf))
+        let busy = Busy::new();
+        let draw = move || {
+            let _busy = busy;
+            plan.draw(&shelf)
+        };
+        tokio::task::spawn_blocking(draw)
             .await
             .unwrap_or_else(|_| Answer::err("the picture could not be made"))
     }
@@ -1111,7 +1140,9 @@ impl Shelf {
             return Some(("image/png", png.clone()));
         }
         let _hands = self.hands.acquire().await;
+        let busy = Busy::new();
         let gif = tokio::task::spawn_blocking(move || {
+            let _busy = busy;
             let Clip::Moving(m) = &*clip else {
                 return Vec::new();
             };

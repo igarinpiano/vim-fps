@@ -172,6 +172,7 @@ struct Once {
 /// say is written down as for a player at the other end of a connection.
 fn levels(mut each: impl FnMut(&Level)) -> Vec<Level> {
     let mut room = Room::bench(SEED);
+    room.hands = vimfps_core::crew::cores();
     let _ = room.join_as("bench", None, PROTOCOL, true, false);
     room.drain();
     let tick = |room: &mut Room| {
@@ -228,6 +229,7 @@ fn people() -> People {
     const PEOPLE: u32 = 100;
     let mut room = Room::bench(SEED);
     room.cfg.max_players = PEOPLE as usize;
+    room.hands = vimfps_core::crew::cores();
     let mut clients = Clients::new();
     let mut ends = Vec::new();
     for _ in 0..PEOPLE {

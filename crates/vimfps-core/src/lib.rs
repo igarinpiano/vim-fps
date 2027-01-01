@@ -2,6 +2,7 @@
 //! simulation. Used natively by the CLI host and compiled to wasm for the
 //! browser's practice mode, so both run the very same rules.
 
+pub mod crew;
 pub mod index;
 pub mod map;
 pub mod math;

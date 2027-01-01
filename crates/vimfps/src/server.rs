@@ -1394,7 +1394,7 @@ pub async fn game_loop(
                             name: name.clone(),
                             server: server_name.clone(),
                             version: vimfps_core::VERSION.into(),
-                            map: Box::new(room.map.clone()),
+                            map: Box::new((*room.map).clone()),
                             specs: Box::new(Specs::current()),
                             max_bots: vimfps_core::sim::MAX_BOTS,
                             join: addresses,
@@ -1455,6 +1455,7 @@ pub async fn game_loop(
                 let now = Instant::now();
                 let dt = now.duration_since(last).as_secs_f32();
                 last = now;
+                room.hands = crate::ai::film::idle();
                 room.tick(dt);
                 ticks += 1;
                 let out = room.drain();
