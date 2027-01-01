@@ -28,7 +28,7 @@ pub struct UpdateArgs {
     /// 確認なしで更新する
     #[arg(short, long)]
     pub yes: bool,
-    /// この版にする (1.10.0 以降。例: 1.10.13。古い版にも戻せます)
+    /// この版にする (1.10.0 以降。例: 1.10.14。古い版にも戻せます)
     #[arg(long, value_name = "版", value_parser = wanted)]
     pub to: Option<String>,
 }
@@ -36,7 +36,7 @@ pub struct UpdateArgs {
 /// The oldest version `--to` goes to.
 const OLDEST: (u64, u64, u64) = (1, 10, 0);
 /// Since this one there is `--to`.
-const TO_SINCE: (u64, u64, u64) = (1, 11, 0);
+const TO_SINCE: (u64, u64, u64) = (1, 10, 14);
 
 /// The version somebody asks for: three numbers, with or without a v.
 fn wanted(v: &str) -> Result<String, String> {
@@ -44,7 +44,7 @@ fn wanted(v: &str) -> Result<String, String> {
     let plain = v.strip_prefix('v').unwrap_or(v);
     let whole = parse_version(plain).filter(|(a, b, c)| format!("{a}.{b}.{c}") == plain);
     match whole {
-        None => Err("1.10.13 のように、3 つの数字で書いてください".into()),
+        None => Err("1.10.14 のように、3 つの数字で書いてください".into()),
         Some(n) if n < OLDEST => Err("選べるのは 1.10.0 以降です".into()),
         Some(_) => Ok(plain.into()),
     }
