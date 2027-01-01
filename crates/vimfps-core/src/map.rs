@@ -642,40 +642,42 @@ impl Map {
 
     /// Nearest solid or terrain hit by a ray, as a distance.
     pub fn raycast(&self, origin: Vec3, dir: Vec3, max: f32) -> Option<f32> {
-        let solid = self.ray_solids(origin, dir, max, f32::MIN);
+        let solid = self.ray_solids(origin, dir, max, f32::MIN).map(|(t, _)| t);
         self.ray_terrain(origin, dir, solid.unwrap_or(max))
             .or(solid)
     }
 
-    /// The nearest solid hit by a ray. (One nearer than `enough` ends the
-    /// search: there may be nearer ones still.)
-    fn ray_solids(&self, origin: Vec3, dir: Vec3, max: f32, enough: f32) -> Option<f32> {
-        let mut best: Option<f32> = None;
+    /// The nearest solid hit by a ray, and where. (One nearer than `enough`
+    /// ends the search: there may be nearer ones still.)
+    fn ray_solids(&self, origin: Vec3, dir: Vec3, max: f32, enough: f32) -> Option<(f32, Aabb)> {
+        let mut best: Option<(f32, Aabb)> = None;
         self.index().boxes.along(origin, dir, max, |from, b| {
-            if best.is_some_and(|t| t < enough || t + 0.1 < from) {
+            if best.is_some_and(|(t, _)| t < enough || t + 0.1 < from) {
                 return ControlFlow::Break(());
             }
             if let Some(t) = b.ray(origin, dir, max)
-                && best.is_none_or(|b| t < b)
+                && best.is_none_or(|(b, _)| t < b)
             {
-                best = Some(t);
+                best = Some((t, *b));
             }
             ControlFlow::Continue(())
         });
         best
     }
 
+    /// Whether a point is under the ground.
+    fn below(&self, p: Vec3) -> bool {
+        p.y < self.height(p.x, p.z)
+    }
+
     /// Where a ray first goes below the terrain (marching, then bisection).
     pub fn ray_terrain(&self, origin: Vec3, dir: Vec3, max: f32) -> Option<f32> {
         let index = self.index();
-        let below = |t: f32| {
-            let p = origin + dir * t;
-            p.y < self.height(p.x, p.z)
-        };
+        let below = |t: f32| self.below(origin + dir * t);
         if below(0.0) {
             return Some(0.0);
         }
-        let step = 0.5;
+        let step = MARCH;
         let mut t = 0.0;
         while t < max {
             // Steps that are above the ground for certain are left out.
@@ -708,21 +710,57 @@ impl Map {
 
     /// Clear line between two points.
     pub fn line_of_sight(&self, a: Vec3, b: Vec3) -> bool {
+        self.line_of_sight_past(a, b, &mut None)
+    }
+
+    /// The same for who asks again and again: what stood in between the last
+    /// time (`screen`) mostly still does, and is looked at first.
+    pub fn line_of_sight_past(&self, a: Vec3, b: Vec3, screen: &mut Option<Screen>) -> bool {
         let d = b - a;
         let len = d.length();
         if len < 1e-4 {
             return true;
         }
         let (dir, far) = (d * (1.0 / len), len - 0.05);
-        let solid = self.ray_solids(a, dir, len, far);
-        if solid.is_some_and(|t| t < far) {
+        let still = match screen {
+            Some(Screen::Solid(s)) => s.ray(a, dir, len).is_some_and(|t| t < far),
+            Some(Screen::Hill(t)) => *t < far && self.below(a + dir * *t),
+            None => false,
+        };
+        if still {
             return false;
         }
-        self.ray_terrain(a, dir, solid.unwrap_or(len))
-            .or(solid)
-            .is_none_or(|t| t >= far)
+        let solid = self.ray_solids(a, dir, len, far);
+        if let Some((t, by)) = solid
+            && t < far
+        {
+            *screen = Some(Screen::Solid(by));
+            return false;
+        }
+        let solid = solid.map(|(t, _)| t);
+        let hill = self.ray_terrain(a, dir, solid.unwrap_or(len));
+        if let Some(t) = hill
+            && t < far
+        {
+            // (The step at which the march along the ray found it.)
+            let step = (t / MARCH).ceil() * MARCH;
+            *screen = (step < far).then_some(Screen::Hill(step));
+            return false;
+        }
+        true
     }
 }
+
+/// What stands between two points.
+#[derive(Debug, Clone, Copy)]
+pub enum Screen {
+    Solid(Aabb),
+    /// A hill, so far along the way.
+    Hill(f32),
+}
+
+/// How far apart a ray is looked at on its way over the terrain (m).
+const MARCH: f32 = 0.5;
 
 fn r2(v: f32) -> f32 {
     (v * 100.0).round() / 100.0
@@ -926,6 +964,38 @@ mod tests {
         // Spawns stand on the ground.
         for s in &m.spawns {
             assert!((s.y - m.height(s.x, s.z)).abs() < 1e-4);
+        }
+    }
+
+    /// Who asks again and again is told the same as who asks once, wherever
+    /// both have gone meanwhile.
+    #[test]
+    fn what_was_in_between_changes_no_answer() {
+        for seed in [3, 7, 21] {
+            let m = Map::generate(seed);
+            let mut rng = Rng::new(seed ^ 99);
+            let (mut seen, mut kept) = (0, 0);
+            for _ in 0..300 {
+                let mut spot = || (rng.range(-HALF, HALF), rng.range(-HALF, HALF));
+                let (mut a, mut b) = (spot(), spot());
+                let mut screen = None;
+                for _ in 0..40 {
+                    for p in [&mut a, &mut b] {
+                        p.0 = (p.0 + rng.range(-1.0, 1.0)).clamp(-HALF, HALF);
+                        p.1 = (p.1 + rng.range(-1.0, 1.0)).clamp(-HALF, HALF);
+                    }
+                    let up = |(x, z): (f32, f32)| Vec3::new(x, m.height(x, z) + 1.4, z);
+                    let (eye, to) = (up(a), up(b));
+                    kept += screen.is_some() as u32;
+                    let sees = m.line_of_sight(eye, to);
+                    assert_eq!(m.line_of_sight_past(eye, to, &mut screen), sees);
+                    seen += sees as u32;
+                }
+            }
+            assert!(
+                (1000..11000).contains(&seen) && kept > 1000,
+                "{seen} {kept}"
+            );
         }
     }
 

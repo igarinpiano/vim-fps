@@ -293,8 +293,8 @@ impl Pilot {
         (bearing_of(self.yaw), self.pitch.to_degrees())
     }
 
-    pub fn recv(&mut self, msg: ServerMsg) {
-        if let ServerMsg::Respawn { yaw, .. } = &msg {
+    pub fn recv(&mut self, msg: &ServerMsg) {
+        if let ServerMsg::Respawn { yaw, .. } = msg {
             self.yaw = *yaw;
             self.pitch = 0.0;
             self.fresh();

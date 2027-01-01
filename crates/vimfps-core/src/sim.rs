@@ -37,10 +37,10 @@ pub const CHAT_MAX: usize = 120;
 pub const WEAPON_RESPAWN: f32 = 30.0;
 pub const ITEM_RESPAWN: f32 = 20.0;
 pub const DROP_TTL: f32 = 30.0;
-/// Most bots a room holds. A host keeps up at 60 ticks a second to about
-/// 150 (≈0.1 ms a bot a tick); past that the match slows down, and at 500
-/// it runs at about 40 % speed (and each snapshot is ~60 KB a player).
-pub const MAX_BOTS: u32 = 500;
+/// Most bots a room holds: a little more than a machine with 4 cores keeps up
+/// with at 60 ticks a second (about 1800; `vimfps bench` says how many it is
+/// on this one). Past that the match slows down.
+pub const MAX_BOTS: u32 = 2000;
 /// More players than this (people and bots) make a crowd: the roster and the
 /// pickups are sent at most every CROWD_LIST_EVERY seconds.
 pub const CROWD: usize = 32;
@@ -52,7 +52,7 @@ const MANY_LOOK: usize = 150;
 const LOOK_TOGETHER: usize = 16;
 
 /// Most bots in the browser (it simulates and draws the match itself).
-pub const MAX_BOTS_BROWSER: u32 = 100;
+pub const MAX_BOTS_BROWSER: u32 = 1000;
 
 /// Most bots this room takes: the browser's practice has its own limit.
 pub fn bot_cap(cfg: &Config) -> u32 {
@@ -373,7 +373,7 @@ pub fn bot_skill(level: u8) -> BotSkill {
 /// the rack.
 pub const RANGE_RESPAWN: f32 = 1.0;
 /// How many spectators may watch at once (on top of max_players).
-pub const MAX_SPECTATORS: usize = 200;
+pub const MAX_SPECTATORS: usize = 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
@@ -6896,7 +6896,7 @@ mod tests {
         r.join("alice", None, PROTOCOL, false).unwrap();
         r.join("watcher", None, PROTOCOL, true).unwrap();
         let said = r.admin_bots(MAX_BOTS + 1).unwrap_err();
-        assert!(said.contains("500") && said.contains("501"), "{said}");
+        assert!(said.contains("2000") && said.contains("2001"), "{said}");
         assert_eq!(r.bots_wanted, 5, "as it was");
         assert_eq!(
             r.admin_start(0.0).unwrap(),

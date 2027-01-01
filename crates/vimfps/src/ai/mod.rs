@@ -38,17 +38,18 @@ use field::Field;
 use film::{Plan, Reel, Shelf};
 use pilot::Pilot;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 use vimfps_core::{ClientId, ClientMsg, PROTOCOL, ServerMsg};
 use world::{Kind, Stage, World};
 
-/// Most AI players a host takes. (As many as bots: how many it carries is up
-/// to the machine, see `vimfps bench`.)
-pub const MAX_AI: u32 = 500;
+/// Most AI players a host takes. (How many it carries is up to the machine: one
+/// with 4 cores about 500, if they get words only.)
+pub const MAX_AI: u32 = 1000;
 /// How good their hands are unless the host says otherwise (a bot's 1..=5).
 pub const DEFAULT_SKILL: u8 = 3;
 /// How far off there are hints of who is where unless the host says otherwise
@@ -515,20 +516,38 @@ impl Hub {
         let mut tick = tokio::time::interval(Duration::from_millis(16));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last = Instant::now();
+        let mut post = Vec::new();
+        // What it does, while the match has no time for it. (It goes on
+        // listening meanwhile: who does not is sent out.)
+        let mut doing: VecDeque<ClientMsg> = VecDeque::new();
         loop {
             tokio::select! {
-                msg = rx.recv() => {
+                room = self.events.reserve(), if !doing.is_empty() => {
+                    let Ok(room) = room else { break };
+                    if let Some(m) = doing.pop_front() {
+                        room.send(Event::Msg(id, m));
+                    }
+                }
+                n = rx.recv_many(&mut post, 256) => {
                     // (Closed: sent out by the host.)
-                    let Some(msg) = msg else { break };
-                    desk.pilot.recv(Arc::unwrap_or_clone(msg));
+                    if n == 0 {
+                        break;
+                    }
+                    // Of the snapshots that wait only the newest counts, so
+                    // that one on a busy machine never falls behind for good.
+                    let newest = post.iter().rposition(|m| matches!(**m, ServerMsg::Snap { .. }));
+                    for (i, msg) in post.drain(..).enumerate() {
+                        if newest.is_none_or(|k| i >= k) || !matches!(*msg, ServerMsg::Snap { .. }) {
+                            desk.pilot.recv(&msg);
+                        }
+                    }
                 }
                 ask = inbox.recv() => {
                     let Some(ask) = ask else { break };
                     let (say, bye) = desk.ask(ask);
-                    if let Some(text) = say
-                        && self.events.send(Event::Msg(id, ClientMsg::Chat { text })).await.is_err() {
-                            break;
-                        }
+                    if let Some(text) = say {
+                        doing.push_back(ClientMsg::Chat { text });
+                    }
                     if bye {
                         break;
                     }
@@ -548,7 +567,15 @@ impl Hub {
                     desk.reel.among = self.playing.load(Ordering::Relaxed);
                     let mut gone = false;
                     for m in desk.tick(dt) {
-                        gone |= self.events.send(Event::Msg(id, m)).await.is_err();
+                        if !doing.is_empty() {
+                            put_off(&mut doing, m);
+                            continue;
+                        }
+                        match self.events.try_send(Event::Msg(id, m)) {
+                            Err(TrySendError::Full(Event::Msg(_, m))) => doing.push_back(m),
+                            Err(_) => gone = true,
+                            Ok(()) => {}
+                        }
                     }
                     if desk.pilot.w.now > 0.3
                         && let Some(r) = ready.take() {
@@ -560,7 +587,24 @@ impl Hub {
                 }
             }
         }
-        // (Whoever still waits is told by the closed channel.)
+        // (Whoever still waits is told by the closed channel.) A last word is
+        // said.
+        for m in doing {
+            let _ = self.events.send(Event::Msg(id, m)).await;
+        }
+    }
+}
+
+/// One thing more to do once there is time. Of the same keys held, looking
+/// another way, only the last counts.
+fn put_off(doing: &mut VecDeque<ClientMsg>, m: ClientMsg) {
+    let held = |m: &ClientMsg| match m {
+        ClientMsg::Input { fire, ads, .. } => Some((*fire, *ads)),
+        _ => None,
+    };
+    match doing.back_mut() {
+        Some(last) if held(last).is_some() && held(last) == held(&m) => *last = m,
+        _ => doing.push_back(m),
     }
 }
 
@@ -1364,6 +1408,42 @@ mod tests {
         assert!(a.text.contains("hints of everybody"), "{}", a.text);
         let a = call("look", json!({})).await;
         assert!(a.pictures.len() == 1 && a.text.contains("IN SIGHT"));
+    }
+
+    #[test]
+    fn what_is_put_off_is_done_in_order() {
+        let keys = |yaw: f32, fire: bool| ClientMsg::Input {
+            mx: 0,
+            mz: 1,
+            sneak: false,
+            yaw,
+            pitch: 0.0,
+            ads: false,
+            zoom: 0,
+            fire,
+            instant: true,
+        };
+        let chat = || ClientMsg::Chat { text: "gg".into() };
+        let mut doing = VecDeque::new();
+        for m in [
+            keys(1.0, false),
+            keys(2.0, false),
+            keys(3.0, true),
+            keys(4.0, false),
+            chat(),
+            keys(5.0, false),
+            keys(6.0, false),
+        ] {
+            put_off(&mut doing, m);
+        }
+        let want = [
+            keys(2.0, false),
+            keys(3.0, true),
+            keys(4.0, false),
+            chat(),
+            keys(6.0, false),
+        ];
+        assert_eq!(format!("{doing:?}"), format!("{want:?}"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

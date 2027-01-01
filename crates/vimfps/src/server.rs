@@ -37,6 +37,9 @@ pub enum Via {
     Codespaces,
 }
 
+/// How many may play unless the host says otherwise.
+const MAX_PLAYERS: usize = 1000;
+
 #[derive(clap::Args, Clone)]
 pub struct HostArgs {
     /// 待ち受けポート
@@ -51,14 +54,14 @@ pub struct HostArgs {
     /// 合言葉 (招待 URL の #pw=... に入る)
     #[arg(long)]
     pub password: Option<String>,
-    /// bot の数 (0〜500。150 を超えるとホストの処理が追いつかず試合が遅くなります)
+    /// bot の数 (0〜2000。何体まで遅れないかは vimfps bench で測れます)
     #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=vimfps_core::sim::MAX_BOTS as i64))]
     pub bots: u32,
     /// bot の強さ: 1 とても弱い / 2 弱い / 3 普通 / 4 強い (偏差撃ち) / 5 とても強い
     #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u8).range(1..=5))]
     pub bot_skill: u8,
     /// 最大人数 (bot・観戦を除く)
-    #[arg(long, default_value_t = 100)]
+    #[arg(long, default_value_t = MAX_PLAYERS)]
     pub max_players: usize,
     /// 1 試合の長さ (分。0.5 以上)
     #[arg(long, default_value_t = 10.0, value_parser = minutes)]
@@ -169,7 +172,7 @@ impl Default for HostArgs {
             password: None,
             bots: 0,
             bot_skill: 3,
-            max_players: 100,
+            max_players: MAX_PLAYERS,
             time_limit: 10.0,
             frag_limit: 25,
             seed: None,
@@ -444,7 +447,7 @@ async fn host(args: HostArgs) -> i32 {
         None => None,
     };
 
-    let (ev_tx, ev_rx) = mpsc::channel::<Event>(1024);
+    let (ev_tx, ev_rx) = mpsc::channel::<Event>(8192);
     let info = serde_json::json!({
         "name": args.name,
         "version": vimfps_core::VERSION,
@@ -497,7 +500,7 @@ async fn host(args: HostArgs) -> i32 {
         args.ai_range,
         crate::ai::See::parse(&args.ai_see).unwrap_or(crate::ai::See::Both),
     ));
-    tokio::spawn(game_loop(
+    let game = Game::start(game_loop(
         cfg.clone(),
         ev_rx,
         server_name,
@@ -509,6 +512,13 @@ async fn host(args: HostArgs) -> i32 {
             replay: replay.clone(),
         },
     ));
+    let _game = match game {
+        Ok(game) => game,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
     let door = crate::ai::mcp::Door {
         hub: Arc::new(crate::ai::Hub::new(ev_tx.clone(), ai, guard)),
         join: join.clone(),
@@ -1336,6 +1346,47 @@ fn run_line(
     }
 }
 
+/// The match has a thread of its own: among hundreds of AI players and
+/// connections, who take turns on the others, it would have to wait for its
+/// own. It is over when this is dropped.
+struct Game {
+    end: Option<oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Game {
+    fn start(game: impl Future<Output = ()> + Send + 'static) -> std::io::Result<Game> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        let (end, ended) = oneshot::channel();
+        let thread = std::thread::Builder::new()
+            .name("match".into())
+            .spawn(move || {
+                rt.block_on(async {
+                    tokio::select! {
+                        () = game => {}
+                        _ = ended => {}
+                    }
+                });
+            })?;
+        Ok(Game {
+            end: Some(end),
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Game {
+    /// (What it records is written to the end first.)
+    fn drop(&mut self) {
+        drop(self.end.take());
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 pub async fn game_loop(
     cfg: Config,
     mut events: mpsc::Receiver<Event>,
@@ -1505,6 +1556,32 @@ pub async fn game_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The match is over when the host is, and what it still had to do is done.
+    #[test]
+    fn the_match_ends_with_the_host() {
+        struct Last(std::sync::mpsc::Sender<Option<String>>);
+        impl Drop for Last {
+            fn drop(&mut self) {
+                std::thread::sleep(Duration::from_millis(50));
+                let on = std::thread::current().name().map(String::from);
+                let _ = self.0.send(on);
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (going, goes) = std::sync::mpsc::channel();
+        let game = Game::start(async move {
+            let _last = Last(tx);
+            loop {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                let _ = going.send(());
+            }
+        })
+        .unwrap();
+        goes.recv().unwrap();
+        drop(game);
+        assert_eq!(rx.try_recv().unwrap().as_deref(), Some("match"));
+    }
 
     #[test]
     fn encodes() {

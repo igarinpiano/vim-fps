@@ -198,7 +198,7 @@ pub const HELP: &str = "\
                       all& で全部。set だけで今の内容と使える名前)
   set nouserskin      各自のスキンと :texture を使わせない (見た目も効果音も。
                       theme をそろえている間は、これが無くても使いません)
-  bots 数             bot の数をすぐ変える (0〜500。増えた bot は全体の強さ)
+  bots 数             bot の数をすぐ変える (0〜2000。増えた bot は全体の強さ)
   bots 5:5 4:2 ...    強さごとの数ですぐそろえる (強さ 5 を 5 体、4 を 2 体、ほかは 0)
   order strong|weak|random   bot の番号の振り方 (強い順・弱い順・ランダム)
   level 名前|番号 1〜5   bot 1 体の強さをすぐ変える (auto で全体の設定に戻す)
@@ -842,7 +842,7 @@ mod tests {
             "time=NaN",
             "frags=0",
             "frags=1000",
-            "bots=501",
+            "bots=2001",
             "bots=-1",
             "skill=0",
             "skill=6",
@@ -881,12 +881,12 @@ mod tests {
         );
         assert_eq!(
             set("bots=many").unwrap_err(),
-            "bots=many: 数で書いてください (0〜500)"
+            "bots=many: 数で書いてください (0〜2000)"
         );
-        let s = set("time=0.5 frags=999 bots=500 skill=1").unwrap();
+        let s = set("time=0.5 frags=999 bots=2000 skill=1").unwrap();
         assert_eq!(
             (s.time_limit, s.frag_limit, s.bots, s.bot_skill),
-            (0.5, 999, 500, 1)
+            (0.5, 999, 2000, 1)
         );
     }
 

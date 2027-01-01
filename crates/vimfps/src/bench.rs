@@ -16,7 +16,7 @@ use std::io::Write;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use vimfps_core::sim::{MAX_BOTS, TICK_RATE};
+use vimfps_core::sim::TICK_RATE;
 use vimfps_core::{ClientId, Config, PROTOCOL, Room, ServerMsg, Target};
 
 #[derive(clap::Args)]
@@ -38,9 +38,9 @@ const APART: Duration = Duration::from_secs(5);
 /// It is over once ticks take this many times too long, or with so many bots.
 const OVER: f64 = 1.5;
 const MOST: u32 = 5000;
-/// What makes 1000 points: a match with as many bots as a host takes, and a
-/// picture every PACE seconds for AI_REF AI players.
-const BOTS_REF: f64 = MAX_BOTS as f64;
+/// What makes 1000 points: a match with so many bots, and a picture every PACE
+/// seconds for AI_REF AI players. (Not to be changed: points are compared.)
+const BOTS_REF: f64 = 500.0;
 const AI_REF: f64 = 100.0;
 const PACE: f64 = 5.0;
 
@@ -290,7 +290,7 @@ fn pictures(secs: f64) -> f64 {
             room.tick(DT);
             for (to, m) in room.drain() {
                 if to == Target::All || to == Target::One(id) {
-                    pilot.recv(m);
+                    pilot.recv(&m);
                 }
             }
             for m in pilot.tick(DT) {

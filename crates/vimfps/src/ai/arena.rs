@@ -27,7 +27,7 @@ pub fn enter(r: &mut Room, level: u8, seed: u64, watch: bool) -> (ClientId, Pilo
                 let w = World::new(m, |map| Arc::new(Field::new(map))).unwrap();
                 pilot = Some(Pilot::new(w, level, seed));
             }
-            (Some(p), m) => p.recv(m),
+            (Some(p), m) => p.recv(&m),
             _ => {}
         }
     }
@@ -39,7 +39,7 @@ pub fn turn(r: &mut Room, id: ClientId, p: &mut Pilot) {
     r.tick(dt);
     for (to, m) in r.drain() {
         if to == Target::All || to == Target::One(id) {
-            p.recv(m);
+            p.recv(&m);
         }
     }
     for m in p.tick(dt) {
@@ -1019,7 +1019,7 @@ fn at_the_range(level: u8, how: impl Fn(ClientId, Vec3) -> Vec<Step>) -> [u32; 2
                 _ => {}
             }
             if to == Target::All || to == Target::One(id) {
-                p.recv(m);
+                p.recv(&m);
             }
         }
         for m in p.tick(1.0 / 60.0) {
@@ -1280,7 +1280,7 @@ fn league(range: f32, sorts: &[Option<Looker>], bots: u32, secs: f32, seed: u64)
         for (to, m) in r.drain() {
             for o in all.iter_mut() {
                 if to == Target::All || to == Target::One(o.id) {
-                    o.p.recv(m.clone());
+                    o.p.recv(&m);
                 }
             }
             if let (Some((id, sort)), ServerMsg::Welcome { .. }) = (new, &m)
@@ -1453,7 +1453,7 @@ fn it_goes_on_with_what_it_was_told() {
     }
     assert!(p.w.named.is_empty());
     assert!(p.named(who).unwrap_err().contains("by now"));
-    p.w.apply(ServerMsg::Kill {
+    p.w.apply(&ServerMsg::Kill {
         killer: id,
         victim: who,
         cause: vimfps_core::protocol::Cause::Gun(Gun::Ar),
@@ -1472,7 +1472,7 @@ fn it_goes_on_with_what_it_was_told() {
         (Go::Hunt(who), Go::Roam),
     ] {
         p.orders.go = go;
-        p.recv(ServerMsg::Respawn {
+        p.recv(&ServerMsg::Respawn {
             pos: there,
             yaw: 0.0,
         });
@@ -1500,7 +1500,7 @@ fn reports_say_what_is_to_come() {
         (true, "waits until the host starts"),
         (false, "call leave now"),
     ] {
-        p.recv(ServerMsg::MatchEnd {
+        p.recv(&ServerMsg::MatchEnd {
             ranking: Vec::new(),
             next_in: 8.0,
             to_lobby,

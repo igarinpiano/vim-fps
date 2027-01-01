@@ -114,9 +114,9 @@ vimfps host --no-config # 設定ファイルを読まずに起動
 | `bind` | `bind=127.0.0.1` | 待ち受けアドレス |
 | `tunnel` | `tunnel`、`tunnel=cloudflare` | インターネットに公開。方法を選ぶなら `tunnel=cloudflare` か `tunnel=codespaces` |
 | `password` | `password=合言葉` | 合言葉 |
-| `bots` | `bots=5` | bot の数 (0〜500) |
+| `bots` | `bots=5` | bot の数 (0〜2000) |
 | `bot-skill` | `bot-skill=4` | bot の強さ (1〜5) |
-| `max-players` | `max-players=100` | 最大人数 (bot・観戦を除く) |
+| `max-players` | `max-players=100` | 最大人数 (bot・観戦を除く。既定 1000) |
 | `time-limit` | `time-limit=15` | 1 試合の分数 |
 | `frag-limit` | `frag-limit=25` | このキル数で試合終了 |
 | `seed` | `seed=42` | マップのシード |
@@ -124,7 +124,7 @@ vimfps host --no-config # 設定ファイルを読まずに起動
 | `no-respawn` | `no-respawn` | 復活なし (最後の 1 人が勝つラウンド制) |
 | `no-ring` | `no-ring` | リングなし |
 | `no-tanks` | `no-tanks` | 戦車なし |
-| `max-ai` | `max-ai=50` | 参加できる AI (MCP) の数 (1〜500、既定 500) |
+| `max-ai` | `max-ai=50` | 参加できる AI (MCP) の数 (1〜1000、既定 1000) |
 | `ai-skill` | `ai-skill=4` | AI の参加者 (MCP) の腕前 (1〜5、既定 3) |
 | `ai-range` | `ai-range=25` | AI の参加者に、敵の手がかり (文字・赤い ▼・地図・銃声の方角など) を出す距離 (m、0〜250、既定 10) |
 | `ai-see` | `ai-see=picture` | AI の参加者に渡すもの: `both` (画像とテキスト、既定)・`picture` (画像のみ)・`text` (テキストのみ) |
