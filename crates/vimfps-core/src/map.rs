@@ -495,21 +495,34 @@ impl Map {
 
     /// Terrain height at (x, z): bilinear between grid samples.
     pub fn height(&self, x: f32, z: f32) -> f32 {
-        let n = self.grid;
-        if n < 2 || self.heights.len() < n * n {
+        if !self.has_ground() {
             return 0.0;
         }
-        let max = (n - 1) as f32;
-        let gx = ((x + self.half) / self.cell).clamp(0.0, max);
-        let gz = ((z + self.half) / self.cell).clamp(0.0, max);
-        let ix = (gx.floor() as usize).min(n - 2);
-        let iz = (gz.floor() as usize).min(n - 2);
-        let fx = gx - ix as f32;
-        let fz = gz - iz as f32;
-        let h = |i: usize, j: usize| self.heights[j * n + i];
-        let a = h(ix, iz) + (h(ix + 1, iz) - h(ix, iz)) * fx;
-        let b = h(ix, iz + 1) + (h(ix + 1, iz + 1) - h(ix, iz + 1)) * fx;
+        let ((ix, fx), (iz, fz)) = (self.sample(x), self.sample(z));
+        let a = self.height_on(iz, ix, fx);
+        let b = self.height_on(iz + 1, ix, fx);
         a + (b - a) * fz
+    }
+
+    /// Whether any heights are known (if not, it is flat).
+    pub fn has_ground(&self) -> bool {
+        self.grid >= 2 && self.heights.len() >= self.grid * self.grid
+    }
+
+    /// Between which two terrain samples along a side something is: after which
+    /// one, and how far on (0..=1).
+    pub fn sample(&self, v: f32) -> (usize, f32) {
+        let max = (self.grid - 1) as f32;
+        let g = ((v + self.half) / self.cell).clamp(0.0, max);
+        let i = (g.floor() as usize).min(self.grid - 2);
+        (i, g - i as f32)
+    }
+
+    /// The height on the `row`-th line of samples (along x), after the `i`-th
+    /// of them.
+    pub fn height_on(&self, row: usize, i: usize, on: f32) -> f32 {
+        let line = &self.heights[row * self.grid..];
+        line[i] + (line[i + 1] - line[i]) * on
     }
 
     fn index(&self) -> &Index {

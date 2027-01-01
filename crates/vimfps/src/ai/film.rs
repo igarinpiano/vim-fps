@@ -1058,10 +1058,11 @@ pub struct Shelf {
     hands: Semaphore,
 }
 
-/// How many pictures are made at a time: one for every two cores.
+/// How many pictures are made at a time: three for every four cores. (The
+/// match itself takes a tenth of one, with as many bots as a host takes.)
 pub fn hands() -> usize {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    (cores / 2).max(1)
+    (cores * 3 / 4).max(1)
 }
 
 impl Default for Shelf {

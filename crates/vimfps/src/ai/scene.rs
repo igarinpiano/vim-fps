@@ -4,8 +4,9 @@
 //! name it (#7, B3, T2). How near that is the host says: farther off a picture
 //! only shows what there is, and finding it is up to whoever looks.
 
-use super::canvas::{Corner, Haze, Image, Raster, Rgb, hex, mix, width};
+use super::canvas::{Across, Corner, Depth, Haze, Image, Raster, Rgb, hex, mix, width};
 use super::field::{Field, bearing_of, heading, point};
+use std::cell::OnceCell;
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 use vimfps_core::ClientId;
 use vimfps_core::map::{BoxKind, Map, PickupKind};
@@ -1064,8 +1065,6 @@ fn paint(field: &Field, m: &Moment, v: &View, own: bool) -> (Image, Clear) {
             r: Raster::new(v.w * 2, v.h * 2, HAZE),
         };
         p.draw(field, m);
-        // (Before the gun in the hands, which hides nothing.)
-        let (q, wide) = (p.r.q.clone(), p.r.w);
         if own
             && m.alive
             && m.own_tank.is_none()
@@ -1078,8 +1077,12 @@ fn paint(field: &Field, m: &Moment, v: &View, own: bool) -> (Image, Clear) {
                 .any(|s| s.by == m.own && m.now - s.at < 0.05);
             p.hands(gun, g.ads, fired);
         }
-        let clear = move |s: [f32; 2], z: f32| in_view(&q, wide, s[0] * 2.0, s[1] * 2.0, z);
-        return (p.r.halved(), Box::new(clear));
+        // (How far away all is but for the gun in the hands, which hides
+        // nothing.)
+        let (half, depth) = p.r.develop();
+        let clear =
+            move |s: [f32; 2], z: f32| in_view(&depth.q, depth.w, s[0] * 2.0, s[1] * 2.0, z);
+        return (half.image(), Box::new(clear));
     }
     // Pieces, each a flat picture 45 degrees wide at most, bent into one.
     let (rows, high) = v.rows();
@@ -1090,18 +1093,6 @@ fn paint(field: &Field, m: &Moment, v: &View, own: bool) -> (Image, Clear) {
     let f = per * 1.1;
     let side = (f * 2.0 * (step / 2.0).tan()).ceil() as usize + 2;
     let tall = (high * 1.1 / (step / 2.0).cos()).ceil() as usize + 4;
-    let pieces: Vec<(Raster, Image)> = (0..rows * n)
-        .map(|i| {
-            let yaw = v.yaw - (i / n) as f32 * PI - middle(i % n);
-            let mut p = Painter {
-                eye: Eye::new(v.at, yaw, 0.0, f * 2.0, side * 2, tall * 2),
-                r: Raster::new(side * 2, tall * 2, HAZE),
-            };
-            p.draw(field, m);
-            let img = p.r.halved();
-            (p.r, img)
-        })
-        .collect();
     // Which piece has a point, and where in it.
     let mid = v.w as f32 / 2.0;
     let part = move |x: f32| {
@@ -1110,24 +1101,45 @@ fn paint(field: &Field, m: &Moment, v: &View, own: bool) -> (Image, Clear) {
         (k, a - middle(k))
     };
     let mut img = Image::new(v.w, v.h, SKY);
-    for x in 0..v.w {
-        let (k, off) = part(x as f32 + 0.5);
-        let sx = side as f32 / 2.0 + off.tan() * f;
-        for y in 0..v.h {
-            let row = ((y as f32 / high) as usize).min(rows - 1);
-            let t = (high * (row as f32 + 0.5) - y as f32 - 0.5) / per;
-            let sy = tall as f32 / 2.0 - t / off.cos() * f;
-            img.px[y * v.w + x] = pieces[row * n + k].1.between(sx - 0.5, sy - 0.5);
-        }
-    }
-    let depths: Vec<Vec<f32>> = pieces.into_iter().map(|p| p.0.q).collect();
+    let row_of = |y: usize| ((y as f32 / high) as usize).min(rows - 1);
+    let eye = |i: usize| {
+        let yaw = v.yaw - (i / n) as f32 * PI - middle(i % n);
+        Eye::new(v.at, yaw, 0.0, f * 2.0, side * 2, tall * 2)
+    };
+    let mut p = Painter {
+        eye: eye(0),
+        r: Raster::new(side * 2, tall * 2, HAZE),
+    };
+    let depths: Vec<Depth> = (0..rows * n)
+        .map(|i| {
+            p.eye = eye(i);
+            p.draw(field, m);
+            let (half, depth) = p.r.develop();
+            // The columns that are on this one, and where.
+            let (mut first, mut on) = (v.w, Across::default());
+            for x in 0..v.w {
+                let (k, off) = part(x as f32 + 0.5);
+                if k == i % n {
+                    first = first.min(x);
+                    let sx = side as f32 / 2.0 + off.tan() * f;
+                    half.across(&mut on, sx - 0.5, off.cos());
+                }
+            }
+            for y in (0..v.h).filter(|y| row_of(*y) == i / n) {
+                let t = (high * ((i / n) as f32 + 0.5) - y as f32 - 0.5) / per;
+                let to = &mut img.px[y * v.w + first..][..on.len()];
+                half.row(&on, tall as f32 / 2.0, t, f, to);
+            }
+            depth
+        })
+        .collect();
     let clear = move |s: [f32; 2], far: f32| {
         let (k, off) = part(s[0]);
         let row = ((s[1] / high).max(0.0) as usize).min(rows - 1);
         let t = (high * (row as f32 + 0.5) - s[1]) / per;
         let x = side as f32 / 2.0 + off.tan() * f;
         let y = tall as f32 / 2.0 - t / off.cos() * f;
-        let q = &depths[row * n + k];
+        let q = &depths[row * n + k].q;
         in_view(q, side * 2, x * 2.0, y * 2.0, far * off.cos())
     };
     (img, Box::new(clear))
@@ -1411,18 +1423,21 @@ pub enum How {
     Heard,
 }
 
-/// The field from above, north up: `r` metres each way around `mid`.
-/// `me`: where one stands and looks.
-pub fn above(
-    field: &Field,
-    m: &Moment,
-    mid: Vec3,
-    r: f32,
-    size: usize,
-    me: Option<(Vec3, f32)>,
-    pins: &[Pin],
-) -> Image {
-    let map = &field.map;
+/// Where there is a line on it, `r` metres each way from `mid`: every so many
+/// metres, the numbers that `go` takes.
+fn lines(mid: f32, r: f32) -> impl Iterator<Item = f32> {
+    let step = [5.0, 10.0, 20.0, 25.0, 50.0]
+        .into_iter()
+        .find(|v| r * 2.0 / v <= 11.0)
+        .unwrap_or(50.0);
+    let from = ((mid - r) / step).ceil() as i32;
+    let end = ((mid + r) / step).floor() as i32;
+    (from..=end).map(move |k| k as f32 * step)
+}
+
+/// What never changes of the field from above: the ground, what stands on it,
+/// and lines every so many metres.
+pub fn still(map: &Map, mid: Vec3, r: f32, size: usize) -> Image {
     let s = size as f32;
     let per = s / (r * 2.0);
     let to = |x: f32, z: f32| [(x - mid.x + r) * per, (z - mid.z + r) * per];
@@ -1439,22 +1454,46 @@ pub fn above(
             shown(hue.map(|v| v * k)).map(|v| v as u8)
         })
         .collect();
-    for j in 0..size {
-        for i in 0..size {
-            let x = mid.x - r + (i as f32 + 0.5) / per;
-            let z = mid.z - r + (j as f32 + 0.5) / per;
-            if x.abs() > map.half || z.abs() > map.half {
-                continue;
-            }
-            let y = map.height(x, z);
-            let d = 1.5;
-            let slope =
-                Vec3::new(y - map.height(x + d, z), d * 0.6, y - map.height(x, z + d)).normalize();
+    // (What goes for a whole column or row is worked out once; `Map::height`
+    // three times for each point takes most of the time.)
+    let d = 1.5;
+    let across: Vec<f32> = (0..size)
+        .map(|i| mid.x - r + (i as f32 + 0.5) / per)
+        .collect();
+    let on = |x: &f32| x.abs() <= map.half;
+    let first = across.iter().position(on).unwrap_or(0);
+    let columns: Vec<f32> = across.into_iter().filter(on).collect();
+    // The heights along the lines of samples, at every column and a step on.
+    // (A field of which none are known is flat.)
+    let known = map.has_ground();
+    let sample = |v: f32| if known { map.sample(v) } else { (0, 0.0) };
+    let heights: Vec<OnceCell<[Vec<f32>; 2]>> = vec![OnceCell::new(); map.grid.max(2)];
+    let line = |row: usize| {
+        let at = |x: f32| {
+            let (i, k) = sample(x);
+            if known { map.height_on(row, i, k) } else { 0.0 }
+        };
+        let all = |d: f32| columns.iter().map(|x| at(x + d)).collect();
+        heights[row].get_or_init(|| [all(0.0), all(d)])
+    };
+    for (j, to) in img.px.chunks_exact_mut(size).enumerate() {
+        let z = mid.z - r + (j as f32 + 0.5) / per;
+        if z.abs() > map.half {
+            continue;
+        }
+        let ((here, k), (next, l)) = (sample(z), sample(z + d));
+        let ([a, a_on], [b, b_on]) = (line(here), line(here + 1));
+        let ([c, _], [e, _]) = (line(next), line(next + 1));
+        for (i, px) in to[first..][..columns.len()].iter_mut().enumerate() {
+            let y = a[i] + (b[i] - a[i]) * k;
+            let east = a_on[i] + (b_on[i] - a_on[i]) * k;
+            let south = c[i] + (e[i] - c[i]) * l;
+            let slope = Vec3::new(y - east, d * 0.6, y - south).normalize();
             // (Level ground is in the middle.)
             let tone = (slope.dot(sun) * 1.35 - 0.6) * TONES as f32;
             let tone = (tone.max(0.0) as usize).min(TONES - 1);
             let high = ((y / STEP).max(0.0) as usize).min(11);
-            img.px[j * size + i] = paint[high * TONES + tone];
+            *px = paint[high * TONES + tone];
         }
     }
     let near = |lo: Vec3, hi: Vec3| {
@@ -1506,25 +1545,33 @@ pub fn above(
             img.disc(x, y, t[2] * per, hex(0x1f5c27), 0.45);
         }
     }
-    let tall = (s / 75.0).max(8.0);
-    // Lines every so many metres, with the numbers of `go`.
-    let step = [5.0, 10.0, 20.0, 25.0, 50.0]
-        .into_iter()
-        .find(|v| r * 2.0 / v <= 11.0)
-        .unwrap_or(50.0);
-    let lines = |mid: f32| {
-        let from = ((mid - r) / step).ceil() as i32;
-        let end = ((mid + r) / step).floor() as i32;
-        (from..=end).map(move |k| k as f32 * step)
-    };
-    for v in lines(mid.x) {
+    for v in lines(mid.x, r) {
         let x = to(v, 0.0)[0];
         img.line([x, 0.0], [x, s], 1.0, WHITE, 0.28);
     }
-    for v in lines(mid.z) {
+    for v in lines(mid.z, r) {
         let y = to(0.0, v)[1];
         img.line([0.0, y], [s, y], 1.0, WHITE, 0.28);
     }
+    img
+}
+
+/// The field from above, north up: `r` metres each way around `mid`.
+/// `me`: where one stands and looks.
+pub fn above(
+    field: &Field,
+    m: &Moment,
+    mid: Vec3,
+    r: f32,
+    size: usize,
+    me: Option<(Vec3, f32)>,
+    pins: &[Pin],
+) -> Image {
+    let s = size as f32;
+    let per = s / (r * 2.0);
+    let to = |x: f32, z: f32| [(x - mid.x + r) * per, (z - mid.z + r) * per];
+    let mut img = field.seen_from_above(mid, r, size).as_ref().clone();
+    let tall = (s / 75.0).max(8.0);
     if let Some(g) = &m.ring {
         let [x, y] = to(g.x, g.z);
         let rad = g.r * per;
@@ -1637,11 +1684,11 @@ pub fn above(
     }
     // The numbers, along two edges.
     let small = tall * 0.8;
-    for v in lines(mid.x) {
+    for v in lines(mid.x, r) {
         let x = to(v, 0.0)[0];
         img.plate(x, s - small, small, &(v as i32).to_string(), WHITE);
     }
-    for v in lines(mid.z) {
+    for v in lines(mid.z, r) {
         let y = to(0.0, v)[1];
         if y < s - small * 3.0 {
             img.plate(small * 1.6, y, small, &(-v as i32).to_string(), WHITE);
