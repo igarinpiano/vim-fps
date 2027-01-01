@@ -48,6 +48,20 @@ struct Level {
     ms: f64,
     /// The slowest tenth of the ticks.
     slow: f64,
+    /// The slowest one.
+    worst: f64,
+}
+
+/// What a match full of people takes, each with a picture of it of their own.
+#[derive(Serialize, Clone, Copy)]
+struct People {
+    people: u32,
+    bots: u32,
+    /// A tick (ms), all that is sent written down.
+    ms: f64,
+    worst: f64,
+    /// What goes out to all of them (Mbit/s).
+    mbits: f64,
 }
 
 #[derive(Serialize)]
@@ -57,6 +71,7 @@ struct Report {
     cores: usize,
     os: String,
     levels: Vec<Level>,
+    people: People,
     /// So many bots at 60 ticks a second, on average.
     bots: f64,
     /// ... and in the slowest moments, too.
@@ -80,6 +95,7 @@ fn sum_up(bots: u32, mut took: Vec<f64>) -> Level {
         bots,
         ms: mean(&took),
         slow: mean(&took[last..]),
+        worst: took.last().copied().unwrap_or(0.0),
     }
 }
 
@@ -202,6 +218,48 @@ fn levels(mut each: impl FnMut(&Level)) -> Vec<Level> {
     out
 }
 
+/// As many people as a host takes, and as many bots. (Nobody steers them:
+/// they are shot, and come back.)
+fn people() -> People {
+    const PEOPLE: u32 = 100;
+    let mut room = Room::bench(SEED);
+    room.cfg.max_players = PEOPLE as usize;
+    for _ in 0..PEOPLE {
+        let _ = room.join_as("bench", None, PROTOCOL, false, false);
+    }
+    room.crowd(PEOPLE);
+    let mut bytes = 0;
+    let mut tick = |room: &mut Room| {
+        let from = Instant::now();
+        room.tick(DT);
+        for (to, m) in room.drain() {
+            let long = serde_json::to_string(&m).map_or(0, |s| s.len());
+            bytes += match to {
+                Target::All => long * PEOPLE as usize,
+                Target::One(_) => long,
+                Target::Watchers => 0,
+            };
+        }
+        from.elapsed().as_secs_f64() * 1000.0
+    };
+    for _ in 0..WARM {
+        tick(&mut room);
+    }
+    let mut again = room.clone();
+    let took: Vec<f64> = (0..TICKS * 2).map(|_| tick(&mut room)).collect();
+    let took = took.into_iter().map(|t| t.min(tick(&mut again))).collect();
+    let l = sum_up(PEOPLE, took);
+    // (Counted twice, and while it warmed up.)
+    let secs = (WARM + TICKS * 4) as f64 * DT as f64;
+    People {
+        people: PEOPLE,
+        bots: PEOPLE,
+        ms: l.ms,
+        worst: l.worst,
+        mbits: bytes as f64 * 8.0 / 1e6 / secs,
+    }
+}
+
 /// Pictures drawn in a second, by as many hands as a host has.
 fn pictures(secs: f64) -> f64 {
     let mut room = Room::new(Config {
@@ -322,10 +380,11 @@ fn bar(l: &Level) -> String {
 fn row(l: &Level) -> String {
     let times = (1000.0 / l.ms.max(1e-3)).round();
     format!(
-        "{:>6} {:>7.1} {:>7.1} {:>7}  {}",
+        "{:>6} {:>7.1} {:>7.1} {:>7.1} {:>7}  {}",
         l.bots,
         l.ms,
         l.slow,
+        l.worst,
         times,
         bar(l)
     )
@@ -359,10 +418,11 @@ pub fn run(args: &BenchArgs) -> i32 {
     }
     say("");
     say(
-        "   bot    平均  遅い時   回/秒  1 回の計算にかかる時間  █ 平均  ░ 遅い時 (遅いほうの 1 割)",
+        "   bot    平均  遅い時    最大   回/秒  1 回の計算にかかる時間  █ 平均  ░ 遅い時 (遅いほうの 1 割)",
     );
     let levels = levels(|l| say(&row(l)));
     say("");
+    let people = people();
     say("AI に渡す画像を描いています…");
     let pictures = (0..3).map(|_| pictures(1.5)).fold(0.0, f64::max);
     let bots = carries(&levels, |l| l.ms);
@@ -374,6 +434,7 @@ pub fn run(args: &BenchArgs) -> i32 {
         os,
         score: score(bots, smooth, pictures),
         levels,
+        people,
         bots,
         smooth,
         pictures,
@@ -386,6 +447,10 @@ pub fn run(args: &BenchArgs) -> i32 {
     say(&format!(
         "滑らかなのは     {}  (遅い時でも 1 秒に 60 回)",
         count(r.smooth)
+    ));
+    say(&format!(
+        "人が {} 人いると  1 回 {:.1} ms、いちばん遅い 1 回 {:.1} ms、送る量 {:.0} Mbit/s  (bot も {} 体)",
+        people.people, people.ms, people.worst, people.mbits, people.bots
     ));
     say(&format!(
         "AI に渡す画像    1 秒に {:.1} 枚  (5 秒に 1 枚ずつなら、AI {})",
@@ -423,6 +488,7 @@ mod tests {
                 bots: n,
                 ms,
                 slow: ms * 1.5,
+                worst: ms * 2.0,
             });
             n = next(n);
         }
@@ -480,7 +546,12 @@ mod tests {
 
     #[test]
     fn the_graph_shows_where_it_ends() {
-        let l = |ms, slow| Level { bots: 10, ms, slow };
+        let l = |ms, slow| Level {
+            bots: 10,
+            ms,
+            slow,
+            worst: slow,
+        };
         let end = bar(&l(1.0, 2.0)).chars().position(|c| c == '│');
         assert_eq!(end, Some(30));
         // (Past the line it is covered.)

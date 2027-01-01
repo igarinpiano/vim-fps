@@ -717,7 +717,7 @@ function renderCaptions() {
   const n = mix().reduce((a, c) => a + c, 0);
   setText($('bots-cap'), n ? `bot ${n} 体` : 'bot');
   $('bots-none').hidden = !n;
-  setText($('bots-note'), n > 150 ? '150 体を超えると、ホストが追いつかず試合が遅くなります' : '');
+  setText($('bots-note'), n > 150 ? '遅いパソコンでは試合がゆっくりになることがあります (vimfps bench で測れます)' : '');
   $('g-look').classList.toggle('old', !S.state.shared);
 }
 
