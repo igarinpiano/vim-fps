@@ -1711,6 +1711,7 @@ mod tests {
             kind: BoxKind::Wall,
             aabb: Aabb::ground(-20.0, -10.0, 30.0, 0.5, 6.0),
         });
+        map.changed();
         Field::new(map)
     }
 

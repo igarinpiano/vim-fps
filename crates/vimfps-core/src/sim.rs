@@ -567,6 +567,85 @@ struct Ring {
     acc: f32,
 }
 
+/// Everybody alive, as the bots look at them: column by column (in the order
+/// of their ids), so that going through them all takes no time.
+#[derive(Default)]
+struct Crowd {
+    id: Vec<ClientId>,
+    /// Their chests.
+    x: Vec<f32>,
+    y: Vec<f32>,
+    z: Vec<f32>,
+    /// Whether their steps can be heard.
+    runs: Vec<bool>,
+    vel: Vec<Vec3>,
+    tank: Vec<Option<u32>>,
+}
+
+impl Crowd {
+    fn new<'a>(players: impl Iterator<Item = &'a Player>) -> Crowd {
+        let mut c = Crowd::default();
+        for p in players {
+            c.id.push(p.id);
+            c.x.push(0.0);
+            c.y.push(0.0);
+            c.z.push(0.0);
+            c.runs.push(false);
+            c.vel.push(Vec3::ZERO);
+            c.tank.push(None);
+            c.set(c.id.len() - 1, p);
+        }
+        c
+    }
+
+    fn set(&mut self, k: usize, p: &Player) {
+        let sneak = p.input.sneak;
+        let chest = p.pos + Vec3::new(0.0, if sneak { 0.8 } else { 1.2 }, 0.0);
+        (self.x[k], self.y[k], self.z[k]) = (chest.x, chest.y, chest.z);
+        self.runs[k] = !sneak && p.vel.length_xz() > 3.0;
+        self.vel[k] = p.vel;
+        self.tank[k] = p.tank;
+    }
+
+    fn update(&mut self, p: &Player) {
+        if let Ok(k) = self.id.binary_search(&p.id) {
+            self.set(k, p);
+        }
+    }
+
+    fn chest(&self, k: usize) -> Vec3 {
+        Vec3::new(self.x[k], self.y[k], self.z[k])
+    }
+
+    /// Everybody within `reach` of `eye`: who, and how far away.
+    fn around(&self, eye: Vec3, reach: f32, mut see: impl FnMut(usize, f32)) {
+        // (Sixteen at a time: the compiler turns that into a few steps.)
+        const MANY: usize = 16;
+        let parts = self.x.chunks(MANY).zip(self.y.chunks(MANY));
+        for (c, ((x, y), z)) in parts.zip(self.z.chunks(MANY)).enumerate() {
+            let mut far = [0.0f32; MANY];
+            for (((f, x), y), z) in far.iter_mut().zip(x).zip(y).zip(z) {
+                *f = (Vec3::new(*x, *y, *z) - eye).length();
+            }
+            for (k, d) in far.iter().enumerate().take(x.len()) {
+                if *d <= reach {
+                    see(c * MANY + k, *d);
+                }
+            }
+        }
+    }
+}
+
+/// What a bot sees and hears.
+#[derive(Default)]
+struct Noticed {
+    /// Who, where (the chest) and how far away.
+    seen: Option<(ClientId, Vec3, f32)>,
+    seen_vel: Vec3,
+    seen_in_tank: bool,
+    steps: Option<(Vec3, f32)>,
+}
+
 /// What a bullet or shell met.
 #[derive(Debug, Clone, Copy)]
 enum Struck {
@@ -1863,29 +1942,8 @@ impl Room {
                 points = self.map.spawns.clone();
             }
         }
-        let mut best = points[0];
-        let mut best_score = f32::MIN;
-        for s in &points {
-            let d = others
-                .iter()
-                .map(|o| o.distance(*s))
-                .fold(1000.0f32, f32::min);
-            let chest = *s + Vec3::new(0.0, 1.2, 0.0);
-            let seen = !self.cfg.range
-                && others.iter().any(|o| {
-                    o.distance(*s) < SPAWN_SIGHT
-                        && self.map.line_of_sight(*o + Vec3::new(0.0, 1.6, 0.0), chest)
-                });
-            // Right next to someone: only when there is nowhere else.
-            let crowded = !self.cfg.range && d < SPAWN_GAP;
-            let score = d + self.rng.range(0.0, jitter)
-                - if seen { 1000.0 } else { 0.0 }
-                - if crowded { 2000.0 } else { 0.0 };
-            if score > best_score {
-                best_score = score;
-                best = *s;
-            }
-        }
+        let luck: Vec<f32> = points.iter().map(|_| self.rng.range(0.0, jitter)).collect();
+        let mut best = self.best_spawn(&points, &luck, &others);
         let mut yaw = best.x.atan2(best.z);
         if self.cfg.range {
             // The bench faces down the range (-Z); dummies face the bench.
@@ -1924,6 +1982,47 @@ impl Room {
                 self.send(Target::One(id), ServerMsg::Respawn { pos: best, yaw });
             }
         }
+    }
+
+    /// The spot to come back at: far from the `others`, with `luck` metres
+    /// more for each, and in nobody's sight if there is such a one.
+    fn best_spawn(&self, points: &[Vec3], luck: &[f32], others: &[Vec3]) -> Vec3 {
+        // What each is worth if nobody sees it: being seen only takes away.
+        let mut worth: Vec<(f32, usize, f32, f32)> = points
+            .iter()
+            .zip(luck)
+            .enumerate()
+            .map(|(i, (s, luck))| {
+                let d = others
+                    .iter()
+                    .map(|o| o.distance(*s))
+                    .fold(1000.0f32, f32::min);
+                // Right next to someone: only when there is nowhere else.
+                let crowded = !self.cfg.range && d < SPAWN_GAP;
+                let (d, less) = (d + luck, if crowded { 2000.0 } else { 0.0 });
+                (d - less, i, d, less)
+            })
+            .collect();
+        worth.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut best = (f32::MIN, usize::MAX);
+        for (most, i, d, less) in worth {
+            // None of the rest can be better. (Who looks where is what takes
+            // the time.)
+            if most < best.0 {
+                break;
+            }
+            let chest = points[i] + Vec3::new(0.0, 1.2, 0.0);
+            let seen = !self.cfg.range
+                && others.iter().any(|o| {
+                    o.distance(points[i]) < SPAWN_SIGHT
+                        && self.map.line_of_sight(*o + Vec3::new(0.0, 1.6, 0.0), chest)
+                });
+            let score = d - if seen { 1000.0 } else { 0.0 } - less;
+            if score > best.0 || (score == best.0 && i < best.1) {
+                best = (score, i);
+            }
+        }
+        points[best.1]
     }
 
     pub fn handle(&mut self, id: ClientId, msg: ClientMsg) {
@@ -3634,12 +3733,51 @@ impl Room {
             .filter(|p| p.bot.is_some() && p.alive)
             .map(|p| p.id)
             .collect();
+        let mut crowd = Crowd::new(self.players.values().filter(|p| p.alive));
         for id in ids {
-            self.think_bot(id, dt);
+            self.think_bot(id, dt, &crowd);
+            // (Whoever thinks after it sees it as it is now.)
+            crowd.update(&self.players[&id]);
         }
     }
 
-    fn think_bot(&mut self, id: ClientId, dt: f32) {
+    /// What a bot sees and hears: the nearest visible enemy within its sight,
+    /// and the nearest running one close by, heard even without a line of
+    /// sight.
+    fn notice(&self, me: &Player, eye: Vec3, sight: f32, crowd: &Crowd) -> Noticed {
+        let mut out = Noticed::default();
+        let mut near: Vec<(f32, usize)> = Vec::new();
+        let mut closest = f32::MAX;
+        crowd.around(eye, sight.max(BOT_FOOTSTEPS), |k, d| {
+            if crowd.id[k] == me.id {
+                return;
+            }
+            if d < BOT_FOOTSTEPS && crowd.runs[k] && d < closest {
+                closest = d;
+                out.steps = Some((crowd.chest(k), d));
+            }
+            if d <= sight {
+                near.push((d, k));
+            }
+        });
+        // The nearest first (of two as near, the later one): the first one in
+        // sight is the one.
+        near.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
+        for (d, k) in near {
+            let chest = crowd.chest(k);
+            if self.map.line_of_sight(eye, chest)
+                && !self.tank_between(eye, chest, [me.tank, crowd.tank[k]])
+            {
+                out.seen = Some((crowd.id[k], chest, d));
+                out.seen_vel = crowd.vel[k];
+                out.seen_in_tank = crowd.tank[k].is_some();
+                break;
+            }
+        }
+        out
+    }
+
+    fn think_bot(&mut self, id: ClientId, dt: f32, crowd: &Crowd) {
         let me = &self.players[&id];
         if let Some((home, strafe)) = me.bot.as_ref().unwrap().dummy {
             // Practice dummy: face the bench; strafing ones walk ±strafe m.
@@ -3721,36 +3859,12 @@ impl Room {
         } else {
             Vec::new()
         };
-        // Nearest visible enemy within its sight; the nearest running one
-        // close by is heard even without a line of sight.
-        let mut seen: Option<(ClientId, Vec3, f32)> = None;
-        let mut seen_vel = Vec3::ZERO;
-        let mut seen_in_tank = false;
-        let mut steps: Option<(Vec3, f32)> = None;
-        for o in self.players.values() {
-            if o.id == id || !o.alive {
-                continue;
-            }
-            let chest = o.pos + Vec3::new(0.0, if o.input.sneak { 0.8 } else { 1.2 }, 0.0);
-            let d = chest.distance(eye);
-            if d < BOT_FOOTSTEPS
-                && !o.input.sneak
-                && o.vel.length_xz() > 3.0
-                && steps.is_none_or(|s| s.1 > d)
-            {
-                steps = Some((chest, d));
-            }
-            if d > skill.sight || seen.is_some_and(|s| s.2 < d) {
-                continue;
-            }
-            if self.map.line_of_sight(eye, chest)
-                && !self.tank_between(eye, chest, [me.tank, o.tank])
-            {
-                seen = Some((o.id, chest, d));
-                seen_vel = o.vel;
-                seen_in_tank = o.tank.is_some();
-            }
-        }
+        let Noticed {
+            seen,
+            seen_vel,
+            seen_in_tank,
+            steps,
+        } = self.notice(me, eye, skill.sight, crowd);
         // Hurt with no medkit on it: a medkit lying nearby is worth a detour.
         let medkit = if me.hp < BOT_SEEK_MEDKIT && me.inv.medkits == 0 {
             self.pickups
@@ -4465,7 +4579,7 @@ mod tests {
             targets: Vec::new(),
             labels: Vec::new(),
             tanks: Vec::new(),
-            top: Default::default(),
+            index: Default::default(),
         };
         let mut r = Room::with_map(Config::default(), map);
         let a = r.join("a", None, PROTOCOL, false).unwrap();
@@ -5230,7 +5344,7 @@ mod tests {
             targets: Vec::new(),
             labels: Vec::new(),
             tanks: Vec::new(),
-            top: Default::default(),
+            index: Default::default(),
         };
         Room::with_map(Config::default(), map)
     }
@@ -5269,6 +5383,84 @@ mod tests {
         let b = r.join("bob", None, PROTOCOL, false).unwrap();
         r.spawn(b);
         assert_eq!(r.player_pos(b), Some(open));
+    }
+
+    /// What the bots look at and where people come back, against the plain way
+    /// of finding it: everybody, one after the other.
+    #[test]
+    fn looking_only_where_it_counts_changes_nothing() {
+        let mut r = Room::new(Config {
+            seed: 5,
+            bots: 300,
+            bot_skill: 4,
+            frag_limit: u32::MAX,
+            ..Default::default()
+        });
+        let (mut saw, mut heard, mut places) = (0, 0, 0);
+        for t in 0..900 {
+            r.tick(1.0 / 60.0);
+            r.drain();
+            if t % 20 != 0 {
+                continue;
+            }
+            let crowd = Crowd::new(r.players.values().filter(|p| p.alive));
+            for me in r.players.values().filter(|p| p.alive) {
+                let eye = me.pos + Vec3::new(0.0, 1.6, 0.0);
+                let sight = bot_skill(4).sight;
+                let mut seen: Option<(ClientId, Vec3, f32)> = None;
+                let mut steps: Option<(Vec3, f32)> = None;
+                for o in r.players.values().filter(|o| o.id != me.id && o.alive) {
+                    let sneak = o.input.sneak;
+                    let chest = o.pos + Vec3::new(0.0, if sneak { 0.8 } else { 1.2 }, 0.0);
+                    let d = chest.distance(eye);
+                    if d < BOT_FOOTSTEPS
+                        && !sneak
+                        && o.vel.length_xz() > 3.0
+                        && steps.is_none_or(|s| s.1 > d)
+                    {
+                        steps = Some((chest, d));
+                    }
+                    if d <= sight
+                        && seen.is_none_or(|s| s.2 >= d)
+                        && r.map.line_of_sight(eye, chest)
+                        && !r.tank_between(eye, chest, [me.tank, o.tank])
+                    {
+                        seen = Some((o.id, chest, d));
+                    }
+                }
+                let n = r.notice(me, eye, sight, &crowd);
+                assert_eq!((n.seen, n.steps), (seen, steps));
+                saw += seen.is_some() as u32;
+                heard += steps.is_some() as u32;
+            }
+            // Where to come back, with few and with many around.
+            let all: Vec<Vec3> = crowd.id.iter().map(|id| r.players[id].pos).collect();
+            let points = r.map.spawns.clone();
+            let luck: Vec<f32> = points.iter().map(|_| r.rng.range(0.0, 20.0)).collect();
+            for others in [&all[..all.len() / 10], &all[..]] {
+                let mut best = (f32::MIN, points[0]);
+                for (s, luck) in points.iter().zip(&luck) {
+                    let d = others.iter().map(|o| o.distance(*s));
+                    let d = d.fold(1000.0f32, f32::min);
+                    let seen = others.iter().any(|o| {
+                        let (eye, chest) = (Vec3::new(0.0, 1.6, 0.0), Vec3::new(0.0, 1.2, 0.0));
+                        o.distance(*s) < SPAWN_SIGHT && r.map.line_of_sight(*o + eye, *s + chest)
+                    });
+                    let score = d + luck
+                        - if seen { 1000.0 } else { 0.0 }
+                        - if d < SPAWN_GAP { 2000.0 } else { 0.0 };
+                    if score > best.0 {
+                        best = (score, *s);
+                    }
+                }
+                assert_eq!(r.best_spawn(&points, &luck, others), best.1);
+                places += 1;
+            }
+        }
+        assert!(
+            saw > 2000 && heard > 20 && places > 80,
+            "{saw} {heard} {places}"
+        );
     }
 
     #[test]
@@ -5356,7 +5548,7 @@ mod tests {
             targets: Vec::new(),
             labels: Vec::new(),
             tanks: Vec::new(),
-            top: Default::default(),
+            index: Default::default(),
         };
         Room::with_map(
             Config {
@@ -5502,7 +5694,7 @@ mod tests {
             targets: Vec::new(),
             labels: Vec::new(),
             tanks: vec![Vec3::new(20.0, 0.0, 0.0)],
-            top: Default::default(),
+            index: Default::default(),
         };
         let cfg = Config {
             ring: false,
@@ -5837,7 +6029,7 @@ mod tests {
             targets: Vec::new(),
             labels: Vec::new(),
             tanks: Vec::new(),
-            top: Default::default(),
+            index: Default::default(),
         };
         let mut r = Room::with_map(
             Config {
@@ -5917,7 +6109,7 @@ mod tests {
             targets: Vec::new(),
             labels: Vec::new(),
             tanks: vec![Vec3::new(20.0, 0.0, 0.0), Vec3::new(50.0, 0.0, 30.0)],
-            top: Default::default(),
+            index: Default::default(),
         };
         let mut r = Room::with_map(
             Config {
@@ -5988,7 +6180,7 @@ mod tests {
             targets: Vec::new(),
             labels: Vec::new(),
             tanks: vec![Vec3::new(20.0, 0.0, 0.0)],
-            top: Default::default(),
+            index: Default::default(),
         };
         let mut r = Room::with_map(
             Config {

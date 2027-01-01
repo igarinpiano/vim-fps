@@ -277,7 +277,6 @@ mod tests {
     fn room_map() -> Map {
         let mut m = Map::generate(1);
         m.heights.iter_mut().for_each(|h| *h = 0.0);
-        let _ = m.top.take();
         m.solids.clear();
         let mut wall = |x0: f32, z0: f32, x1: f32, z1: f32| {
             m.solids.push(Solid {
@@ -291,6 +290,7 @@ mod tests {
         wall(-5.0, -5.0, -4.6, 5.0); // west
         wall(4.6, -5.0, 5.0, -1.1); // east, either side of the door
         wall(4.6, 1.1, 5.0, 5.0);
+        m.changed();
         m
     }
 
@@ -341,6 +341,7 @@ mod tests {
             kind: BoxKind::Wall,
             aabb: Aabb::new(Vec3::new(4.6, -1.0, -1.2), Vec3::new(5.0, 3.4, 1.2)),
         });
+        m.changed();
         let g = NavGrid::build(&m);
         assert!(
             g.path(Vec3::new(0.0, 0.0, 0.0), Vec3::new(30.0, 0.0, 0.0), BUDGET)

@@ -1,9 +1,12 @@
 //! Outdoor map, generated from a seed: rolling terrain (a height grid,
 //! bilinearly interpolated) with axis-aligned boxes standing on it.
 
+use crate::index::Index;
 use crate::math::{Aabb, Vec3};
 use crate::rng::Rng;
 use serde::{Deserialize, Serialize};
+use std::ops::ControlFlow;
+use std::sync::OnceLock;
 
 /// Half of the playable field's side (the field is 2*HALF square).
 pub const HALF: f32 = 200.0;
@@ -88,9 +91,10 @@ pub struct Map {
     /// Where tanks are parked (and come back after being destroyed).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tanks: Vec<Vec3>,
-    /// The highest terrain sample, worked out once (rays above it miss).
+    /// What is where, worked out when it is first asked for. Whoever changes
+    /// the solids or the heights after that says so (`changed`).
     #[serde(skip)]
-    pub top: std::sync::OnceLock<f32>,
+    pub index: OnceLock<Index>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -125,7 +129,7 @@ impl Map {
             targets: Vec::new(),
             labels: Vec::new(),
             tanks: Vec::new(),
-            top: Default::default(),
+            index: Default::default(),
         };
 
         // Fence around the field (the terrain is flat near the edge).
@@ -391,7 +395,7 @@ impl Map {
             targets: Vec::new(),
             labels: Vec::new(),
             tanks: Vec::new(),
-            top: Default::default(),
+            index: Default::default(),
         };
         let h = half;
         for b in [
@@ -508,10 +512,17 @@ impl Map {
         a + (b - a) * fz
     }
 
-    fn max_height(&self) -> f32 {
-        *self
-            .top
-            .get_or_init(|| self.heights.iter().copied().fold(0.0, f32::max))
+    fn index(&self) -> &Index {
+        let index = self
+            .index
+            .get_or_init(|| Index::new(&self.solids, self.half, &self.heights, self.grid));
+        assert_eq!(index.of, self.solids.len(), "the map has changed");
+        index
+    }
+
+    /// The solids or the heights are not what they were.
+    pub fn changed(&mut self) {
+        self.index.take();
     }
 
     /// Sets the grid inside a rectangle to its mean height and blends a ring
@@ -591,10 +602,8 @@ impl Map {
         }
         let feet = self.height(p.x, p.z);
         let probe = Aabb::ground(p.x, p.z, 2.0 * r, 2.0 * r, 1.8);
-        self.solids.iter().any(|s| {
-            s.aabb.min.y < feet + 1.7
-                && s.aabb.max.y > feet + STEP
-                && s.aabb.overlaps_xz(&probe, 0.0)
+        self.index().boxes.any(&probe, |b| {
+            b.min.y < feet + 1.7 && b.max.y > feet + STEP && b.overlaps_xz(&probe, 0.0)
         })
     }
 
@@ -620,23 +629,32 @@ impl Map {
 
     /// Nearest solid or terrain hit by a ray, as a distance.
     pub fn raycast(&self, origin: Vec3, dir: Vec3, max: f32) -> Option<f32> {
+        let solid = self.ray_solids(origin, dir, max, f32::MIN);
+        self.ray_terrain(origin, dir, solid.unwrap_or(max))
+            .or(solid)
+    }
+
+    /// The nearest solid hit by a ray. (One nearer than `enough` ends the
+    /// search: there may be nearer ones still.)
+    fn ray_solids(&self, origin: Vec3, dir: Vec3, max: f32, enough: f32) -> Option<f32> {
         let mut best: Option<f32> = None;
-        for s in &self.solids {
-            if let Some(t) = s.aabb.ray(origin, dir, max)
+        self.index().boxes.along(origin, dir, max, |from, b| {
+            if best.is_some_and(|t| t < enough || t + 0.1 < from) {
+                return ControlFlow::Break(());
+            }
+            if let Some(t) = b.ray(origin, dir, max)
                 && best.is_none_or(|b| t < b)
             {
                 best = Some(t);
             }
-        }
-        if let Some(t) = self.ray_terrain(origin, dir, best.unwrap_or(max)) {
-            best = Some(t);
-        }
+            ControlFlow::Continue(())
+        });
         best
     }
 
     /// Where a ray first goes below the terrain (marching, then bisection).
     pub fn ray_terrain(&self, origin: Vec3, dir: Vec3, max: f32) -> Option<f32> {
-        let top = self.max_height();
+        let index = self.index();
         let below = |t: f32| {
             let p = origin + dir * t;
             p.y < self.height(p.x, p.z)
@@ -647,9 +665,15 @@ impl Map {
         let step = 0.5;
         let mut t = 0.0;
         while t < max {
+            // Steps that are above the ground for certain are left out.
+            let free = ((index.above(origin + dir * t, dir) - 0.01) / step).floor();
+            if free >= 1.0 {
+                t += free * step;
+                continue;
+            }
             let next = (t + step).min(max);
             let p = origin + dir * next;
-            if p.y > top && dir.y >= 0.0 {
+            if p.y > index.top && dir.y >= 0.0 {
                 return None;
             }
             if below(next) {
@@ -676,8 +700,14 @@ impl Map {
         if len < 1e-4 {
             return true;
         }
-        self.raycast(a, d * (1.0 / len), len)
-            .is_none_or(|t| t >= len - 0.05)
+        let (dir, far) = (d * (1.0 / len), len - 0.05);
+        let solid = self.ray_solids(a, dir, len, far);
+        if solid.is_some_and(|t| t < far) {
+            return false;
+        }
+        self.ray_terrain(a, dir, solid.unwrap_or(len))
+            .or(solid)
+            .is_none_or(|t| t >= far)
     }
 }
 
@@ -931,6 +961,91 @@ mod tests {
             m.spawns[0] + Vec3::new(0.0, 1.6, 0.0),
             far.pos + Vec3::new(0.0, 1.6, 0.0)
         ));
+    }
+
+    /// Everything asked of the index, against going through all the solids and
+    /// along the ground step by step: the same to the last bit.
+    #[test]
+    fn the_index_changes_no_answer() {
+        fn solids(m: &Map, o: Vec3, d: Vec3, max: f32) -> Option<f32> {
+            let hits = m.solids.iter().filter_map(|s| s.aabb.ray(o, d, max));
+            hits.min_by(f32::total_cmp)
+        }
+        fn ground(m: &Map, o: Vec3, d: Vec3, max: f32) -> Option<f32> {
+            let below = |t: f32| {
+                let p = o + d * t;
+                p.y < m.height(p.x, p.z)
+            };
+            if below(0.0) {
+                return Some(0.0);
+            }
+            let mut t = 0.0;
+            while t < max {
+                let next = (t + 0.5f32).min(max);
+                if below(next) {
+                    let (mut lo, mut hi) = (t, next);
+                    for _ in 0..8 {
+                        let mid = (lo + hi) / 2.0;
+                        if below(mid) {
+                            hi = mid;
+                        } else {
+                            lo = mid;
+                        }
+                    }
+                    return Some(hi);
+                }
+                t = next;
+            }
+            None
+        }
+        let mut maps: Vec<Map> = (0..4).map(Map::generate).collect();
+        maps.push(Map::firing_range());
+        let (mut hits, mut clear, mut stuck) = (0, 0, 0);
+        for (k, m) in maps.iter().enumerate() {
+            let mut rng = Rng::new(k as u64);
+            // (Some of them beyond the edge, and some along an axis.)
+            let edge = m.half + 15.0;
+            let mut spot = |high: f32| {
+                let (x, z) = (rng.range(-edge, edge), rng.range(-edge, edge));
+                Vec3::new(x, m.height(x, z) + rng.range(0.0, high), z)
+            };
+            for i in 0..4000 {
+                let (a, mut b) = (spot(3.0), spot(3.0));
+                match i % 8 {
+                    0 => b.x = a.x,
+                    1 => b.z = a.z,
+                    2 => b = a + Vec3::new(0.0, b.y - a.y, 0.0),
+                    3 => b = a + (b - a) * 0.02,
+                    _ => {}
+                }
+                let (d, max) = ((b - a).normalize(), (b - a).length());
+                let solid = solids(m, a, d, max);
+                let all = ground(m, a, d, solid.unwrap_or(max)).or(solid);
+                assert_eq!(m.raycast(a, d, max), all, "{a:?} -> {b:?}");
+                let sees = max < 1e-4 || all.is_none_or(|t| t >= max - 0.05);
+                assert_eq!(m.line_of_sight(a, b), sees, "{a:?} -> {b:?}");
+                hits += all.is_some() as u32;
+                clear += sees as u32;
+                for r in [PLAYER_RADIUS, 0.7, 4.0] {
+                    let feet = m.height(a.x, a.z);
+                    let probe = Aabb::ground(a.x, a.z, 2.0 * r, 2.0 * r, 1.8);
+                    let in_way = a.x.abs() > m.half - r
+                        || a.z.abs() > m.half - r
+                        || m.solids.iter().any(|s| {
+                            s.aabb.min.y < feet + 1.7
+                                && s.aabb.max.y > feet + STEP
+                                && s.aabb.overlaps_xz(&probe, 0.0)
+                        });
+                    assert_eq!(m.blocked(a, r), in_way, "{a:?}, {r}");
+                    stuck += in_way as u32;
+                }
+            }
+        }
+        // (And it was not all sky or all walls.)
+        assert!(
+            hits > 5000 && clear > 2000 && stuck > 1000,
+            "{hits} {clear} {stuck}"
+        );
     }
 
     #[test]

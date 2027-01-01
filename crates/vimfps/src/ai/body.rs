@@ -436,8 +436,8 @@ mod tests {
     fn a_grenade_lands_near_what_it_is_thrown_at() {
         let mut m = Map::generate(1);
         m.heights.iter_mut().for_each(|h| *h = 0.0);
-        let _ = m.top.take();
         m.solids.clear();
+        m.changed();
         let f = Field::new(m);
         let eye = Vec3::new(0.0, 1.6, 0.0);
         for d in [10.0f32, 15.0, 20.0, 26.0] {
