@@ -156,7 +156,12 @@ const PICKUP_STYLE = {
 /// The cardboard guns seen in the world (other players' hands, the ground):
 /// how much smaller than the one in your hands, and from how far away they
 /// are a plain box.
-const WORLD_GUN = { hands: 0.6, ground: 0.85, far: 60, item: 1.9 };
+const WORLD_GUN = { hands: 0.6, ground: 0.85, item: 1.9 };
+
+/// So many guns in a picture are all drawn as they are, however far off. Of
+/// more than that those who look as small as from `small` m (with a field of
+/// view of 90 degrees: through a scope they are nearer) are drawn coarsely.
+const FINE = { guns: 150, small: 60 };
 
 /// Marks what several objects use, so that none of them takes it along
 /// (see free). Returns it.
@@ -229,6 +234,54 @@ function mergeByMaterial(root) {
     out.add(new THREE.Mesh(geo, b.mat));
   }
   return out;
+}
+
+/// The same gun for where it is a few points large: its outline and its
+/// colours, without what nobody could make out. (Corners near each other
+/// become one, and what has no size then is left out.)
+function coarse(merged, long) {
+  const cell = long / 28;
+  const spots = new Map();
+  const faces = new Map();
+  for (const { geometry, material } of merged.children) {
+    if (material.transparent) continue;
+    const { position, color } = geometry.attributes;
+    for (let i = 0; i < position.count; i += 3) {
+      const corners = [0, 1, 2].map((k) => new THREE.Vector3().fromBufferAttribute(position, i + k));
+      const at = corners.map((corner) => {
+        const p = corner.toArray();
+        const key = p.map((v) => Math.round(v / cell)).join();
+        const s = spots.get(key) || { key, sum: [0, 0, 0], n: 0 };
+        spots.set(key, s);
+        p.forEach((v, c) => (s.sum[c] += v));
+        s.n++;
+        return s;
+      });
+      if (at[0] === at[1] || at[1] === at[2] || at[0] === at[2]) continue;
+      const first = at.indexOf(at.reduce((a, b) => (a.key < b.key ? a : b)));
+      const turned = [0, 1, 2].map((k) => at[(first + k) % 3]);
+      const tint = color ? [color.getX(i), color.getY(i), color.getZ(i)] : material.color.toArray();
+      // (What lies on top of each other is the mean of it, by size.)
+      const key = turned.map((s) => s.key).join(' ');
+      const f = faces.get(key) || { at: turned, tint: [0, 0, 0], size: 0 };
+      faces.set(key, f);
+      const size = new THREE.Triangle(...corners).getArea();
+      tint.forEach((v, c) => (f.tint[c] += v * size));
+      f.size += size;
+    }
+  }
+  const [pos, col] = [[], []];
+  for (const { at, tint, size } of faces.values()) {
+    for (const s of at) {
+      pos.push(...s.sum.map((v) => v / s.n));
+      col.push(...tint.map((v) => v / size));
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+  geo.computeVertexNormals();
+  return new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide }));
 }
 
 function playerColor(id) {
@@ -500,6 +553,138 @@ const FACE_AXES = [
   [0, 0, -1],
 ];
 
+/// All the bullets in the air, drawn at once: hundreds of them are no more
+/// work for the graphics card than one.
+class Streaks {
+  constructor(scene) {
+    this.scene = scene;
+    this.lines = null;
+    this.room = 0;
+  }
+
+  /// Each from where it was 15 ms ago to where it is now.
+  show(bullets, color) {
+    if (bullets.length > this.room || !this.lines) {
+      if (!bullets.length) return;
+      if (this.lines) {
+        this.scene.remove(this.lines);
+        free(this.lines);
+      }
+      this.room = Math.max(64, bullets.length * 2);
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(this.room * 6), 3).setUsage(THREE.DynamicDrawUsage));
+      this.lines = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({ transparent: true, opacity: 0.9 }));
+      this.lines.frustumCulled = false;
+      this.scene.add(this.lines);
+    }
+    const { geometry, material } = this.lines;
+    const at = geometry.attributes.position;
+    let i = 0;
+    for (const { from, vel, g, t, life } of bullets) {
+      for (const then of [Math.max(0, t - 0.015), t]) {
+        const s = Math.min(then, life);
+        at.setXYZ(i++, from.x + vel.x * s, from.y + vel.y * s - 0.5 * g * s * s, from.z + vel.z * s);
+      }
+    }
+    at.clearUpdateRanges();
+    at.addUpdateRange(0, i * 3);
+    at.needsUpdate = true;
+    geometry.setDrawRange(0, i);
+    material.color.setHex(color);
+    this.lines.visible = i > 0;
+  }
+}
+
+/// What there are many of, the players' bodies and heads and all the guns,
+/// each kind drawn at once: a thousand of them are a few calls to the graphics
+/// card, not thousands.
+class Crowd {
+  constructor(scene) {
+    this.scene = scene;
+    this.kinds = new Map();
+  }
+
+  /// A kind of thing. parts: the meshes it is made of ({ geometry, material }).
+  /// tinted: each in a colour of its own.
+  kind(name, parts, tinted = false) {
+    const had = this.kinds.get(name);
+    if (had) {
+      for (const mesh of had.meshes) {
+        this.scene.remove(mesh);
+        free(mesh);
+      }
+    }
+    const k = { parts, tinted, n: 0, room: 0, meshes: [], at: null, tint: null };
+    this.kinds.set(name, k);
+    this.grow(k);
+  }
+
+  grow(k) {
+    k.room = Math.max(32, k.room * 2);
+    const roomy = (old, size) => {
+      const a = new THREE.InstancedBufferAttribute(new Float32Array(k.room * size), size).setUsage(THREE.DynamicDrawUsage);
+      if (old) a.array.set(old.array);
+      return a;
+    };
+    k.at = roomy(k.at, 16);
+    if (k.tinted) k.tint = roomy(k.tint, 3);
+    for (const old of k.meshes) {
+      this.scene.remove(old);
+      old.dispose();
+    }
+    k.meshes = k.parts.map(({ geometry, material }) => {
+      const mesh = new THREE.InstancedMesh(geometry, material, 0);
+      mesh.instanceMatrix = k.at;
+      mesh.instanceColor = k.tint;
+      // (Who is in the picture is looked at one by one: see Renderer.muster.)
+      mesh.frustumCulled = false;
+      this.scene.add(mesh);
+      return mesh;
+    });
+  }
+
+  clear() {
+    for (const k of this.kinds.values()) k.n = 0;
+  }
+
+  /// One more, at x, y, z, turned by an angle (its cosine and sine), this tall
+  /// and this long.
+  put(name, x, y, z, c, s, scale, tall, long, color = null) {
+    const k = this.kinds.get(name);
+    if (k.n === k.room) this.grow(k);
+    const sx = scale;
+    const sy = scale * tall;
+    const sz = scale * long;
+    k.at.array.set([c * sx, 0, -s * sx, 0, 0, sy, 0, 0, s * sz, 0, c * sz, 0, x, y, z, 1], k.n * 16);
+    if (color) color.toArray(k.tint.array, k.n * 3);
+    k.n += 1;
+  }
+
+  /// One more, by where it is in the world (a matrix).
+  lay(name, { elements }) {
+    const k = this.kinds.get(name);
+    if (k.n === k.room) this.grow(k);
+    k.at.array.set(elements, k.n * 16);
+    k.n += 1;
+  }
+
+  /// That was all of them.
+  done() {
+    for (const k of this.kinds.values()) {
+      for (const mesh of k.meshes) {
+        mesh.count = k.n;
+        mesh.visible = k.n > 0;
+      }
+      for (const a of [k.at, k.tint]) {
+        if (!a || !k.n) continue;
+        a.clearUpdateRanges();
+        a.addUpdateRange(0, k.n * a.itemSize);
+        a.needsUpdate = true;
+      }
+    }
+  }
+}
+
 export class Renderer {
   /// `fixed`: { w, h } to draw at, whatever the canvas is shown at.
   constructor(canvas, settings, fixed = null) {
@@ -523,6 +708,7 @@ export class Renderer {
     this.scene.add(this.mapGroup);
     this.players = new Map();
     this.pickups = new Map();
+    this.words = new Map();
     // ... and the list they were made from (setPickups).
     this.lying = [];
     this.grenades = new Map();
@@ -558,13 +744,16 @@ export class Renderer {
     }
     this.ring.visible = false;
     this.scene.add(this.ring);
+    this.streaks = new Streaks(this.scene);
     // The see-through things whose place among it changes. (Looked at for
     // every view that is drawn, the small one and each side of a wide one.)
     this.seeThrough = new Set();
     const eye = new THREE.Vector3();
     const at = new THREE.Vector3();
+    this.crowd = new Crowd(this.scene);
     this.scene.onBeforeRender = (r, scene, camera) => {
       eye.setFromMatrixPosition(camera.matrixWorld);
+      this.muster(camera, eye);
       for (const o of this.seeThrough) o.renderOrder = drawnWhen(this.circle, eye, at.setFromMatrixPosition(o.matrixWorld));
     };
     this.buildViewmodel();
@@ -637,10 +826,15 @@ export class Renderer {
     for (const slot of [...Object.keys(this.mats), 'sky']) this.applyTexture(slot);
     if (this.post) this.post.dispose();
     this.post = look.post ? new Post(this.renderer, look.post) : null;
-    for (const [id, p] of this.players) this.dress(id, p);
+    this.dressAll();
     // What has words on it is made again (name plates see to it themselves).
     for (const p of this.pickups.values()) this.drop(p);
     this.pickups.clear();
+    for (const { material } of this.words.values()) {
+      material.map.dispose();
+      material.dispose();
+    }
+    this.words.clear();
     this.setPickups(this.lying);
     if (this.map) this.buildField(this.map);
     this.stale = true;
@@ -682,8 +876,9 @@ export class Renderer {
 
   /// Bullets on their way, smoke, numbers: gone.
   clearEffects() {
-    for (const e of this.effects) this.drop(e.obj);
+    for (const e of this.effects) if (e.obj) this.drop(e.obj);
     this.effects = [];
+    this.streaks.show([], this.look.tracer);
     this.flashTime = 0;
     if (this.flash) this.flash.visible = false;
   }
@@ -1123,22 +1318,14 @@ export class Renderer {
     return this.gunInfo[kind];
   }
 
-  /// A copy of the cardboard gun of `kind` to put in the world, `scale`
-  /// times the size of the one in your hands: merged into a few meshes,
-  /// and a plain box (kraft) when farther than WORLD_GUN.far.
-  worldGun(kind, scale) {
-    const info = this.worldGunInfo(kind);
-    if (!info.far) {
-      const b = info.box;
-      const geo = new THREE.BoxGeometry(0.07, 0.08, b.max.z - b.min.z);
-      geo.translate(0, -0.01, (b.max.z + b.min.z) / 2);
-      info.far = new THREE.Mesh(shared(geo), shared(new THREE.MeshLambertMaterial({ color: 0xc4a77b })));
-    }
-    const lod = new THREE.LOD();
-    lod.addLevel(info.merged.clone(), 0);
-    lod.addLevel(info.far.clone(), WORLD_GUN.far);
-    lod.scale.setScalar(scale);
-    return lod;
+  /// The cardboard guns of a kind in the world, as part of the crowd: as they
+  /// are (`kind`), and for where there are very many of them and they look
+  /// small (`kind` with a ~).
+  armWith(kind) {
+    if (this.crowd.kinds.has(kind)) return;
+    const { merged, box } = this.worldGunInfo(kind);
+    this.crowd.kind(kind, merged.children);
+    this.crowd.kind(`${kind}~`, [coarse(merged, box.max.z - box.min.z)]);
   }
 
   /// A medkit or a grenade in a player's hands, as others see it.
@@ -1161,38 +1348,86 @@ export class Renderer {
       if (name && p.name !== name) p.name = name;
       return p;
     }
+    // (Their body, their head and their gun: see muster. What is in `gun` is
+    // the item they use.)
     const group = new THREE.Group();
-    const body = new THREE.Mesh(new THREE.BoxGeometry(0.62, 1.45, 0.4), new THREE.MeshLambertMaterial());
-    body.position.y = 0.725;
-    const head = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshLambertMaterial());
-    head.position.y = 1.67;
-    // What is in it (the cardboard gun or a plain box) is set by setPlayer.
     const gun = new THREE.Group();
     gun.position.set(0.25, 1.25, -0.35);
-    group.add(body, head, gun);
+    group.add(gun);
     const label = makePlate();
     label.position.y = 2.15;
     group.add(label);
     this.seeThrough.add(label);
-    const marker = makeMarker();
-    marker.position.y = 3.0;
-    marker.visible = false;
-    group.add(marker);
     this.scene.add(group);
-    p = { group, body, head, gun, gunKey: null, label, name: name || `#${id}`, marker };
+    // long: how long the plain gun is.
+    p = { group, gun, gunKey: null, long: 1, label, name: name || `#${id}`, marker: null, sneak: false };
     this.dress(id, p);
     this.players.set(id, p);
     return p;
   }
 
-  /// A player's colours and the shape of their head (the look's).
+  /// A player's colour (the look's).
   dress(id, p) {
+    const { player } = this.look;
+    p.color = player != null ? new THREE.Color(player) : playerColor(id);
+  }
+
+  /// What players are made of, in this look.
+  dressAll() {
     const { player, head } = this.look;
-    if (player != null) p.body.material.color.setHex(player);
-    else p.body.material.color.copy(playerColor(id));
-    p.head.material.color.setHex(player ?? 0xf0c9a0);
-    p.head.geometry.dispose();
-    p.head.geometry = head === 'box' ? new THREE.BoxGeometry(0.46, 0.46, 0.46) : new THREE.SphereGeometry(0.25, 12, 8);
+    this.crowd.kind('body', [{ geometry: new THREE.BoxGeometry(0.62, 1.45, 0.4), material: new THREE.MeshLambertMaterial() }], true);
+    const round = head === 'box' ? new THREE.BoxGeometry(0.46, 0.46, 0.46) : new THREE.SphereGeometry(0.25, 12, 8);
+    this.crowd.kind('head', [{ geometry: round, material: new THREE.MeshLambertMaterial({ color: player ?? 0xf0c9a0 }) }]);
+    for (const [id, p] of this.players) this.dress(id, p);
+  }
+
+  /// Everybody in the picture of this camera takes their place in the crowd.
+  muster(camera, eye) {
+    const { crowd } = this;
+    // (Only the labels are drawn now.)
+    if (!camera.layers.isEnabled(0)) return;
+    crowd.clear();
+    const view = (this.view ||= { frustum: new THREE.Frustum(), m: new THREE.Matrix4(), ball: new THREE.Sphere(new THREE.Vector3(), 2.5) });
+    view.frustum.setFromProjectionMatrix(view.m.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse), camera.coordinateSystem);
+    const guns = [];
+    for (const p of this.players.values()) {
+      if (!p.group.visible) continue;
+      const { x, y, z } = p.group.position;
+      view.ball.center.set(x, y + 1, z);
+      if (!view.frustum.intersectsSphere(view.ball)) continue;
+      const { 0: c, 8: s } = p.group.matrixWorld.elements;
+      crowd.put('body', x, y + (p.sneak ? 0.5 : 0.725), z, c, s, 1, p.sneak ? 0.69 : 1, 1, p.color);
+      crowd.put('head', x, y + (p.sneak ? 1.22 : 1.67), z, c, s, 1, 1, 1);
+      if (p.item) continue;
+      // The gun: to the right of them (gx), and in front (gz).
+      const gx = p.gun.position.x;
+      const gy = y + p.gun.position.y;
+      const plain = p.gunKey === 'plain';
+      const gz = p.gun.position.z + (plain ? 0 : this.stockAt(p.gunKey));
+      const [ax, az] = [x + c * gx + s * gz, z - s * gx + c * gz];
+      if (plain) crowd.put('plain', ax, gy, az, c, s, 1, 1, p.long);
+      else guns.push({ kind: p.gunKey, x: ax, y: gy, z: az, c, s, on: null });
+    }
+    for (const g of this.pickups.values()) {
+      const { gun } = g.userData;
+      if (!gun) continue;
+      view.ball.center.copy(g.position);
+      if (view.frustum.intersectsSphere(view.ball)) guns.push({ kind: gun.kind, ...gun.at, on: gun.matrix });
+    }
+    const wide = 1 / camera.projectionMatrix.elements[5];
+    for (const g of guns) {
+      const fine = guns.length <= FINE.guns || Math.hypot(g.x - eye.x, g.y - eye.y, g.z - eye.z) * wide < FINE.small;
+      const kind = fine ? g.kind : `${g.kind}~`;
+      if (g.on) crowd.lay(kind, g.on);
+      else crowd.put(kind, g.x, g.y, g.z, g.c, g.s, WORLD_GUN.hands, 1, 1);
+    }
+    crowd.done();
+  }
+
+  /// How far in front of their hands a cardboard gun is, so that its stock is
+  /// at the shoulder.
+  stockAt(kind) {
+    return 0.3 - this.worldGunInfo(kind).rear * WORLD_GUN.hands;
   }
 
   removePlayer(id) {
@@ -1208,11 +1443,15 @@ export class Renderer {
   /// plate: how large their name and health are.
   setPlayer(id, st, name, mark = null, size = 1, plate = 1) {
     const p = this.ensurePlayer(id, name);
-    p.marker.visible = !!mark && st.alive;
     drawPlate(p.label, p.name, st.hp, this.s.get('nameplates'), this.s.get('hpbars'), this.look.labels);
     const ls = (this.labelScale || 1) * plate;
     if (!p.label.userData.base) p.label.userData.base = p.label.scale.clone();
     p.label.scale.copy(p.label.userData.base).multiplyScalar(ls);
+    if (mark && !p.marker) {
+      p.marker = makeMarker();
+      p.group.add(p.marker);
+    }
+    if (p.marker) p.marker.visible = !!mark && st.alive;
     if (mark) paintMarker(p.marker, this.look.marks[mark], size);
     // The item they are using, the cardboard gun of their kind (:set
     // cardboard), or a box as long as the gun.
@@ -1221,33 +1460,33 @@ export class Renderer {
     if (p.gunKey !== key) {
       p.gun.clear();
       if (item) p.gun.add(this.worldItem(item));
-      else if (key === 'plain') {
-        this.plainGun ||= { geo: shared(new THREE.BoxGeometry(0.08, 0.1, 0.6)), mat: shared(new THREE.MeshLambertMaterial({ color: 0x222222 })) };
-        p.gun.add(new THREE.Mesh(this.plainGun.geo, this.plainGun.mat));
-      } else {
-        const c = this.worldGun(key, WORLD_GUN.hands);
-        // Its stock where the box ended (at the shoulder).
-        c.position.z = 0.3 - this.worldGunInfo(key).rear * WORLD_GUN.hands;
-        p.gun.add(c);
-      }
+      else if (key !== 'plain') this.armWith(key);
+      else if (!this.crowd.kinds.has(key)) this.crowd.kind(key, [{ geometry: new THREE.BoxGeometry(0.08, 0.1, 0.6), material: new THREE.MeshLambertMaterial({ color: 0x222222 }) }]);
       p.gunKey = key;
+      p.item = !!item;
     }
-    if (key === 'plain') {
-      const len = { ar: 0.6, smg: 0.4, sg: 0.65, sr: 0.9 }[st.gun] || 0.5;
-      p.gun.children[0].scale.z = len / 0.6;
-    }
+    if (key === 'plain') p.long = ({ ar: 0.6, smg: 0.4, sg: 0.65, sr: 0.9 }[st.gun] || 0.5) / 0.6;
     // Inside a tank there is no body to see.
     p.group.visible = st.alive && st.tank == null;
     p.group.position.set(st.x, st.y, st.z);
     p.group.rotation.y = st.yaw;
     const sneak = st.sneak;
-    p.body.scale.y = sneak ? 0.69 : 1;
-    p.body.position.y = sneak ? 0.5 : 0.725;
-    p.head.position.y = sneak ? 1.22 : 1.67;
+    p.sneak = sneak;
     p.gun.position.y = sneak ? 0.85 : 1.25;
     p.gun.position.x = st.ads ? 0.12 : 0.25;
     p.label.position.y = sneak ? 1.85 : 2.3;
-    p.marker.position.y = sneak ? 2.5 : 2.95;
+    if (p.marker) p.marker.position.y = sneak ? 2.5 : 2.95;
+  }
+
+  /// What a thing on the ground is called: the same words are one picture.
+  word(text) {
+    let s = this.words.get(text);
+    if (!s) {
+      s = labelSprite(text, this.look.labels, { scale: 0.9 });
+      shared(s.material);
+      this.words.set(text, s);
+    }
+    return s.clone();
   }
 
   setPickups(list) {
@@ -1263,27 +1502,38 @@ export class Renderer {
       const [col, text] = PICKUP_STYLE[pk.kind] || [0xffffff, '?'];
       const g = new THREE.Group();
       g.userData.cardboard = cardboard;
+      let gun = null;
       if (cardboard && this.muzzles[pk.kind] != null) {
         // The cardboard gun lying on its right side (the words up), turned
-        // its own way.
-        const c = this.worldGun(pk.kind, WORLD_GUN.ground);
-        c.rotation.set(0, 0, -Math.PI / 2);
-        c.position.y = this.worldGunInfo(pk.kind).lie * WORLD_GUN.ground;
+        // its own way. (Drawn with the crowd: see muster.)
+        this.armWith(pk.kind);
+        gun = new THREE.Object3D();
+        gun.rotation.set(0, 0, -Math.PI / 2);
+        gun.position.y = this.worldGunInfo(pk.kind).lie * WORLD_GUN.ground;
+        gun.scale.setScalar(WORLD_GUN.ground);
         const turn = new THREE.Group();
         turn.rotation.y = (pk.id * 2.399963) % (Math.PI * 2);
-        turn.add(c);
+        turn.add(gun);
         g.add(turn);
       } else {
         const m = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.35, 0.5), new THREE.MeshLambertMaterial({ color: col }));
         m.position.y = 0.25;
         g.add(m);
       }
-      const label = labelSprite(text, this.look.labels, { scale: 0.9 });
+      const label = this.word(text);
       label.position.y = 0.85;
       g.add(label);
       this.seeThrough.add(label);
       g.position.set(pk.x, this.ground ? this.ground.height(pk.x, pk.z) : 0, pk.z);
       this.scene.add(g);
+      // (It lies still: there may be hundreds, and where each part of them is
+      // need not be worked out again for every picture.)
+      g.updateMatrixWorld(true);
+      g.updateMatrixWorld = () => {};
+      if (gun) {
+        const { x, y, z } = new THREE.Vector3().setFromMatrixPosition(gun.matrixWorld);
+        g.userData.gun = { kind: pk.kind, at: { x, y, z }, matrix: gun.matrixWorld };
+      }
       this.pickups.set(pk.id, g);
     }
     for (const [id, g] of this.pickups) {
@@ -1333,13 +1583,9 @@ export class Renderer {
       speedXZ > 1
         ? Math.hypot(to.x - from.x, to.z - from.z) / speedXZ
         : Math.hypot(to.x - from.x, to.y - from.y, to.z - from.z) / Math.hypot(vel.x, vel.y, vel.z);
-    const geo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]);
-    const line = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: this.look.tracer, transparent: true, opacity: 0.9 }));
-    line.frustumCulled = false;
-    this.scene.add(line);
     // Start at the muzzle for your own shots (a little below the eye).
     const start = { x: from.x, y: from.y - (mine ? 0.12 : 0), z: from.z };
-    this.effects.push({ obj: line, t: 0, life: Math.max(0.03, flight), kind: 'bullet', from: start, vel, g: gravity });
+    this.effects.push({ obj: null, t: 0, life: Math.max(0.03, flight), kind: 'bullet', from: start, vel, g: gravity });
   }
 
   explosion(pos) {
@@ -1367,19 +1613,6 @@ export class Renderer {
     }
     for (const e of this.effects) {
       e.t += dt;
-      if (e.kind === 'bullet') {
-        // Streak from where the bullet was 15 ms ago to where it is now.
-        const at = (t) => {
-          const tt = Math.min(t, e.life);
-          return [e.from.x + e.vel.x * tt, e.from.y + e.vel.y * tt - 0.5 * e.g * tt * tt, e.from.z + e.vel.z * tt];
-        };
-        const a = at(Math.max(0, e.t - 0.015));
-        const b = at(e.t);
-        const pos = e.obj.geometry.attributes.position;
-        pos.setXYZ(0, a[0], a[1], a[2]);
-        pos.setXYZ(1, b[0], b[1], b[2]);
-        pos.needsUpdate = true;
-      }
       if (e.kind === 'shell') {
         const tt = Math.min(e.t, e.life);
         e.obj.position.set(e.from.x + e.vel.x * tt, e.from.y + e.vel.y * tt - 0.5 * e.g * tt * tt, e.from.z + e.vel.z * tt);
@@ -1396,11 +1629,12 @@ export class Renderer {
     }
     this.effects = this.effects.filter((e) => {
       if (e.t >= e.life) {
-        this.drop(e.obj);
+        if (e.obj) this.drop(e.obj);
         return false;
       }
       return true;
     });
+    this.streaks.show(this.effects.filter((e) => e.kind === 'bullet'), this.look.tracer);
   }
 
   /// cam: {x,y,z,yaw,pitch,fov}, vm: {ads 0..1, hide, bob, kick}

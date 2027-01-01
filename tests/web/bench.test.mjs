@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Bench, BOTS_REF, BUDGET, carries, chip, evened, faster, fpsAt, graph, layout, machine, nextLevel, report, result, rising, sumUp, table, told } from '../../web/js/bench.js';
-import { MAX_BOTS_BROWSER } from '../../web/js/rc.js';
 
 /// A machine that takes so long for so many bots.
 const levels = (ms, slow = (n) => ms(n) * 1.5, most = 400) => {
@@ -36,8 +35,8 @@ test('bench: what a machine carries', () => {
   assert.deepEqual(rising(evened([])), []);
 });
 
-test('bench: a thousand points are the most bots of practice at 60 fps', () => {
-  assert.equal(BOTS_REF, MAX_BOTS_BROWSER);
+test('bench: a thousand points are 100 bots at 60 fps, whatever practice takes', () => {
+  assert.equal(BOTS_REF, 100);
   const even = (ms) => levels(ms, ms);
   assert.equal(result(even((n) => (n * BUDGET) / 100)).score, 1000);
   assert.equal(result(even((n) => (n * BUDGET) / 200)).score, 2000);

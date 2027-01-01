@@ -169,25 +169,51 @@ export class World {
     const dz = b.z - a.z;
     const len = Math.hypot(dx, dy, dz);
     if (len < 1e-4) return true;
-    const t = this.raycast(a, { x: dx / len, y: dy / len, z: dz / len }, len);
-    return t === null || t >= len - 0.05;
+    // (As raycast, but the first thing in between will do.)
+    const d = { x: dx / len, y: dy / len, z: dz / len };
+    const end = len - 0.05;
+    let best = len;
+    for (const s of this.solids) {
+      const t = rayBox(a, d, s.min, s.max, best);
+      if (t === null || t >= best) continue;
+      if (t < end) return false;
+      best = t;
+    }
+    const t = this.rayTerrain(a, d, best);
+    return t === null || t >= end;
   }
 }
 
 export function rayBox(o, d, lo, hi, max) {
   let tmin = 0;
   let tmax = max;
-  for (const k of ['x', 'y', 'z']) {
-    if (Math.abs(d[k]) < 1e-8) {
-      if (o[k] < lo[k] || o[k] > hi[k]) return null;
-    } else {
-      let t1 = (lo[k] - o[k]) / d[k];
-      let t2 = (hi[k] - o[k]) / d[k];
-      if (t1 > t2) [t1, t2] = [t2, t1];
-      tmin = Math.max(tmin, t1);
-      tmax = Math.min(tmax, t2);
-      if (tmin > tmax) return null;
-    }
+  // (Written out for each direction: it is asked thousands of times a second.)
+  if (Math.abs(d.x) < 1e-8) {
+    if (o.x < lo.x || o.x > hi.x) return null;
+  } else {
+    const t1 = (lo.x - o.x) / d.x;
+    const t2 = (hi.x - o.x) / d.x;
+    tmin = Math.max(tmin, Math.min(t1, t2));
+    tmax = Math.min(tmax, Math.max(t1, t2));
+    if (tmin > tmax) return null;
+  }
+  if (Math.abs(d.y) < 1e-8) {
+    if (o.y < lo.y || o.y > hi.y) return null;
+  } else {
+    const t1 = (lo.y - o.y) / d.y;
+    const t2 = (hi.y - o.y) / d.y;
+    tmin = Math.max(tmin, Math.min(t1, t2));
+    tmax = Math.min(tmax, Math.max(t1, t2));
+    if (tmin > tmax) return null;
+  }
+  if (Math.abs(d.z) < 1e-8) {
+    if (o.z < lo.z || o.z > hi.z) return null;
+  } else {
+    const t1 = (lo.z - o.z) / d.z;
+    const t2 = (hi.z - o.z) / d.z;
+    tmin = Math.max(tmin, Math.min(t1, t2));
+    tmax = Math.min(tmax, Math.max(t1, t2));
+    if (tmin > tmax) return null;
   }
   return tmin;
 }

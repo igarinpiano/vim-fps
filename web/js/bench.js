@@ -31,8 +31,8 @@ const LEAST = 5;
 const MOST = 3000;
 /// The rest of the page gets a turn after so long (ms).
 const TURN = 45;
-/// What makes 1000 points: the most bots practice takes, at 60 fps even in
-/// the slowest moments.
+/// What makes 1000 points: so many bots at 60 fps, even in the slowest
+/// moments. (Not to be changed: points are compared.)
 export const BOTS_REF = 100;
 
 /// How many bots come next: by fives, and in a crowd by a tenth.
