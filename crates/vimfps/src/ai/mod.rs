@@ -1326,6 +1326,9 @@ mod tests {
         let a = call("look", json!({})).await;
         assert!(a.pictures.len() == 1 && !a.text.contains("IN SIGHT"));
         assert!(a.text.contains("HINTS reach 15 m"), "{}", a.text);
+        // (Only so many calls a second, however soon a picture is there.)
+        let rest = || tokio::time::sleep(Duration::from_secs(1));
+        rest().await;
         // Asked for words it says that there are none, and why.
         for (tool, args) in [
             ("act", json!({"see": "text"})),
@@ -1337,6 +1340,7 @@ mod tests {
             assert!(a.error && a.text.contains("pictures only"), "{tool} {args}");
         }
         assert!(!call("rules", json!({})).await.error);
+        rest().await;
         // It may change at any time, and that is news.
         terms.set_see(See::Text);
         terms.range.store(0, Ordering::Relaxed);
