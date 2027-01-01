@@ -1,7 +1,7 @@
 // Connections. Both kinds look the same to the game: send(obj), and
 // onmessage(msg) / onclose(reason) callbacks.
 
-import { MAX_BOTS_BROWSER } from './rc.js';
+import { EVERY, Room, loadWasm, messages } from './practice.js';
 import { Reader, WIRE } from './wire.js';
 
 export const PROTOCOL = 6;
@@ -67,32 +67,101 @@ export class WsConnection {
   }
 }
 
-let wasmModule = null;
-
-async function loadWasm() {
-  if (!wasmModule) {
-    const url = new URL('../pkg/vimfps.wasm', import.meta.url);
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`練習モードのデータ (pkg/vimfps.wasm) を読めません: ${res.status}`);
-    const bytes = await res.arrayBuffer();
-    wasmModule = await WebAssembly.compile(bytes);
+/// What both kinds of practice have in common.
+class Practice {
+  constructor(kind) {
+    this.onmessage = () => {};
+    this.onclose = () => {};
+    this.onopen = () => {};
+    this.closed = false;
+    this.stats = { bytesIn: 0, bytesOut: 0, msgsIn: 0, msgsOut: 0, kind, url: null };
   }
-  const { exports } = await WebAssembly.instantiate(wasmModule, {});
-  return exports;
+
+  send(obj) {
+    if (this.closed) return;
+    const text = JSON.stringify(obj);
+    this.stats.bytesOut += text.length;
+    this.stats.msgsOut += 1;
+    this.pass(text);
+  }
+
+  /// What the match has said.
+  hear(said) {
+    const all = messages(said);
+    for (const text of said) this.stats.bytesIn += text.length;
+    this.stats.msgsIn += all.length;
+    for (const m of all) {
+      if (this.closed) return;
+      this.onmessage(m);
+    }
+  }
 }
 
-/// How practice keeps time. A page that draws slowly calls late: the match
-/// then goes on in several steps (of STEP seconds, or as many longer ones as
-/// STEPS allows; the room takes 0.1 at most), so that a second stays a
-/// second. After more than CATCH_UP seconds, while the page is hidden, or
-/// once a call has taken BUDGET ms, the rest is left out: the match waits.
-const STEP = 1 / 30;
-const STEPS = 5;
-const CATCH_UP = 0.5;
-const BUDGET = 40;
+/// Practice mode in a thread of its own: however long the match takes, the
+/// page goes on drawing.
+export class ThreadConnection extends Practice {
+  /// Throws when there is no such thread to be had here.
+  static async create(seed, bots, mode = {}) {
+    const worker = new Worker(new URL('./practice-worker.js', import.meta.url), { type: 'module' });
+    const conn = new ThreadConnection(worker);
+    try {
+      await new Promise((ready, failed) => {
+        worker.onerror = (e) => {
+          e.preventDefault?.();
+          failed(new Error(e.message || 'no thread'));
+        };
+        worker.onmessage = ({ data: m }) => (m.t === 'ready' ? ready() : failed(new Error(m.why)));
+        worker.postMessage({ t: 'start', seed, bots, mode });
+      });
+    } catch (e) {
+      conn.close();
+      throw e;
+    }
+    conn.listen();
+    return conn;
+  }
+
+  constructor(worker) {
+    super('ブラウザ内 (wasm・別スレッド)');
+    this.worker = worker;
+    this.onhide = () => worker.postMessage({ t: 'hidden', on: document.hidden });
+  }
+
+  listen() {
+    this.worker.onmessage = ({ data: m }) => {
+      if (this.closed || m.t !== 'said') return;
+      try {
+        this.hear(m.said);
+      } finally {
+        // (Only now the next: a slow page gets more at a time, not later.)
+        if (!this.closed) this.worker.postMessage({ t: 'taken' });
+      }
+    };
+    this.worker.onerror = (e) => {
+      e.preventDefault?.();
+      if (this.closed) return;
+      this.close();
+      this.onclose(`練習が止まりました: ${e.message || '不明なエラー'}`);
+    };
+    document.addEventListener('visibilitychange', this.onhide);
+    if (document.hidden) this.onhide();
+    setTimeout(() => this.onopen(), 0);
+  }
+
+  pass(text) {
+    this.worker.postMessage({ t: 'send', text });
+  }
+
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    document.removeEventListener('visibilitychange', this.onhide);
+    this.worker.terminate();
+  }
+}
 
 /// Practice mode: the server's simulation running in the page (wasm).
-export class LocalConnection {
+export class LocalConnection extends Practice {
   /// The game's numbers without joining (for :spec on the title screen).
   static async specs() {
     const ex = await loadWasm();
@@ -101,8 +170,14 @@ export class LocalConnection {
     return JSON.parse(new TextDecoder().decode(new Uint8Array(ex.memory.buffer, ptr, n)));
   }
 
-  /// mode: { range, noRespawn, noRing, noTanks }
+  /// mode: { range, noRespawn, noRing, noTanks }. In a thread of its own, or
+  /// in the page if that is not to be had (an old browser).
   static async create(seed, bots, mode = {}) {
+    try {
+      return await ThreadConnection.create(seed, bots, mode);
+    } catch (e) {
+      console.info('practice runs in the page:', e.message || e);
+    }
     const ex = await loadWasm();
     return new LocalConnection(ex, seed, bots, mode);
   }
@@ -116,37 +191,16 @@ export class LocalConnection {
   }
 
   constructor(ex, seed, bots, mode = {}) {
-    // (The wasm takes unsigned numbers: -1 would be four billion bots.)
-    bots = Math.max(0, Math.min(MAX_BOTS_BROWSER, Math.floor(bots) || 0));
+    super('ブラウザ内 (wasm)');
     this.ex = ex;
-    this.onmessage = () => {};
-    this.onclose = () => {};
-    this.onopen = () => {};
-    this.closed = false;
-    this.enc = new TextEncoder();
-    this.dec = new TextDecoder();
-    this.stats = { bytesIn: 0, bytesOut: 0, msgsIn: 0, msgsOut: 0, kind: 'ブラウザ内 (wasm)', url: null };
-    if (mode.bench) {
-      ex.vf_bench(seed >>> 0);
-      return;
-    }
-    const bits = (mode.range ? 1 : 0) | (mode.noRespawn ? 2 : 0) | (mode.noRing ? 4 : 0) | (mode.noTanks ? 8 : 0);
-    if (mode.custom && ex.vf_new_custom) ex.vf_new_custom(seed >>> 0, bots, bits, mode.skill || 3, mode.time || 600, mode.frags || 0);
-    else if (bits && ex.vf_new_mode) ex.vf_new_mode(seed >>> 0, bots, bits);
-    else ex.vf_new(seed >>> 0, bots);
-    this.last = performance.now();
-    this.timer = setInterval(() => this.tick(), 1000 / 60);
+    this.room = new Room(ex, seed, bots, mode);
+    if (mode.bench) return;
+    this.timer = setInterval(() => this.tick(), EVERY);
     setTimeout(() => this.onopen(), 0);
   }
 
-  send(obj) {
-    if (this.closed) return;
-    const bytes = this.enc.encode(JSON.stringify(obj));
-    this.stats.bytesOut += bytes.length;
-    this.stats.msgsOut += 1;
-    const ptr = this.ex.vf_in(bytes.length);
-    new Uint8Array(this.ex.memory.buffer, ptr, bytes.length).set(bytes);
-    this.ex.vf_send(bytes.length);
+  pass(text) {
+    this.room.send(text);
   }
 
   crowd(bots) {
@@ -155,34 +209,13 @@ export class LocalConnection {
 
   tick() {
     if (this.closed) return;
-    const now = performance.now();
-    const hidden = typeof document !== 'undefined' && document.hidden;
-    const time = Math.min(hidden ? 0.1 : CATCH_UP, (now - this.last) / 1000);
-    this.last = now;
-    const steps = Math.max(1, Math.min(STEPS, Math.ceil(time / STEP)));
-    const msgs = [];
-    for (let i = 0; i < steps; i++) {
-      msgs.push(...this.step(time / steps));
-      if (performance.now() - now > BUDGET) break;
-    }
-    // Of the snapshots made at once only the newest counts.
-    const newest = msgs.map((m) => m.t).lastIndexOf('snap');
-    for (const [i, m] of msgs.entries()) {
-      if (m.t === 'snap' && i !== newest) continue;
-      if (this.closed) return;
-      this.onmessage(m);
-    }
+    this.hear(this.room.turn(typeof document !== 'undefined' && document.hidden));
   }
 
   /// The match goes on by `dt` seconds. Returns what it has to say.
   step(dt) {
-    const n = this.ex.vf_tick(dt);
-    if (!n) return [];
-    const ptr = this.ex.vf_out();
-    const msgs = JSON.parse(this.dec.decode(new Uint8Array(this.ex.memory.buffer, ptr, n)));
-    this.stats.bytesIn += n;
-    this.stats.msgsIn += msgs.length;
-    return msgs;
+    const text = this.room.step(dt);
+    return text ? JSON.parse(text) : [];
   }
 
   close() {
