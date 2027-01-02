@@ -444,7 +444,7 @@ bot が何体まで増えても試合が遅れないかを測ります。測る�
 
 | 機種 | チップ | 種別 | バージョン | 総合スコア |
 |---|---|---|---|---|
-| iPad Pro | Apple M2 | ブラウザー (Safari) | 1.10.7 | 1721 |
+| iPad Pro | Apple M2 | ブラウザー (Chrome) | 1.11.0 | 9196 |
 | iPhone 15 Pro Max | Apple A17 Pro | ブラウザー (Safari) | 1.11.0 | 7310 |
 | MacBook Air | Apple M4 | CLI | 1.11.0 | 3565 |
 | クラウドの仮想マシン (Linux) | Intel Xeon 2.1 GHz、4 コア | CLI | 1.11.0 | 2490 |
