@@ -120,7 +120,7 @@ jobs:
       - name: Build the practice-mode wasm (embedded by the CLI)
         shell: bash
         run: bash scripts/build-wasm.sh
-      - run: cargo test --workspace --release
+      - run: cargo test --workspace --release --no-fail-fast
       # `vimfps uninstall`, run for real on a copy of the built binary.
       - run: cargo build -p vimfps --release
       - name: uninstall (Unix)
