@@ -33,5 +33,10 @@ qrcode = { version = "0.14", default-features = false }
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", default-features = false, features = ["std", "process"] }
 
+# (The malloc of musl has one lock for all threads, and takes its time: twice
+# as long for a tick with 500 bots. v2: as fast as v3 here, with less memory.)
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "0.1.52", default-features = false, features = ["v2"] }
+
 [dev-dependencies]
 tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
