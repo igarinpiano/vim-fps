@@ -480,6 +480,7 @@ bot が何体まで増えても試合が遅れないかを測ります。測る�
 | iPhone 15 Pro Max | Apple A17 Pro | ブラウザー (Safari) | 1.11.0 | 7310 |
 | MacBook Air | Apple M4 | CLI | 1.11.0 | 3565 |
 | クラウドの仮想マシン (Linux) | Intel Xeon 2.1 GHz、4 コア | CLI | 1.11.0 | 2490 |
+| GitHub Codespaces | AMD EPYC 7763、2 コア | CLI | 1.12.0 | 1459 |
 
 ### 更新
 
