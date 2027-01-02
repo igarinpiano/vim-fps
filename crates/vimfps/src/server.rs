@@ -1144,7 +1144,7 @@ async fn admin_client(mut socket: WebSocket, st: AppState, who: Visitor, waiting
     loop {
         tokio::select! {
             incoming = socket.recv() => {
-                if let Some(Err(e)) = &incoming { eprintln!("DIAG #{id} not heard: {e:?}"); }
+                if let Some(Err(e)) = &incoming { eprintln!("DIAG admin not heard: {e:?}"); }
                 let Some(Ok(msg)) = incoming else { break };
                 let text = match msg {
                     Message::Text(t) => t,
