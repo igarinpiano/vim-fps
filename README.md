@@ -42,7 +42,7 @@ irm https://raw.githubusercontent.com/igarinpiano/vim-fps/main/scripts/install.p
 OS と CPU を判定して [Releases](https://github.com/igarinpiano/vim-fps/releases) から合うファイルをダウンロードし、`SHA256SUMS` で確かめてからインストールします。
 
 - インストール先: `~/.local/bin` (Termux では `$PREFIX/bin`、Windows では `%LOCALAPPDATA%\Programs\vimfps`。Windows ではユーザーの PATH にも追加します)
-- Linux では、どのディストリビューションでも動く静的リンク版 (musl) を選びます
+- Linux (x86_64・aarch64) では、glibc 2.28 以降があれば速い版 (gnu) を、なければどのディストリビューションでも動く静的リンク版 (musl) を選びます。`VIMFPS_TARGET=x86_64-unknown-linux-musl` のように指定もできます
 - 環境変数 `VIMFPS_VERSION=1.1.1` で版を指定、`VIMFPS_INSTALL_DIR` で置き場所を指定できます
 - スクリプトは [`scripts/install.sh`](scripts/install.sh) と [`scripts/install.ps1`](scripts/install.ps1) にあります。手動で入れる場合は Releases から `vimfps-<版>-<ターゲット>` を展開してください
 

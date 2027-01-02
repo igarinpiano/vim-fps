@@ -58,6 +58,13 @@ sha256() {
   fi
 }
 
+# glibc 2.28 or newer (what the gnu builds of x86_64 and aarch64 need).
+new_glibc() {
+  v="$(getconf GNU_LIBC_VERSION 2> /dev/null | sed -n 's/^glibc \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')"
+  [ -n "$v" ] || return 1
+  [ "${v%%.*}" -gt 2 ] || { [ "${v%%.*}" -eq 2 ] && [ "${v#*.}" -ge 28 ]; }
+}
+
 detect_target() {
   os="$(uname -s)"
   arch="$(uname -m)"
@@ -82,9 +89,13 @@ detect_target() {
           *) die "Android ($arch) 向けのビルドはありません" ;;
         esac
       else
-        # Static musl builds where they exist: they run on any distribution.
+        # The gnu builds are faster, where there is a glibc for them. Else the
+        # static musl ones, where they exist: they run on any distribution.
         case "$arch" in
-          x86_64 | aarch64 | i686) echo "$arch-unknown-linux-musl" ;;
+          x86_64 | aarch64)
+            if new_glibc; then echo "$arch-unknown-linux-gnu"; else echo "$arch-unknown-linux-musl"; fi
+            ;;
+          i686) echo "$arch-unknown-linux-musl" ;;
           armv7) echo "armv7-unknown-linux-musleabihf" ;;
           arm) echo "arm-unknown-linux-musleabihf" ;;
           *) echo "$arch-unknown-linux-gnu" ;;
@@ -108,6 +119,18 @@ detect_target() {
   esac
 }
 
+# Downloads the archive for $target, checks it and unpacks it into $tmp.
+unpack() {
+  name="$BIN-$version-$target"
+  fetch "$base/$name.tar.gz" "$tmp/$name.tar.gz" || die "$base/$name.tar.gz をダウンロードできません"
+  want="$(awk -v f="$name.tar.gz" '$2 == f || $2 == "*" f {print $1}' "$tmp/SHA256SUMS")"
+  got="$(sha256 "$tmp/$name.tar.gz")"
+  [ -n "$want" ] || die "SHA256SUMS に $name.tar.gz がありません"
+  [ "$want" = "$got" ] || die "SHA-256 が一致しません (期待 $want, 実際 $got)"
+  say "SHA-256 を確認しました"
+  tar -xzf "$tmp/$name.tar.gz" -C "$tmp"
+}
+
 main() {
   target="${VIMFPS_TARGET:-$(detect_target)}"
   version="${VIMFPS_VERSION:-}"
@@ -121,7 +144,6 @@ main() {
     [ -n "$version" ] || die "最新のバージョンを取得できません"
   fi
   version="${version#v}"
-  name="$BIN-$version-$target"
   base="https://github.com/$REPO/releases/download/v$version"
 
   if [ -n "${VIMFPS_INSTALL_DIR:-}" ]; then
@@ -135,15 +157,19 @@ main() {
   say "vim-fps v$version ($target) を $dir にインストールします"
   tmp="$(mktemp -d 2> /dev/null || mktemp -d -t vimfps)"
   trap 'rm -rf "$tmp"' EXIT INT TERM
-  fetch "$base/$name.tar.gz" "$tmp/$name.tar.gz" || die "$base/$name.tar.gz をダウンロードできません"
   fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" || die "SHA256SUMS をダウンロードできません"
-  want="$(awk -v f="$name.tar.gz" '$2 == f || $2 == "*" f {print $1}' "$tmp/SHA256SUMS")"
-  got="$(sha256 "$tmp/$name.tar.gz")"
-  [ -n "$want" ] || die "SHA256SUMS に $name.tar.gz がありません"
-  [ "$want" = "$got" ] || die "SHA-256 が一致しません (期待 $want, 実際 $got)"
-  say "SHA-256 を確認しました"
-
-  tar -xzf "$tmp/$name.tar.gz" -C "$tmp"
+  unpack
+  # (What was found out about the glibc may not be all of it: the static build
+  # runs there, too.)
+  case "${VIMFPS_TARGET:-none} $target" in
+    "none x86_64-unknown-linux-gnu" | "none aarch64-unknown-linux-gnu")
+      if ! "$tmp/$name/$BIN" --version > /dev/null 2>&1; then
+        target="${target%-gnu}-musl"
+        say "この環境では動かないため、$target にします"
+        unpack
+      fi
+      ;;
+  esac
   mkdir -p "$dir"
   cp "$tmp/$name/$BIN" "$dir/$BIN.new"
   chmod 755 "$dir/$BIN.new"
