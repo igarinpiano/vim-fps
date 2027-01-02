@@ -7,6 +7,11 @@
 //!   vimfps update [--check] [--yes]
 //!   vimfps uninstall [--yes]
 
+/// (See Cargo.toml.)
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod admin;
 mod ai;
 mod bench;
