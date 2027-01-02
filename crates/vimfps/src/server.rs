@@ -1144,7 +1144,6 @@ async fn admin_client(mut socket: WebSocket, st: AppState, who: Visitor, waiting
     loop {
         tokio::select! {
             incoming = socket.recv() => {
-                if let Some(Err(e)) = &incoming { eprintln!("DIAG admin not heard: {e:?}"); }
                 let Some(Ok(msg)) = incoming else { break };
                 let text = match msg {
                     Message::Text(t) => t,
@@ -1237,7 +1236,6 @@ async fn client(mut socket: WebSocket, st: AppState, who: Visitor, waiting: Wait
     loop {
         tokio::select! {
             incoming = socket.recv() => {
-                if let Some(Err(e)) = &incoming { eprintln!("DIAG #{id} not heard: {e:?}"); }
                 let Some(Ok(msg)) = incoming else { break };
                 let text = match msg {
                     Message::Text(t) => t,
@@ -1261,9 +1259,8 @@ async fn client(mut socket: WebSocket, st: AppState, who: Visitor, waiting: Wait
                 }
             }
             out = rx.recv() => {
-                let Some(out) = out else { eprintln!("DIAG #{id} was let go"); break };
-                if let Err(e) = socket.send(out.into()).await {
-                    eprintln!("DIAG #{id} not sent: {e:?}, waiting {}", rx.len());
+                let Some(out) = out else { break };
+                if socket.send(out.into()).await.is_err() {
                     break;
                 }
             }
@@ -1392,6 +1389,14 @@ impl Drop for Game {
     }
 }
 
+/// The ticks of the match. One that is late does not put off the next ones
+/// (the clock of Windows alone would make 42 a second of them).
+fn pace() -> tokio::time::Interval {
+    let mut each = tokio::time::interval(Duration::from_secs_f32(1.0 / TICK_RATE));
+    each.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    each
+}
+
 pub async fn game_loop(
     cfg: Config,
     mut events: mpsc::Receiver<Event>,
@@ -1406,9 +1411,7 @@ pub async fn game_loop(
     let mut post = Post::default();
     let mut next_admin = 1u32;
     let mut pings: HashMap<ClientId, f32> = HashMap::new();
-    let mut interval = tokio::time::interval(Duration::from_secs_f32(1.0 / TICK_RATE));
-    // (One that is late does not make the next ones late.)
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut interval = pace();
     let mut last = Instant::now();
     let mut ticks = 0u64;
     loop {
@@ -1587,6 +1590,26 @@ mod tests {
         goes.recv().unwrap();
         drop(game);
         assert_eq!(rx.try_recv().unwrap().as_deref(), Some("match"));
+    }
+
+    /// On every system: macOS had 20 ticks a second of them once.
+    #[test]
+    fn the_match_keeps_its_pace() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _game = Game::start(async move {
+            let mut each = pace();
+            each.tick().await;
+            let from = Instant::now();
+            for _ in 0..90 {
+                each.tick().await;
+            }
+            let _ = tx.send(from.elapsed());
+        })
+        .unwrap();
+        let took = rx.recv().unwrap();
+        // 1.5 s, and some more on a busy machine.
+        let fine = Duration::from_millis(1400)..Duration::from_millis(2300);
+        assert!(fine.contains(&took), "{took:?}");
     }
 
     #[test]
