@@ -1455,17 +1455,12 @@ impl Clock {
         let bell = Arc::new(tokio::sync::Notify::new());
         let to = Arc::downgrade(&bell);
         std::thread::spawn(move || {
-            let mut next = Instant::now();
+            let mut beat = crate::clock::Beat::new(each);
             while let Some(bell) = to.upgrade() {
                 // (Nobody listens: this one is left out.)
                 bell.notify_one();
                 drop(bell);
-                let now = Instant::now();
-                next += each;
-                if next < now {
-                    next = now;
-                }
-                std::thread::sleep(next - now);
+                beat.wait();
             }
         });
         let now = Instant::now();

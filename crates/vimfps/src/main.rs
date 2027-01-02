@@ -10,6 +10,7 @@
 mod admin;
 mod ai;
 mod bench;
+mod clock;
 mod codespace;
 mod firewall;
 mod flow;
