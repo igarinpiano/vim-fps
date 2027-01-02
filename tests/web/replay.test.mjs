@@ -208,18 +208,32 @@ test('a file that breaks off goes as far as it goes', async () => {
   assert.equal(some.end, null);
   await assert.rejects(Replay.open(bytes.subarray(0, 3000)), /壊れて|記録されていません/);
   await assert.rejects(Replay.open(Buffer.from('PNG and so on')), /ではありません/);
-  // Broken in the middle: it says so there, once.
+});
+
+test('broken in the middle: it says so there, once, and the rest can be seen', async () => {
   const bad = Buffer.from(bytes);
   bad.fill(7, bytes.length - 9000, bytes.length - 8000);
-  const p = new ReplayPlayer(await Replay.open(bad).catch(() => whole));
-  if (p.replay !== whole) {
-    const why = [];
-    p.onclose = (w) => why.push(w);
-    await p.start();
-    await p.seek(p.length);
-    assert.equal(why.length, 1);
-    assert.match(why[0], /壊れています/);
+  const replay = await Replay.open(bad);
+  const { from, to } = replay.blocks[1];
+  await assert.rejects(replay.load(1));
+  const p = new ReplayPlayer(replay);
+  const why = [];
+  p.onclose = (w) => why.push(w);
+  await p.start();
+  await p.seek(p.length);
+  assert.equal(p.at, p.length);
+  await p.seek(to + 100);
+  assert.deepEqual([why, p.closed], [[], false]);
+  // Played up to it.
+  await p.seek(from - 200);
+  for (let i = 0; i < 100000 && !p.closed; i++) {
+    p.advance(1 / 60);
+    await new Promise((go) => setImmediate(go));
   }
+  assert.ok(p.at > from - 50 && p.at < from, `${p.at}`);
+  await p.seek(from + 100);
+  assert.equal(why.length, 1);
+  assert.match(why[0], /壊れています \(0:05 から\)/);
 });
 
 test('what the host set for everyone, as it was at that time', async () => {

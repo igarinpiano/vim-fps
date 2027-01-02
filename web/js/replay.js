@@ -342,6 +342,12 @@ export class ReplayPlayer {
     }
   }
 
+  /// The one after it, so that it is there in time. (If it is broken, that is
+  /// said when one comes to it: what is before it, and after, can be seen.)
+  ahead(i) {
+    if (i + 1 < this.replay.blocks.length) this.replay.load(i + 1).catch(() => {});
+  }
+
   say(m) {
     this.stats.msgsIn += 1;
     this.onmessage(m);
@@ -375,7 +381,7 @@ export class ReplayPlayer {
     this.show();
     const { end } = this.replay;
     if (end && end[0] <= this.at) this.say(end[1]);
-    this.block(Math.min(i + 1, this.replay.blocks.length - 1));
+    this.ahead(i);
   }
 
   /// The moment in time, and the one after it.
@@ -431,7 +437,7 @@ export class ReplayPlayer {
       this.block(i);
       return 0;
     }
-    this.block(Math.min(last + 1, this.replay.blocks.length - 1));
+    this.ahead(last);
     this.at = to;
     this.flow += to - from;
     for (let i = first; i <= last; i++) {
