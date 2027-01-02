@@ -24,6 +24,11 @@ const HOLD = [7, 12];
 /// see: not for every fight on a crowded field.)
 const MIN_HOLD = 5;
 const HOTTER = 5;
+/// Somebody else this near (m) makes a player worth a look, and the squares
+/// they are looked up in.
+export const NEAR = 70;
+const SQUARE = 8;
+export const FEW = 200;
 /// After the subject falls, stay on the scene this long (s).
 const LINGER = 1.2;
 /// An enemy this close makes a pair worth framing together (m); one they
@@ -253,12 +258,40 @@ export class Director {
     this.waits = waits;
   }
 
-  nearest(p, players) {
-    let best = null;
-    for (const q of players) {
-      if (q.id === p.id) continue;
-      const d = Math.hypot(q.x - p.x, q.z - p.z);
-      if (!best || d < best.d) best = { p: q, d };
+  /// How far it is from `p` to the next one, or NEAR when nobody is as near as
+  /// that. (Everybody is asked for it in every picture, so they are looked up
+  /// by where they stand: in squares, from theirs outwards.)
+  gap(p, players) {
+    let best = NEAR;
+    const to = (q) => {
+      if (q.id !== p.id) best = Math.min(best, Math.hypot(q.x - p.x, q.z - p.z));
+    };
+    // (Few of them are looked at sooner than the squares.)
+    if (players.length < FEW) {
+      players.forEach(to);
+      return best;
+    }
+    const key = (x, z) => (x + 4096) * 8192 + z;
+    const at = (v) => Math.floor(v / SQUARE);
+    if (!this.squares) {
+      this.squares = new Map();
+      for (const q of players) {
+        const k = key(at(q.x), at(q.z));
+        const there = this.squares.get(k);
+        if (there) there.push(q);
+        else this.squares.set(k, [q]);
+      }
+    }
+    const [cx, cz] = [at(p.x), at(p.z)];
+    // (Whoever is outside of the squares looked at is farther than r of them.)
+    for (let r = 0; (r - 1) * SQUARE < best; r++) {
+      for (let x = cx - r; x <= cx + r; x++) {
+        const edge = Math.abs(x - cx) === r;
+        for (let z = cz - r; z <= cz + r; z += edge || !r ? 1 : 2 * r) {
+          const there = this.squares.get(key(x, z));
+          if (there) there.forEach(to);
+        }
+      }
     }
     return best;
   }
@@ -266,8 +299,7 @@ export class Director {
   /// How much is going on around a player.
   score(p, players) {
     let s = this.heat.get(p.id) || 0;
-    const n = this.nearest(p, players);
-    if (n && n.d < 70) s += (1 - n.d / 70) * 2.5;
+    s += (1 - this.gap(p, players) / NEAR) * 2.5;
     if (p.ads) s += 0.6;
     if (p.mv) s += 0.2;
     return s;
@@ -545,6 +577,7 @@ export class Director {
   /// pitch, fov}, subject, rival, shot }, or null while there is nobody to show.
   update(now, dt, players, aspect = this.aspect, free = this.free, beyond = free) {
     this.t = now;
+    this.squares = null;
     this.aspect = aspect;
     for (const k of ['left', 'right', 'top', 'bottom']) {
       this.free[k] += (free[k] - this.free[k]) * (1 - Math.exp(-dt * 4));
@@ -580,8 +613,12 @@ export class Director {
       else if (now - this.since > MIN_HOLD) {
         // Much hotter action elsewhere cuts in early.
         const mine = this.score(subj, players);
-        const hot = players.reduce((a, p) => (this.score(p, players) > this.score(a, players) ? p : a), subj);
-        if (hot.id !== subj.id && this.score(hot, players) > mine + HOTTER) next = hot;
+        let hot = { p: subj, s: mine };
+        for (const p of players) {
+          const s = this.score(p, players);
+          if (s > hot.s) hot = { p, s };
+        }
+        if (hot.p.id !== subj.id && hot.s > mine + HOTTER) next = hot.p;
       }
     }
     if (next) {

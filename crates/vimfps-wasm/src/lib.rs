@@ -167,6 +167,7 @@ pub extern "C" fn vf_send(len: usize) {
                     password,
                     protocol,
                     spectate,
+                    ..
                 },
                 None,
             ) => match st.room.join(&name, password.as_deref(), protocol, spectate) {

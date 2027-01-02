@@ -5,11 +5,12 @@
 //! An AI is given `x` east and `y` north of the middle (metres), and bearings
 //! as on the compass: 0 north, 90 east. (The game's own z runs south.)
 
+use super::canvas::Image;
 use super::scene::Model;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use vimfps_core::map::{BoxKind, Map};
 use vimfps_core::math::Vec3;
-use vimfps_core::nav::{BUDGET, NavGrid};
+use vimfps_core::nav::NavGrid;
 use vimfps_core::sim::TANK_RADIUS;
 
 /// Degrees clockwise from north of a direction on the ground.
@@ -67,7 +68,13 @@ pub struct Field {
     tank: OnceLock<NavGrid>,
     places: OnceLock<Vec<Place>>,
     model: OnceLock<Model>,
+    /// The field from above as it was asked for of late: which part, and how
+    /// large.
+    above: Mutex<Vec<(Part, Arc<Image>)>>,
 }
+
+/// The middle, how far it goes each way, and how many points across.
+type Part = (Vec3, f32, usize);
 
 impl Field {
     pub fn new(map: Map) -> Field {
@@ -77,6 +84,7 @@ impl Field {
             tank: OnceLock::new(),
             places: OnceLock::new(),
             model: OnceLock::new(),
+            above: Mutex::default(),
         }
     }
 
@@ -93,6 +101,28 @@ impl Field {
     /// The field as shapes, to be drawn.
     pub fn model(&self) -> &Model {
         self.model.get_or_init(|| Model::new(&self.map))
+    }
+
+    /// The field from above, without anybody on it (scene::still). Most ask for
+    /// all of it: that is painted once.
+    pub fn seen_from_above(&self, mid: Vec3, r: f32, size: usize) -> Arc<Image> {
+        const MANY: usize = 4;
+        let part = (mid, r, size);
+        let mut all = super::lock(&self.above);
+        let img = match all.iter().position(|a| a.0 == part) {
+            Some(i) => all.remove(i).1,
+            None => {
+                // (Others need not wait meanwhile.)
+                drop(all);
+                let img = Arc::new(super::scene::still(&self.map, mid, r, size));
+                all = super::lock(&self.above);
+                all.truncate(MANY - 1);
+                img
+            }
+        };
+        // (The one asked for last comes first.)
+        all.insert(0, (part, img.clone()));
+        img
     }
 
     /// The point at (x, z) on the ground, inside the fence.
@@ -214,7 +244,7 @@ impl Field {
         if self.foot().clear_line(a, b) {
             return Some((b - a).length_xz());
         }
-        let path = self.foot().path(a, b, BUDGET / 4)?;
+        let path = self.foot().path(a, b)?;
         let mut len = 0.0;
         let mut at = a;
         for p in path {

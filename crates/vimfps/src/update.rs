@@ -28,6 +28,26 @@ pub struct UpdateArgs {
     /// 確認なしで更新する
     #[arg(short, long)]
     pub yes: bool,
+    /// この版にする (1.10.0 以降。例: 1.10.14。古い版にも戻せます)
+    #[arg(long, value_name = "版", value_parser = wanted)]
+    pub to: Option<String>,
+}
+
+/// The oldest version `--to` goes to.
+const OLDEST: (u64, u64, u64) = (1, 10, 0);
+/// Since this one there is `--to`.
+const TO_SINCE: (u64, u64, u64) = (1, 10, 14);
+
+/// The version somebody asks for: three numbers, with or without a v.
+fn wanted(v: &str) -> Result<String, String> {
+    let v = v.trim();
+    let plain = v.strip_prefix('v').unwrap_or(v);
+    let whole = parse_version(plain).filter(|(a, b, c)| format!("{a}.{b}.{c}") == plain);
+    match whole {
+        None => Err("1.10.14 のように、3 つの数字で書いてください".into()),
+        Some(n) if n < OLDEST => Err("選べるのは 1.10.0 以降です".into()),
+        Some(_) => Ok(plain.into()),
+    }
 }
 
 #[derive(Deserialize)]
@@ -103,6 +123,21 @@ fn from_page(timeout: u64) -> Result<Release, String> {
         .call()
         .map_err(|e| e.to_string())?;
     release_at(&answer.get_uri().to_string()).ok_or_else(|| "リリースがありません".into())
+}
+
+/// The release of this version, if there is one.
+fn release_of(version: &str) -> Result<Release, String> {
+    let page = format!("https://github.com/{REPO}/releases/tag/v{version}");
+    let rel = release_at(&page).ok_or("リリースがありません")?;
+    let sums = format!("https://github.com/{REPO}/releases/download/v{version}/SHA256SUMS");
+    // (A GET, as `download` does: where it leads to may refuse a HEAD.)
+    match agent(15).get(&sums).call() {
+        Ok(_) => Ok(rel),
+        Err(ureq::Error::StatusCode(404)) => Err(format!(
+            "v{version} は公開されていません (公開中の版: https://github.com/{REPO}/releases)"
+        )),
+        Err(e) => Err(format!("リリース情報を取得できません: {e}")),
+    }
 }
 
 /// The release whose page this is, with the files `update` needs of it (their
@@ -188,15 +223,28 @@ pub fn run(args: &UpdateArgs) -> i32 {
 fn update(args: &UpdateArgs) -> Result<(), String> {
     let current = env!("CARGO_PKG_VERSION");
     println!("現在のバージョン: v{current} ({TARGET})");
-    let rel = latest_release(15)?;
-    println!("最新のバージョン: {}", rel.tag_name);
-    if !is_newer(&rel.tag_name, current) {
-        println!("最新です");
-        return Ok(());
-    }
+    let rel = if let Some(to) = &args.to {
+        if to == current {
+            println!("もう v{to} です");
+            return Ok(());
+        }
+        let rel = release_of(to)?;
+        println!("指定したバージョン: {} (公開されています)", rel.tag_name);
+        rel
+    } else {
+        let rel = latest_release(15)?;
+        println!("最新のバージョン: {}", rel.tag_name);
+        if !is_newer(&rel.tag_name, current) {
+            println!("最新です");
+            return Ok(());
+        }
+        rel
+    };
     if args.check {
+        let to = args.to.as_ref().map(|v| format!(" --to {v}"));
         println!(
-            "更新するには `vimfps update` を実行してください ({})",
+            "入れ替えるには `vimfps update{}` を実行してください ({})",
+            to.unwrap_or_default(),
             rel.html_url
         );
         return Ok(());
@@ -215,8 +263,13 @@ fn update(args: &UpdateArgs) -> Result<(), String> {
         })?;
     if !args.yes
         && !confirm(&format!(
-            "v{current} → {} に更新しますか? [y/N] ",
-            rel.tag_name
+            "v{current} → {} に{}しますか? [y/N] ",
+            rel.tag_name,
+            if args.to.is_some() {
+                "変更"
+            } else {
+                "更新"
+            }
         ))
     {
         println!("中止しました");
@@ -260,7 +313,12 @@ fn update(args: &UpdateArgs) -> Result<(), String> {
         .map_err(|e| format!("実行ファイルを置き換えられません: {e}"));
     let _ = std::fs::remove_file(&tmp);
     r?;
-    println!("{} に更新しました", rel.tag_name);
+    println!("{} になりました", rel.tag_name);
+    if parse_version(version).is_some_and(|v| v < TO_SINCE) {
+        println!(
+            "この版の update では版を選べません。`vimfps update` で、そのときの最新版に戻ります"
+        );
+    }
     Ok(())
 }
 
@@ -386,6 +444,39 @@ mod tests {
         assert!(!is_newer("v0.9.0", "1.0.0"));
         assert!(!is_newer("garbage", "1.0.0"));
         assert_eq!(parse_version("v1.2.3-rc.1"), Some((1, 2, 3)));
+    }
+
+    #[test]
+    fn a_version_to_go_to() {
+        for (said, is) in [
+            ("1.10.0", "1.10.0"),
+            ("v1.10.13", "1.10.13"),
+            (" 1.11.0 ", "1.11.0"),
+            ("2.0.0", "2.0.0"),
+        ] {
+            assert_eq!(wanted(said).as_deref(), Ok(is));
+        }
+        for old in ["1.9.0", "v1.0.0", "0.10.0"] {
+            assert!(wanted(old).unwrap_err().contains("1.10.0 以降"), "{old}");
+        }
+        // (It becomes part of an address.)
+        for no in [
+            "",
+            "1.10",
+            "1.10.x",
+            "latest",
+            "1.10.13-rc1",
+            "1.10.013",
+            "1.10.13/..",
+            "1.10.13.1",
+            "vv1.10.13",
+            "1.10.13?a",
+            "+1.10.13",
+        ] {
+            assert!(wanted(no).unwrap_err().contains("3 つの数字"), "{no}");
+        }
+        let current = parse_version(env!("CARGO_PKG_VERSION")).unwrap();
+        assert!(current >= TO_SINCE);
     }
 
     #[test]

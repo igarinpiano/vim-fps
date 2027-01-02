@@ -58,10 +58,10 @@ test('rc: custom match values are checked; nothing changes on an error', () => {
   assert.equal(c.bots, 8);
   assert.equal(c.rule, 'last');
   assert.equal(c.time, 7);
-  // Up to a hundred bots in the browser (a host takes more).
-  assert.equal(customCommand(['bots=100'], c), null);
-  assert.equal(c.bots, 100);
-  assert.match(customCommand(['bots=101'], c), /^E474/);
+  // Up to a thousand bots in the browser (a host takes more).
+  assert.equal(customCommand(['bots=1000'], c), null);
+  assert.equal(c.bots, 1000);
+  assert.match(customCommand(['bots=1001'], c), /^E474/);
   assert.match(customCommand(['skill=4', 'ring=maybe'], c), /^E474/);
   assert.equal(c.skill, 3, 'not half-applied');
   assert.match(customCommand(['colour=red'], c), /^E518/);
@@ -74,7 +74,7 @@ test('the custom match form: a number typed for a row', () => {
     assert.equal(customNumber(key, n, c), null);
     assert.equal(c[key], n);
   }
-  assert.match(customNumber('bots', 101, c), /^E474.*0〜100/);
+  assert.match(customNumber('bots', 1001, c), /^E474.*0〜1000/);
   assert.match(customNumber('time', 0, c), /^E474/);
   assert.equal(c.bots, 20);
   // Which of the choices, where there are no numbers.

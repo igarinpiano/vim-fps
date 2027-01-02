@@ -293,8 +293,8 @@ impl Pilot {
         (bearing_of(self.yaw), self.pitch.to_degrees())
     }
 
-    pub fn recv(&mut self, msg: ServerMsg) {
-        if let ServerMsg::Respawn { yaw, .. } = &msg {
+    pub fn recv(&mut self, msg: &ServerMsg) {
+        if let ServerMsg::Respawn { yaw, .. } = msg {
             self.yaw = *yaw;
             self.pitch = 0.0;
             self.fresh();
@@ -1646,7 +1646,7 @@ impl Pilot {
             if !field.foot().walkable(q) {
                 continue;
             }
-            let Some(path) = field.foot().path(here, q, vimfps_core::nav::BUDGET / 4) else {
+            let Some(path) = field.foot().path(here, q) else {
                 continue;
             };
             // (Right behind them is worth a longer way.)

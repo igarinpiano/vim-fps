@@ -9,6 +9,7 @@ use super::field::{Field, bearing};
 use super::scene::Streak;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
+use vimfps_core::map::Screen;
 use vimfps_core::math::{Aabb, Vec3};
 use vimfps_core::protocol::{
     Cause, GrenadeState, PickupState, PlayerState, RingState, RosterEntry, Specs, TankState,
@@ -21,6 +22,8 @@ use vimfps_core::{ClientId, ServerMsg};
 
 /// How far anyone is made out (m).
 pub const SIGHT: f32 = 250.0;
+/// More players than this are a great crowd (see `World::place`).
+const GREAT: usize = 500;
 /// Running steps are heard this far, as on the compass.
 pub const STEPS: f32 = 35.0;
 /// Shots and blasts are remembered this long (s).
@@ -129,6 +132,10 @@ pub struct Person {
     fresh: bool,
     /// That it came into sight has been told.
     told: bool,
+    /// What was between them and this player when that was looked at last.
+    screen: Option<Screen>,
+    /// The last roster they were in.
+    listed: u32,
 }
 
 impl Person {
@@ -166,6 +173,8 @@ impl Person {
             fired_at: f64::MIN,
             fresh: true,
             told: false,
+            screen: None,
+            listed: 0,
         }
     }
 
@@ -335,6 +344,7 @@ pub struct World {
     pub to_lobby: bool,
     snap_at: f64,
     snaps: u32,
+    rosters: u32,
 }
 
 impl World {
@@ -414,6 +424,7 @@ impl World {
             to_lobby: false,
             snap_at: 0.0,
             snaps: 0,
+            rosters: 0,
         })
     }
 
@@ -620,7 +631,9 @@ impl World {
         }
     }
 
-    pub fn apply(&mut self, msg: ServerMsg) {
+    /// What the host says. (Everybody is told the same one: hundreds of copies
+    /// of it would keep the machine busy.)
+    pub fn apply(&mut self, msg: &ServerMsg) {
         match msg {
             ServerMsg::Snap {
                 left,
@@ -636,43 +649,43 @@ impl World {
                 to_lobby,
                 ..
             } => {
-                self.left = left;
-                self.to_lobby = to_lobby;
-                self.stage = match (lobby, countdown, intermission) {
+                self.left = *left;
+                self.to_lobby = *to_lobby;
+                self.stage = match (*lobby, *countdown, *intermission) {
                     (true, Some(t), _) => Stage::Countdown(t),
                     (true, None, _) => Stage::Lobby,
                     (_, _, Some(t)) => Stage::Results(t),
                     _ => Stage::Live,
                 };
-                self.me.watching = watching;
+                self.me.watching = *watching;
                 if let Some(m) = me {
                     self.me.hp = m.hp;
-                    self.me.inv = m.inv;
+                    self.me.inv = m.inv.clone();
                     self.me.reload = m.reload;
                     self.me.heal = m.heal;
                     self.me.protect = m.protect;
                     self.me.respawn = m.respawn;
                 }
-                self.grenades = grenades;
-                self.tanks = tanks;
-                self.ring = ring;
+                self.grenades.clone_from(grenades);
+                self.tanks.clone_from(tanks);
+                self.ring.clone_from(ring);
                 self.place(players);
             }
             ServerMsg::Roster { players } => self.roster(players),
-            ServerMsg::Pickups { list } => self.pickups = list,
+            ServerMsg::Pickups { list } => self.pickups.clone_from(list),
             ServerMsg::Shot {
                 id,
                 from,
                 to,
                 vel,
                 gun,
-            } => self.fired(id, [from, to, vel], Sound::Shot(gun)),
+            } => self.fired(*id, [*from, *to, *vel], Sound::Shot(*gun)),
             ServerMsg::Shell { id, from, to, vel } => {
-                self.fired(id, [from, to, vel], Sound::Cannon);
+                self.fired(*id, [*from, *to, *vel], Sound::Cannon);
             }
             ServerMsg::Explode { pos } => {
-                self.blasts.push_back((self.now, pos));
-                self.noise(pos, Sound::Blast);
+                self.blasts.push_back((self.now, *pos));
+                self.noise(*pos, Sound::Blast);
             }
             ServerMsg::Hit {
                 attacker,
@@ -680,18 +693,18 @@ impl World {
                 head,
                 dmg,
                 from,
-            } => self.hit(attacker, victim, head, dmg, from),
+            } => self.hit(*attacker, *victim, *head, *dmg, *from),
             ServerMsg::Kill {
                 killer,
                 victim,
                 cause,
                 head,
                 dist,
-            } => self.killed(killer, victim, &cause, head, dist),
+            } => self.killed(*killer, *victim, cause, *head, *dist),
             ServerMsg::Respawn { pos, .. } => {
                 let was_out = !self.me.alive && self.deaths > 0;
                 self.me.alive = true;
-                self.me.at = pos;
+                self.me.at = *pos;
                 self.me.vel = Vec3::ZERO;
                 self.me.hp = 100.0;
                 self.me.inv = Inventory::spawn();
@@ -708,9 +721,9 @@ impl World {
                     );
                 }
             }
-            ServerMsg::Item { text } => self.tell(Kind::Item, item_text(&text)),
+            ServerMsg::Item { text } => self.tell(Kind::Item, item_text(text)),
             ServerMsg::Chat { from, name, text } => {
-                if from != self.id {
+                if *from != self.id {
                     self.tell(Kind::Chat, format!("{name} says in the chat: \"{text}\""));
                 }
             }
@@ -720,7 +733,7 @@ impl World {
                 } else {
                     Kind::Feed
                 };
-                self.tell(kind, sys_text(&text));
+                self.tell(kind, sys_text(text));
             }
             ServerMsg::MatchStart {
                 respawn,
@@ -730,11 +743,11 @@ impl World {
                 bot_skill,
             } => {
                 self.rules = Rules {
-                    time_limit,
-                    frag_limit,
-                    respawn,
-                    ring,
-                    bot_skill,
+                    time_limit: *time_limit,
+                    frag_limit: *frag_limit,
+                    respawn: *respawn,
+                    ring: *ring,
+                    bot_skill: *bot_skill,
                 };
                 self.result = None;
                 self.stage = Stage::Live;
@@ -752,7 +765,7 @@ impl World {
                 next_in,
                 to_lobby,
             } => {
-                self.to_lobby = to_lobby;
+                self.to_lobby = *to_lobby;
                 let place = ranking
                     .iter()
                     .filter(|r| !r.spectator)
@@ -763,8 +776,8 @@ impl World {
                     Some(i) => format!("the match is over: you came {}, {first} won", i + 1),
                     None => format!("the match is over: {first} won"),
                 };
-                self.stage = Stage::Results(next_in);
-                self.result = Some(ranking);
+                self.stage = Stage::Results(*next_in);
+                self.result = Some(ranking.clone());
                 self.tell(Kind::Phase, text);
             }
             ServerMsg::Welcome { .. }
@@ -775,11 +788,11 @@ impl World {
     }
 
     /// Everyone's places from a snapshot, and who of them is in sight.
-    fn place(&mut self, players: Vec<PlayerState>) {
+    fn place(&mut self, players: &[PlayerState]) {
         let dt = ((self.now - self.snap_at) as f32).clamp(0.03, 0.5);
         self.snap_at = self.now;
         self.snaps = self.snaps.wrapping_add(1);
-        for p in &players {
+        for p in players {
             let at = Vec3::new(p.x, p.y, p.z);
             if p.id == self.id {
                 let step = at - self.me.at;
@@ -791,31 +804,35 @@ impl World {
             }
         }
         let crowd = players.len() > CROWD;
-        let turns = (players.len() as u32 / 32).clamp(3, 12);
+        // (Each looks at each: in a great one less often, and at those near by
+        // in turns, too, but for whom this player has picked out.)
+        let great = players.len() > GREAT;
+        let turns = (players.len() as u32 / 32).clamp(3, if great { 30 } else { 12 });
+        let near = if great { players.len() as u32 / 400 } else { 1 };
         let eye = self.eye();
         let all = self.me.watching;
         let blind = !all && !self.me.alive;
         let mut met = Vec::new();
-        for p in players {
-            if p.id == self.id {
-                continue;
-            }
+        let now = self.now;
+        let mut people = std::mem::take(&mut self.people);
+        // (new: nobody had told of them yet.)
+        let mut look = |p: &PlayerState, e: &mut Person, new: bool| {
             let at = Vec3::new(p.x, p.y, p.z);
-            let was = self.people.get(&p.id);
             // In a crowd those far away are not looked at every time.
             let far = (at - eye).length() > 80.0;
-            let skip = crowd && far && !(self.snaps + p.id).is_multiple_of(turns);
+            let every = if far { turns } else { near };
+            let skip = crowd
+                && !(self.snaps + p.id).is_multiple_of(every)
+                && (far || !self.named.contains(&p.id));
             let (head, body) = if all {
                 (p.alive, p.alive)
             } else if blind || !p.alive {
                 (false, false)
-            } else if let (true, Some(w)) = (skip, was) {
-                (w.visible, w.visible && !w.head_only)
+            } else if skip && !new {
+                (e.visible, e.visible && !e.head_only)
             } else {
-                self.can_see(eye, at, &p)
+                self.can_see(eye, at, p, &mut e.screen)
             };
-            let now = self.now;
-            let e = self.people.entry(p.id).or_insert_with(|| Person::new(p.id));
             if p.alive && !e.alive {
                 // On the field (again): a new life.
                 e.dealt = 0.0;
@@ -866,7 +883,24 @@ impl World {
                 e.last_vel = e.vel;
                 e.trail = Some((now, at));
             }
+        };
+        // (Both are in the order of their numbers.)
+        let mut known = people.iter_mut().peekable();
+        let mut new = Vec::new();
+        for p in players.iter().filter(|p| p.id != self.id) {
+            while known.next_if(|(id, _)| **id < p.id).is_some() {}
+            match known.next_if(|(id, _)| **id == p.id) {
+                Some((_, e)) => look(p, e, false),
+                None => new.push(p),
+            }
         }
+        for p in new {
+            let there = people.contains_key(&p.id);
+            let e = people.entry(p.id).or_insert_with(|| Person::new(p.id));
+            look(p, e, !there);
+        }
+        self.people = people;
+        met.sort_unstable();
         for id in met {
             let here = self.here();
             let p = &self.people[&id];
@@ -882,24 +916,30 @@ impl World {
     }
 
     /// Whether the head and the body of someone at `at` are in a clear line
-    /// from `eye` (no wall, no hill, no tank in between).
-    fn can_see(&self, eye: Vec3, at: Vec3, p: &PlayerState) -> (bool, bool) {
+    /// from `eye` (no wall, no hill, no tank in between): the head only matters
+    /// when the body is not. `screen`: what was in between the last time.
+    fn can_see(
+        &self,
+        eye: Vec3,
+        at: Vec3,
+        p: &PlayerState,
+        screen: &mut Option<Screen>,
+    ) -> (bool, bool) {
         if at.distance(eye) > SIGHT {
             return (false, false);
         }
         let map = &self.field.map;
-        let clear = |to: Vec3| {
-            map.line_of_sight(eye, to) && !self.tank_between(eye, to, [self.me.tank, p.tank])
+        let mut clear = |to: Vec3| {
+            map.line_of_sight_past(eye, to, screen)
+                && !self.tank_between(eye, to, [self.me.tank, p.tank])
         };
         if p.tank.is_some() {
             let any = clear(at + Vec3::new(0.0, 2.2, 0.0)) || clear(at + Vec3::new(0.0, 1.2, 0.0));
             return (any, any);
         }
         let (head, chest) = if p.sneak { (1.22, 0.8) } else { (1.67, 1.2) };
-        (
-            clear(at + Vec3::new(0.0, head, 0.0)),
-            clear(at + Vec3::new(0.0, chest, 0.0)),
-        )
+        let body = clear(at + Vec3::new(0.0, chest, 0.0));
+        (body || clear(at + Vec3::new(0.0, head, 0.0)), body)
     }
 
     /// Whether a tank's hull stands between two points (`skip`: the tanks
@@ -922,30 +962,26 @@ impl World {
             })
     }
 
-    fn roster(&mut self, players: Vec<RosterEntry>) {
-        let ids: Vec<ClientId> = players.iter().map(|p| p.id).collect();
-        self.people.retain(|id, _| ids.contains(id));
-        let playing: Vec<&RosterEntry> = players.iter().filter(|p| !p.spectator).collect();
+    fn roster(&mut self, players: &[RosterEntry]) {
+        let playing = || players.iter().filter(|p| !p.spectator);
         self.rank = (
-            playing
-                .iter()
-                .position(|p| p.id == self.id)
-                .map_or(0, |i| i + 1),
-            playing.len(),
+            playing().position(|p| p.id == self.id).map_or(0, |i| i + 1),
+            playing().count(),
         );
-        self.leader = playing
-            .iter()
+        self.leader = playing()
             .find(|p| p.id != self.id)
             .map(|p| (p.name.clone(), p.kills));
+        self.rosters = self.rosters.wrapping_add(1);
         for r in players {
             if r.id == self.id {
-                self.name = r.name;
+                self.name.clone_from(&r.name);
                 self.kills = r.kills;
                 self.deaths = r.deaths;
                 continue;
             }
             let e = self.people.entry(r.id).or_insert_with(|| Person::new(r.id));
-            e.name = r.name;
+            e.listed = self.rosters;
+            e.name.clone_from(&r.name);
             e.bot = r.bot;
             e.ai = r.ai;
             e.kills = r.kills;
@@ -953,6 +989,8 @@ impl World {
             e.spectator = r.spectator;
             e.out = r.out;
         }
+        // Who is not in it is gone.
+        self.people.retain(|_, p| p.listed == self.rosters);
     }
 
     fn noise(&mut self, pos: Vec3, sound: Sound) {

@@ -8,12 +8,15 @@
 //! each tick the faster time counts.
 
 use crate::ai::{field::Field, film, pilot::Pilot, world::World};
+use crate::post::{Admins, Clients, Line, Post};
+use crate::wire::{Out, WIRE};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use vimfps_core::sim::{MAX_BOTS, TICK_RATE};
+use tokio::sync::mpsc;
+use vimfps_core::sim::TICK_RATE;
 use vimfps_core::{ClientId, Config, PROTOCOL, Room, ServerMsg, Target};
 
 #[derive(clap::Args)]
@@ -35,9 +38,9 @@ const APART: Duration = Duration::from_secs(5);
 /// It is over once ticks take this many times too long, or with so many bots.
 const OVER: f64 = 1.5;
 const MOST: u32 = 5000;
-/// What makes 1000 points: a match with as many bots as a host takes, and a
-/// picture every PACE seconds for AI_REF AI players.
-const BOTS_REF: f64 = MAX_BOTS as f64;
+/// What makes 1000 points: a match with so many bots, and a picture every PACE
+/// seconds for AI_REF AI players. (Not to be changed: points are compared.)
+const BOTS_REF: f64 = 500.0;
 const AI_REF: f64 = 100.0;
 const PACE: f64 = 5.0;
 
@@ -48,6 +51,20 @@ struct Level {
     ms: f64,
     /// The slowest tenth of the ticks.
     slow: f64,
+    /// The slowest one.
+    worst: f64,
+}
+
+/// What a match full of people takes, each with a picture of it of their own.
+#[derive(Serialize, Clone, Copy)]
+struct People {
+    people: u32,
+    bots: u32,
+    /// A tick (ms), with what everybody is told.
+    ms: f64,
+    worst: f64,
+    /// What goes out to all of them (Mbit/s).
+    mbits: f64,
 }
 
 #[derive(Serialize)]
@@ -57,6 +74,7 @@ struct Report {
     cores: usize,
     os: String,
     levels: Vec<Level>,
+    people: People,
     /// So many bots at 60 ticks a second, on average.
     bots: f64,
     /// ... and in the slowest moments, too.
@@ -80,6 +98,7 @@ fn sum_up(bots: u32, mut took: Vec<f64>) -> Level {
         bots,
         ms: mean(&took),
         slow: mean(&took[last..]),
+        worst: took.last().copied().unwrap_or(0.0),
     }
 }
 
@@ -153,6 +172,7 @@ struct Once {
 /// say is written down as for a player at the other end of a connection.
 fn levels(mut each: impl FnMut(&Level)) -> Vec<Level> {
     let mut room = Room::bench(SEED);
+    room.hands = vimfps_core::crew::cores();
     let _ = room.join_as("bench", None, PROTOCOL, true, false);
     room.drain();
     let tick = |room: &mut Room| {
@@ -202,6 +222,57 @@ fn levels(mut each: impl FnMut(&Level)) -> Vec<Level> {
     out
 }
 
+/// As many people as a host takes, and as many bots. (Nobody steers them:
+/// they are shot, and come back.) What they are told is made as a host makes
+/// it, for pages that read the short form.
+fn people() -> People {
+    const PEOPLE: u32 = 100;
+    let mut room = Room::bench(SEED);
+    room.cfg.max_players = PEOPLE as usize;
+    room.hands = vimfps_core::crew::cores();
+    let mut clients = Clients::new();
+    let mut ends = Vec::new();
+    for _ in 0..PEOPLE {
+        if let Ok(id) = room.join_as("bench", None, PROTOCOL, false, false) {
+            let (tx, rx) = mpsc::channel(1000);
+            clients.insert(id, Line::far(tx, WIRE));
+            ends.push(rx);
+        }
+    }
+    room.crowd(PEOPLE);
+    let (mut post, mut admins) = (Post::default(), Admins::new());
+    let mut tick = |ends: &mut Vec<mpsc::Receiver<Out>>| {
+        let from = Instant::now();
+        room.tick(DT);
+        let said = room.drain();
+        post.deliver(&room, &mut clients, &mut admins, said);
+        let ms = from.elapsed().as_secs_f64() * 1000.0;
+        let mut bytes = 0;
+        for end in ends {
+            while let Ok(out) = end.try_recv() {
+                bytes += match out {
+                    Out::Text(t) => t.len(),
+                    Out::Packed(b) => b.len(),
+                };
+            }
+        }
+        (ms, bytes)
+    };
+    for _ in 0..WARM {
+        tick(&mut ends);
+    }
+    let all: Vec<(f64, usize)> = (0..TICKS * 4).map(|_| tick(&mut ends)).collect();
+    let bytes: usize = all.iter().map(|t| t.1).sum();
+    let l = sum_up(PEOPLE, all.iter().map(|t| t.0).collect());
+    People {
+        people: PEOPLE,
+        bots: PEOPLE,
+        ms: l.ms,
+        worst: l.worst,
+        mbits: bytes as f64 * 8.0 / 1e6 / (all.len() as f64 * DT as f64),
+    }
+}
+
 /// Pictures drawn in a second, by as many hands as a host has.
 fn pictures(secs: f64) -> f64 {
     let mut room = Room::new(Config {
@@ -219,7 +290,7 @@ fn pictures(secs: f64) -> f64 {
             room.tick(DT);
             for (to, m) in room.drain() {
                 if to == Target::All || to == Target::One(id) {
-                    pilot.recv(m);
+                    pilot.recv(&m);
                 }
             }
             for m in pilot.tick(DT) {
@@ -322,10 +393,11 @@ fn bar(l: &Level) -> String {
 fn row(l: &Level) -> String {
     let times = (1000.0 / l.ms.max(1e-3)).round();
     format!(
-        "{:>6} {:>7.1} {:>7.1} {:>7}  {}",
+        "{:>6} {:>7.1} {:>7.1} {:>7.1} {:>7}  {}",
         l.bots,
         l.ms,
         l.slow,
+        l.worst,
         times,
         bar(l)
     )
@@ -359,10 +431,11 @@ pub fn run(args: &BenchArgs) -> i32 {
     }
     say("");
     say(
-        "   bot    平均  遅い時   回/秒  1 回の計算にかかる時間  █ 平均  ░ 遅い時 (遅いほうの 1 割)",
+        "   bot    平均  遅い時    最大   回/秒  1 回の計算にかかる時間  █ 平均  ░ 遅い時 (遅いほうの 1 割)",
     );
     let levels = levels(|l| say(&row(l)));
     say("");
+    let people = people();
     say("AI に渡す画像を描いています…");
     let pictures = (0..3).map(|_| pictures(1.5)).fold(0.0, f64::max);
     let bots = carries(&levels, |l| l.ms);
@@ -374,6 +447,7 @@ pub fn run(args: &BenchArgs) -> i32 {
         os,
         score: score(bots, smooth, pictures),
         levels,
+        people,
         bots,
         smooth,
         pictures,
@@ -386,6 +460,10 @@ pub fn run(args: &BenchArgs) -> i32 {
     say(&format!(
         "滑らかなのは     {}  (遅い時でも 1 秒に 60 回)",
         count(r.smooth)
+    ));
+    say(&format!(
+        "人が {} 人いると  1 回 {:.1} ms、いちばん遅い 1 回 {:.1} ms、送る量 {:.0} Mbit/s  (bot も {} 体)",
+        people.people, people.ms, people.worst, people.mbits, people.bots
     ));
     say(&format!(
         "AI に渡す画像    1 秒に {:.1} 枚  (5 秒に 1 枚ずつなら、AI {})",
@@ -423,6 +501,7 @@ mod tests {
                 bots: n,
                 ms,
                 slow: ms * 1.5,
+                worst: ms * 2.0,
             });
             n = next(n);
         }
@@ -480,7 +559,12 @@ mod tests {
 
     #[test]
     fn the_graph_shows_where_it_ends() {
-        let l = |ms, slow| Level { bots: 10, ms, slow };
+        let l = |ms, slow| Level {
+            bots: 10,
+            ms,
+            slow,
+            worst: slow,
+        };
         let end = bar(&l(1.0, 2.0)).chars().position(|c| c == '│');
         assert_eq!(end, Some(30));
         // (Past the line it is covered.)
@@ -508,5 +592,14 @@ mod tests {
         };
         let one = run();
         assert!(one.len() > 10_000 && one == run());
+    }
+
+    /// `cargo test --release -p vimfps what_people_take -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn what_people_take() {
+        for _ in 0..3 {
+            println!("{}", serde_json::to_string(&people()).unwrap());
+        }
     }
 }

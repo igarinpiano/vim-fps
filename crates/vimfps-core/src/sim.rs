@@ -3,10 +3,12 @@
 
 use crate::map::{Map, PickupKind};
 use crate::math::{Aabb, Vec3, ray_sphere, wrap_angle};
+use crate::nav::NavGrid;
 use crate::protocol::*;
 use crate::rng::Rng;
 use crate::weapons::*;
 use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
 
 pub const TICK_RATE: f32 = 60.0;
 pub const SNAP_RATE: f32 = 20.0;
@@ -35,17 +37,22 @@ pub const CHAT_MAX: usize = 120;
 pub const WEAPON_RESPAWN: f32 = 30.0;
 pub const ITEM_RESPAWN: f32 = 20.0;
 pub const DROP_TTL: f32 = 30.0;
-/// Most bots a room holds. A host keeps up at 60 ticks a second to about
-/// 150 (≈0.1 ms a bot a tick); past that the match slows down, and at 500
-/// it runs at about 40 % speed (and each snapshot is ~60 KB a player).
-pub const MAX_BOTS: u32 = 500;
+/// Most bots a room holds: a little more than a machine with 4 cores keeps up
+/// with at 60 ticks a second (about 1800; `vimfps bench` says how many it is
+/// on this one). Past that the match slows down.
+pub const MAX_BOTS: u32 = 2000;
 /// More players than this (people and bots) make a crowd: the roster and the
 /// pickups are sent at most every CROWD_LIST_EVERY seconds.
 pub const CROWD: usize = 32;
 pub const CROWD_LIST_EVERY: f32 = 0.5;
 
+/// So many bots that it pays to have others help them look (crew.rs), and how
+/// many are looked after together.
+const MANY_LOOK: usize = 150;
+const LOOK_TOGETHER: usize = 16;
+
 /// Most bots in the browser (it simulates and draws the match itself).
-pub const MAX_BOTS_BROWSER: u32 = 100;
+pub const MAX_BOTS_BROWSER: u32 = 1000;
 
 /// Most bots this room takes: the browser's practice has its own limit.
 pub fn bot_cap(cfg: &Config) -> u32 {
@@ -366,7 +373,7 @@ pub fn bot_skill(level: u8) -> BotSkill {
 /// the rack.
 pub const RANGE_RESPAWN: f32 = 1.0;
 /// How many spectators may watch at once (on top of max_players).
-pub const MAX_SPECTATORS: usize = 200;
+pub const MAX_SPECTATORS: usize = 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
@@ -419,6 +426,18 @@ struct Bot {
     path_fail: f32,
     /// Plan a route at the next chance (it got stuck).
     replan: bool,
+    /// On foot and on its way somewhere (not aiming or waiting), and whether
+    /// it still has to turn that way.
+    going: bool,
+    turning: bool,
+    /// For so long it has not got on all the same; and where it was a moment
+    /// ago, and how long that is.
+    held: f32,
+    mark: (Vec3, f32),
+    /// Where it was held up last, and for how much longer it looks where it
+    /// goes, whatever its skill.
+    held_at: Vec3,
+    wary: f32,
     /// Hurt, it went behind a tank: that spot, and how much longer to stay
     /// there once the enemy is out of sight (strong bots).
     cover: Option<(Vec3, f32)>,
@@ -567,6 +586,173 @@ struct Ring {
     acc: f32,
 }
 
+/// Everybody alive, as the bots look at them: column by column (in the order
+/// of their ids), so that going through them all takes no time.
+#[derive(Clone, Default)]
+struct Crowd {
+    id: Vec<ClientId>,
+    /// Their chests.
+    x: Vec<f32>,
+    y: Vec<f32>,
+    z: Vec<f32>,
+    /// Whether their steps can be heard.
+    runs: Vec<bool>,
+    vel: Vec<Vec3>,
+    tank: Vec<Option<u32>>,
+}
+
+impl Crowd {
+    fn new<'a>(players: impl Iterator<Item = &'a Player>) -> Crowd {
+        let mut c = Crowd::default();
+        for p in players {
+            c.id.push(p.id);
+            c.x.push(0.0);
+            c.y.push(0.0);
+            c.z.push(0.0);
+            c.runs.push(false);
+            c.vel.push(Vec3::ZERO);
+            c.tank.push(None);
+            c.set(c.id.len() - 1, p);
+        }
+        c
+    }
+
+    fn set(&mut self, k: usize, p: &Player) {
+        let sneak = p.input.sneak;
+        let chest = p.pos + Vec3::new(0.0, if sneak { 0.8 } else { 1.2 }, 0.0);
+        (self.x[k], self.y[k], self.z[k]) = (chest.x, chest.y, chest.z);
+        self.runs[k] = !sneak && p.vel.length_xz() > 3.0;
+        self.vel[k] = p.vel;
+        self.tank[k] = p.tank;
+    }
+
+    /// How that one is now. `changed`: where it was and is, if that is not the
+    /// same to whoever looks.
+    fn update(&mut self, p: &Player, changed: &mut Vec<Vec3>) {
+        let Ok(k) = self.id.binary_search(&p.id) else {
+            return;
+        };
+        let is = |c: &Crowd| (c.chest(k), c.runs[k], c.vel[k], c.tank[k]);
+        let was = is(self);
+        self.set(k, p);
+        let now = is(self);
+        if now != was {
+            changed.extend([was.0, now.0]);
+        }
+    }
+
+    fn chest(&self, k: usize) -> Vec3 {
+        Vec3::new(self.x[k], self.y[k], self.z[k])
+    }
+
+    /// Everybody within `reach` of `eye`: who, and how far away.
+    fn around(&self, eye: Vec3, reach: f32, mut see: impl FnMut(usize, f32)) {
+        // (Sixteen at a time: the compiler turns that into a few steps.)
+        const MANY: usize = 16;
+        let parts = self.x.chunks(MANY).zip(self.y.chunks(MANY));
+        for (c, ((x, y), z)) in parts.zip(self.z.chunks(MANY)).enumerate() {
+            let mut far = [0.0f32; MANY];
+            for (((f, x), y), z) in far.iter_mut().zip(x).zip(y).zip(z) {
+                *f = (Vec3::new(*x, *y, *z) - eye).length();
+            }
+            for (k, d) in far.iter().enumerate().take(x.len()) {
+                if *d <= reach {
+                    see(c * MANY + k, *d);
+                }
+            }
+        }
+    }
+}
+
+/// What there is to be seen and heard, for whoever looks.
+struct Scene<'a> {
+    map: &'a Map,
+    tanks: &'a [Tank],
+    crowd: &'a Crowd,
+}
+
+/// Who looks: from where, how far, and out of which tank.
+#[derive(Clone, Copy)]
+struct Looker {
+    id: ClientId,
+    eye: Vec3,
+    sight: f32,
+    tank: Option<u32>,
+}
+
+/// What a bot sees and hears.
+#[derive(Clone, Copy, Default)]
+struct Noticed {
+    /// Who, where (the chest) and how far away.
+    seen: Option<(ClientId, Vec3, f32)>,
+    seen_vel: Vec3,
+    seen_in_tank: bool,
+    steps: Option<(Vec3, f32)>,
+}
+
+impl Scene<'_> {
+    /// What a bot sees and hears: the nearest visible enemy within its sight,
+    /// and the nearest running one close by, heard even without a line of
+    /// sight.
+    fn notice(&self, me: &Looker) -> Noticed {
+        let Looker { eye, sight, .. } = *me;
+        let crowd = self.crowd;
+        let mut out = Noticed::default();
+        let mut near: Vec<(f32, usize)> = Vec::new();
+        let mut closest = f32::MAX;
+        crowd.around(eye, sight.max(BOT_FOOTSTEPS), |k, d| {
+            if crowd.id[k] == me.id {
+                return;
+            }
+            if d < BOT_FOOTSTEPS && crowd.runs[k] && d < closest {
+                closest = d;
+                out.steps = Some((crowd.chest(k), d));
+            }
+            if d <= sight {
+                near.push((d, k));
+            }
+        });
+        // The nearest first (of two as near, the later one): the first one in
+        // sight is the one.
+        near.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
+        for (d, k) in near {
+            let chest = crowd.chest(k);
+            if self.map.line_of_sight(eye, chest)
+                && !tank_between(self.tanks, eye, chest, [me.tank, crowd.tank[k]])
+            {
+                out.seen = Some((crowd.id[k], chest, d));
+                out.seen_vel = crowd.vel[k];
+                out.seen_in_tank = crowd.tank[k].is_some();
+                break;
+            }
+        }
+        out
+    }
+}
+
+/// Whether a tank's hull stands on the line from `a` to `b` (bots do not see
+/// through one). `skip`: tanks to leave out (the ones the two ends sit in).
+fn tank_between(tanks: &[Tank], a: Vec3, b: Vec3, skip: [Option<u32>; 2]) -> bool {
+    let d = b - a;
+    let len = d.length();
+    if len < 1e-4 {
+        return false;
+    }
+    let dir = d * (1.0 / len);
+    let r = TANK_RADIUS * 0.85;
+    tanks
+        .iter()
+        .filter(|t| t.alive && !skip.contains(&Some(t.id)))
+        .any(|t| {
+            Aabb::new(
+                t.pos + Vec3::new(-r, 0.0, -r),
+                t.pos + Vec3::new(r, TANK_HEIGHT, r),
+            )
+            .ray(a, dir, len)
+            .is_some()
+        })
+}
+
 /// What a bullet or shell met.
 #[derive(Debug, Clone, Copy)]
 enum Struck {
@@ -589,7 +775,10 @@ struct Grenade {
 #[derive(Clone)]
 pub struct Room {
     pub cfg: Config,
-    pub map: Map,
+    pub map: Arc<Map>,
+    /// How many cores it may take for what can be shared out (crew.rs). What
+    /// happens in the match is the same with any number.
+    pub hands: usize,
     rng: Rng,
     players: BTreeMap<ClientId, Player>,
     next_id: ClientId,
@@ -621,8 +810,10 @@ pub struct Room {
     bots_wanted: u32,
     /// How the admin wants the bots numbered.
     bot_order: BotOrder,
-    /// Walking routes for bots (built from the map on first use).
-    nav: std::sync::OnceLock<crate::nav::NavGrid>,
+    /// Routes for bots, on foot and in a tank (built from the map with the
+    /// first bot).
+    nav: OnceLock<NavGrid>,
+    nav_tank: OnceLock<NavGrid>,
 }
 
 /// How a bot stands for rounds.
@@ -806,7 +997,8 @@ impl Room {
             },
             bot_order: BotOrder::default(),
             cfg,
-            map,
+            map: Arc::new(map),
+            hands: 1,
             players: BTreeMap::new(),
             next_id: 1,
             next_obj,
@@ -827,7 +1019,8 @@ impl Room {
             roster_wait: 0.0,
             pickups_wait: 0.0,
             out: Vec::new(),
-            nav: std::sync::OnceLock::new(),
+            nav: OnceLock::new(),
+            nav_tank: OnceLock::new(),
         };
         room.reset_field();
         room.sync_bots();
@@ -1192,30 +1385,6 @@ impl Room {
         }
     }
 
-    /// Whether a tank's hull stands on the line from `a` to `b` (bots do not
-    /// see through one). `skip`: tanks to leave out (the ones the two ends
-    /// sit in).
-    fn tank_between(&self, a: Vec3, b: Vec3, skip: [Option<u32>; 2]) -> bool {
-        let d = b - a;
-        let len = d.length();
-        if len < 1e-4 {
-            return false;
-        }
-        let dir = d * (1.0 / len);
-        let r = TANK_RADIUS * 0.85;
-        self.tanks
-            .iter()
-            .filter(|t| t.alive && !skip.contains(&Some(t.id)))
-            .any(|t| {
-                Aabb::new(
-                    t.pos + Vec3::new(-r, 0.0, -r),
-                    t.pos + Vec3::new(r, TANK_HEIGHT, r),
-                )
-                .ray(a, dir, len)
-                .is_some()
-            })
-    }
-
     /// What a segment from `from` along `dir` (length `max`) meets first
     /// among players and tanks: (distance, what). Drivers sit inside their
     /// tank; `owner` and its own tank are passed through.
@@ -1511,6 +1680,12 @@ impl Room {
         self.players.get(&id).is_some_and(Player::watching)
     }
 
+    /// Whether this one is shown the match from outside: who only watches, and
+    /// everybody in the waiting room.
+    pub fn watches(&self, id: ClientId) -> bool {
+        self.lobby || self.is_watching(id)
+    }
+
     fn sys(&mut self, text: String) {
         self.send(Target::All, ServerMsg::Sys { text });
     }
@@ -1707,6 +1882,13 @@ impl Room {
     /// A new bot of this skill (None: the room's), on the field at once
     /// (in the waiting room: when the match starts).
     fn add_bot(&mut self, level: Option<u8>) -> ClientId {
+        // (Now, and not in the middle of the match.)
+        if !self.cfg.range {
+            on_foot(&self.nav, &self.map);
+            if !self.tanks.is_empty() {
+                by_tank(&self.nav_tank, &self.map);
+            }
+        }
         let id = self.alloc_id();
         let count = self.players.values().filter(|p| p.bot.is_some()).count();
         let mut n = count + 1;
@@ -1739,6 +1921,12 @@ impl Room {
             path_check: 0.0,
             path_fail: 0.0,
             replan: false,
+            going: false,
+            turning: false,
+            held: 0.0,
+            mark: (Vec3::ZERO, 0.0),
+            held_at: Vec3::ZERO,
+            wary: 0.0,
             cover: None,
             throw_cd: 0.0,
             heard: None,
@@ -1863,29 +2051,8 @@ impl Room {
                 points = self.map.spawns.clone();
             }
         }
-        let mut best = points[0];
-        let mut best_score = f32::MIN;
-        for s in &points {
-            let d = others
-                .iter()
-                .map(|o| o.distance(*s))
-                .fold(1000.0f32, f32::min);
-            let chest = *s + Vec3::new(0.0, 1.2, 0.0);
-            let seen = !self.cfg.range
-                && others.iter().any(|o| {
-                    o.distance(*s) < SPAWN_SIGHT
-                        && self.map.line_of_sight(*o + Vec3::new(0.0, 1.6, 0.0), chest)
-                });
-            // Right next to someone: only when there is nowhere else.
-            let crowded = !self.cfg.range && d < SPAWN_GAP;
-            let score = d + self.rng.range(0.0, jitter)
-                - if seen { 1000.0 } else { 0.0 }
-                - if crowded { 2000.0 } else { 0.0 };
-            if score > best_score {
-                best_score = score;
-                best = *s;
-            }
-        }
+        let luck: Vec<f32> = points.iter().map(|_| self.rng.range(0.0, jitter)).collect();
+        let mut best = self.best_spawn(&points, &luck, &others);
         let mut yaw = best.x.atan2(best.z);
         if self.cfg.range {
             // The bench faces down the range (-Z); dummies face the bench.
@@ -1918,12 +2085,60 @@ impl Room {
                 b.target = None;
                 b.wander_timer = 0.0;
                 b.last_pos = best;
+                b.path.clear();
+                b.going = false;
             }
             let bot = p.bot.is_some();
             if !bot {
                 self.send(Target::One(id), ServerMsg::Respawn { pos: best, yaw });
             }
         }
+    }
+
+    /// The spot to come back at: far from the `others`, with `luck` metres
+    /// more for each, and in nobody's sight if there is such a one.
+    fn best_spawn(&self, points: &[Vec3], luck: &[f32], others: &[Vec3]) -> Vec3 {
+        // What each is worth if nobody sees it: being seen only takes away.
+        let mut worth: Vec<(f32, usize, f32, f32)> = points
+            .iter()
+            .zip(luck)
+            .enumerate()
+            .map(|(i, (s, luck))| {
+                let d = others
+                    .iter()
+                    .map(|o| o.distance(*s))
+                    .fold(1000.0f32, f32::min);
+                // Right next to someone: only when there is nowhere else.
+                let crowded = !self.cfg.range && d < SPAWN_GAP;
+                let (d, less) = (d + luck, if crowded { 2000.0 } else { 0.0 });
+                (d - less, i, d, less)
+            })
+            .collect();
+        worth.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut best = (f32::MIN, usize::MAX);
+        for (most, i, d, less) in worth {
+            // None of the rest can be better. (Who looks where is what takes
+            // the time.)
+            if most < best.0 {
+                break;
+            }
+            let chest = points[i] + Vec3::new(0.0, 1.2, 0.0);
+            // (Those near by first: who sees it is mostly one of them.)
+            let sees = |near: bool| {
+                others.iter().any(|o| {
+                    let d = o.distance(points[i]);
+                    (d < 70.0) == near
+                        && d < SPAWN_SIGHT
+                        && self.map.line_of_sight(*o + Vec3::new(0.0, 1.6, 0.0), chest)
+                })
+            };
+            let seen = !self.cfg.range && (sees(true) || sees(false));
+            let score = d - if seen { 1000.0 } else { 0.0 } - less;
+            if score > best.0 || (score == best.0 && i < best.1) {
+                best = (score, i);
+            }
+        }
+        points[best.1]
     }
 
     pub fn handle(&mut self, id: ClientId, msg: ClientMsg) {
@@ -3132,9 +3347,14 @@ impl Room {
             if p.id == id || !p.alive {
                 continue;
             }
+            // (They go on toward what they have just heard, unless this is
+            // nearer: turning to every shot there is they get nowhere.)
+            let far = p.pos.distance(eye);
             if let Some(b) = &mut p.bot
                 && b.target.is_none()
-                && p.pos.distance(eye) < BOT_HEARING
+                && far < BOT_HEARING
+                && b.heard
+                    .is_none_or(|(at, left)| left < 3.0 || far < p.pos.distance(at))
             {
                 b.heard = Some((eye, 5.0));
             }
@@ -3459,7 +3679,7 @@ impl Room {
             id,
             version: crate::VERSION.into(),
             protocol: PROTOCOL,
-            map: Box::new(self.map.clone()),
+            map: Box::new(Map::clone(&self.map)),
             time_limit: self.cfg.time_limit,
             frag_limit: self.cfg.frag_limit,
             practice: self.cfg.practice,
@@ -3524,7 +3744,7 @@ impl Room {
     }
 
     fn snapshot(&mut self) {
-        let players: Vec<PlayerState> = self
+        let players: Arc<[PlayerState]> = self
             .players
             .values()
             .filter(|p| !p.spectator)
@@ -3548,10 +3768,18 @@ impl Room {
                 tank: p.tank,
             })
             .collect();
+        let humans: Vec<ClientId> = self
+            .players
+            .values()
+            .filter(|p| p.bot.is_none())
+            .map(|p| p.id)
+            .collect();
         // Those watching also see everyone's health, how far they zoom and
         // what they are at.
-        let watched: Vec<PlayerState> = players
+        let all = self.cfg.practice || humans.iter().any(|id| self.watches(*id));
+        let watched: Arc<[PlayerState]> = players
             .iter()
+            .filter(|_| all)
             .map(|st| {
                 let p = &self.players[&st.id];
                 PlayerState {
@@ -3567,15 +3795,9 @@ impl Room {
         let grenades = self.grenade_states();
         let tanks = self.tank_states();
         let ring = self.ring_state();
-        let humans: Vec<ClientId> = self
-            .players
-            .values()
-            .filter(|p| p.bot.is_none())
-            .map(|p| p.id)
-            .collect();
         for id in humans {
             let p = &self.players[&id];
-            if p.watching() || self.lobby {
+            if self.watches(id) {
                 self.out.push((
                     Target::One(id),
                     ServerMsg::Snap {
@@ -3634,12 +3856,63 @@ impl Room {
             .filter(|p| p.bot.is_some() && p.alive)
             .map(|p| p.id)
             .collect();
-        for id in ids {
-            self.think_bot(id, dt);
+        let mut crowd = Crowd::new(self.players.values().filter(|p| p.alive));
+        // With many of them all look at once first, and then they act one after
+        // the other. Whoever was near one that has changed by then looks again.
+        let mut looks = Vec::new();
+        if self.hands > 1 && ids.len() >= MANY_LOOK {
+            let all: Vec<Looker> = ids.iter().map(|id| self.looker(*id)).collect();
+            let (map, tanks, then) = (self.map.clone(), self.tanks.clone(), crowd.clone());
+            let many = ids.len().div_ceil(LOOK_TOGETHER);
+            let parts = crate::crew::share(self.hands, many, move |k| {
+                let scene = Scene {
+                    map: &map,
+                    tanks: &tanks,
+                    crowd: &then,
+                };
+                let some = all.iter().skip(k * LOOK_TOGETHER).take(LOOK_TOGETHER);
+                some.map(|l| scene.notice(l)).collect::<Vec<_>>()
+            });
+            looks = parts.concat();
+        }
+        let mut changed: Vec<Vec3> = Vec::new();
+        for (k, id) in ids.into_iter().enumerate() {
+            let me = self.looker(id);
+            let reach = me.sight.max(BOT_FOOTSTEPS) + 0.1;
+            let far = |at: &Vec3| at.distance(me.eye) > reach;
+            let noticed = match looks.get(k) {
+                Some(l) if changed.iter().all(far) => *l,
+                _ => {
+                    let scene = Scene {
+                        map: &self.map,
+                        tanks: &self.tanks,
+                        crowd: &crowd,
+                    };
+                    scene.notice(&me)
+                }
+            };
+            self.think_bot(id, dt, noticed);
+            // (Whoever thinks after it sees it as it is now.)
+            crowd.update(&self.players[&id], &mut changed);
         }
     }
 
-    fn think_bot(&mut self, id: ClientId, dt: f32) {
+    fn looker(&self, id: ClientId) -> Looker {
+        let p = &self.players[&id];
+        Looker {
+            id,
+            eye: p.pos + Vec3::new(0.0, 1.6, 0.0),
+            sight: self.skill_of(p).sight,
+            tank: p.tank,
+        }
+    }
+
+    fn skill_of(&self, p: &Player) -> BotSkill {
+        let own = p.bot.as_ref().and_then(|b| b.level);
+        bot_skill(own.unwrap_or(self.cfg.bot_skill))
+    }
+
+    fn think_bot(&mut self, id: ClientId, dt: f32, noticed: Noticed) {
         let me = &self.players[&id];
         if let Some((home, strafe)) = me.bot.as_ref().unwrap().dummy {
             // Practice dummy: face the bench; strafing ones walk ±strafe m.
@@ -3671,12 +3944,7 @@ impl Room {
             return;
         }
         let eye = me.pos + Vec3::new(0.0, 1.6, 0.0);
-        let skill = bot_skill(
-            me.bot
-                .as_ref()
-                .and_then(|b| b.level)
-                .unwrap_or(self.cfg.bot_skill),
-        );
+        let skill = self.skill_of(me);
         // In a tank: its hull's heading, and shells instead of bullets.
         let hull = me
             .tank
@@ -3721,36 +3989,12 @@ impl Room {
         } else {
             Vec::new()
         };
-        // Nearest visible enemy within its sight; the nearest running one
-        // close by is heard even without a line of sight.
-        let mut seen: Option<(ClientId, Vec3, f32)> = None;
-        let mut seen_vel = Vec3::ZERO;
-        let mut seen_in_tank = false;
-        let mut steps: Option<(Vec3, f32)> = None;
-        for o in self.players.values() {
-            if o.id == id || !o.alive {
-                continue;
-            }
-            let chest = o.pos + Vec3::new(0.0, if o.input.sneak { 0.8 } else { 1.2 }, 0.0);
-            let d = chest.distance(eye);
-            if d < BOT_FOOTSTEPS
-                && !o.input.sneak
-                && o.vel.length_xz() > 3.0
-                && steps.is_none_or(|s| s.1 > d)
-            {
-                steps = Some((chest, d));
-            }
-            if d > skill.sight || seen.is_some_and(|s| s.2 < d) {
-                continue;
-            }
-            if self.map.line_of_sight(eye, chest)
-                && !self.tank_between(eye, chest, [me.tank, o.tank])
-            {
-                seen = Some((o.id, chest, d));
-                seen_vel = o.vel;
-                seen_in_tank = o.tank.is_some();
-            }
-        }
+        let Noticed {
+            seen,
+            seen_vel,
+            seen_in_tank,
+            steps,
+        } = noticed;
         // Hurt with no medkit on it: a medkit lying nearby is worth a detour.
         let medkit = if me.hp < BOT_SEEK_MEDKIT && me.inv.medkits == 0 {
             self.pickups
@@ -3848,28 +4092,18 @@ impl Room {
             b.wander_timer = 20.0;
         }
         b.wander_timer -= dt;
+        // In a tank: does it get anywhere?
         b.stuck_timer += dt;
         if b.stuck_timer > 2.0 {
-            if pos.distance(b.last_pos) < 1.0 {
+            if driving && pos.distance(b.last_pos) < 1.0 {
                 b.stuck_n = b.stuck_n.saturating_add(1);
                 if seen.is_none() {
-                    if driving {
-                        // A tank has no routes (it does not fit through
-                        // doors): try by another waypoint for a while.
-                        b.wander_timer = 0.0;
-                        b.detour = 4.0;
-                    } else {
-                        // Something is in the way: work out the way round.
-                        // Still stuck on a route (a tank or a player in the
-                        // way, no route at all): somewhere else for a while.
-                        b.replan = true;
-                        if b.stuck_n >= 2 || !b.path.is_empty() || b.path_fail > 0.0 {
-                            b.wander_timer = 0.0;
-                            b.detour = 4.0;
-                        }
-                        b.path.clear();
-                        b.no_tank = 20.0;
-                    }
+                    // Something is in the way: try by another waypoint for a
+                    // while.
+                    b.replan = true;
+                    b.path.clear();
+                    b.wander_timer = 0.0;
+                    b.detour = 4.0;
                 }
             } else {
                 b.stuck_n = 0;
@@ -3877,12 +4111,31 @@ impl Room {
             b.stuck_timer = 0.0;
             b.last_pos = pos;
             // A tank that will not come free is left behind.
-            if driving && b.stuck_n >= 3 && seen.is_none() {
+            if b.stuck_n >= 3 && seen.is_none() {
                 b.stuck_n = 0;
                 b.no_tank = 25.0;
                 want_use = true;
             }
         }
+        // On foot: the same, and at once.
+        b.wary = (b.wary - dt).max(0.0);
+        let careful = skill.plans || b.wary > 0.0;
+        if b.held_up(pos, p.vel.length_xz(), careful, dt) {
+            b.replan = true;
+            b.path.clear();
+            b.path_fail = 0.0;
+            // Here again: no way round it (or one that is on no map). Then
+            // somewhere else.
+            if b.wary > 0.0 && (pos - b.held_at).length_xz() < 1.5 {
+                b.wander_timer = 0.0;
+                b.detour = 4.0;
+                b.no_tank = 20.0;
+            }
+            b.held_at = pos;
+            b.wary = 8.0;
+        }
+        b.going = false;
+        let careful = skill.plans || b.wary > 0.0;
         b.no_tank = (b.no_tank - dt).max(0.0);
         b.detour = (b.detour - dt).max(0.0);
         b.throw_cd = (b.throw_cd - dt).max(0.0);
@@ -3973,11 +4226,9 @@ impl Room {
                 // out of rounds, its far side is cover.
                 let enemy = chest;
                 let fall_back = if dry && !throwing {
-                    let nav = self
-                        .nav
-                        .get_or_init(|| crate::nav::NavGrid::build(&self.map));
+                    let nav = on_foot(&self.nav, &self.map);
                     let goal = ammo_goal.map(|(g, _)| g).unwrap_or(b.waypoint);
-                    Some(route(nav, b, pos, goal, skill.plans, dt))
+                    Some(route(nav, b, pos, goal, careful, dt))
                 } else if !skill.tactics || driving || dist < 8.0 {
                     None
                 } else if let Some((t, d)) =
@@ -4020,14 +4271,19 @@ impl Room {
                     b.throw_cd = 3.5;
                 }
                 if let Some(goal) = fall_back {
-                    let d = goal - pos;
-                    if d.length_xz() > 0.8 {
-                        let want = (-d.x).atan2(-d.z);
-                        let dy = wrap_angle(want - p.yaw);
-                        let step = 6.0 * dt;
-                        p.yaw = wrap_angle(p.yaw + dy.clamp(-step, step));
+                    if (goal - pos).length_xz() > 0.8 {
+                        // (By the way round, if something is in between.)
+                        let to = if dry {
+                            goal
+                        } else {
+                            let nav = on_foot(&self.nav, &self.map);
+                            route(nav, b, pos, goal, careful, dt)
+                        };
+                        let to = round_tanks(&self.tanks, pos, to, goal);
+                        let mz;
+                        (p.yaw, mz) = b.walk(&self.map, pos, p.yaw, to, 6.0 * dt, careful);
                         p.input = InputState {
-                            mz: if dy.abs() < 0.8 { 1 } else { 0 },
+                            mz,
                             ..Default::default()
                         };
                     } else if !dry {
@@ -4046,7 +4302,13 @@ impl Room {
                         p.input = InputState::default();
                     }
                 } else if let Some(h) = hull
-                    && (dist < 14.0 || (dist > 90.0 && !aimed))
+                    && (dist < 14.0
+                        || (dist > 90.0
+                            && !aimed
+                            && !self.map.blocked(
+                                pos + Vec3::new(-h.sin(), 0.0, -h.cos()) * 0.6,
+                                TANK_RADIUS,
+                            )))
                 {
                     // Too close for the gun (its own blast): run them over.
                     let (mx, mz) = drive(h, want_yaw);
@@ -4055,7 +4317,8 @@ impl Room {
                         mz,
                         ..Default::default()
                     };
-                } else if dist > 90.0 && !aimed {
+                } else if dist > 90.0 && !aimed && gets_on(&self.map, pos, p.yaw, chest) {
+                    (b.going, b.turning) = (true, false);
                     p.input = InputState {
                         mz: 1,
                         ..Default::default()
@@ -4101,24 +4364,28 @@ impl Room {
                         .or(tank_goal)
                         .unwrap_or(b.waypoint),
                 };
-                // On foot: by the way round when something is in between.
-                let goal = if driving {
-                    goal
-                } else {
-                    let nav = self
-                        .nav
-                        .get_or_init(|| crate::nav::NavGrid::build(&self.map));
-                    route(nav, b, pos, goal, skill.plans, dt)
-                };
-                let d = goal - pos;
-                let want_yaw = (-d.x).atan2(-d.z);
-                let dy = wrap_angle(want_yaw - p.yaw);
-                let step = 2.5 * dt;
-                p.yaw = wrap_angle(p.yaw + dy.clamp(-step, step));
                 p.pitch *= 0.9;
                 let (mx, mut mz) = match hull {
-                    Some(h) => drive(h, want_yaw),
-                    None => (0, if dy.abs() < 0.6 { 1 } else { 0 }),
+                    Some(h) => {
+                        // (It looks at the way whatever the bot's skill: it
+                        // does not fit through doors.)
+                        let nav = by_tank(&self.nav_tank, &self.map);
+                        let to = route(nav, b, pos, goal, true, dt);
+                        let d = to - pos;
+                        let want_yaw = (-d.x).atan2(-d.z);
+                        p.yaw = turned(p.yaw, want_yaw, 2.5 * dt).0;
+                        drive(h, want_yaw)
+                    }
+                    None => {
+                        // On foot: by the way round when something is in
+                        // between.
+                        let nav = on_foot(&self.nav, &self.map);
+                        let to = route(nav, b, pos, goal, careful, dt);
+                        let to = round_tanks(&self.tanks, pos, to, goal);
+                        let mz;
+                        (p.yaw, mz) = b.walk(&self.map, pos, p.yaw, to, 2.5 * dt, careful);
+                        (0, mz)
+                    }
                 };
                 // Strong bots stay down where they are (out of sight) until
                 // the medkit has done its work.
@@ -4129,6 +4396,7 @@ impl Room {
                         || cover.is_some_and(|c| (c - pos).length_xz() < 0.8));
                 if hold {
                     mz = 0;
+                    b.going = false;
                 }
                 p.input = InputState {
                     mx,
@@ -4227,35 +4495,40 @@ impl Room {
     }
 }
 
-/// Where a walking bot heads for this tick on its way to `goal`: the goal
+/// The ground as it is to walk on, and for a tank.
+fn on_foot<'a>(nav: &'a OnceLock<NavGrid>, map: &Map) -> &'a NavGrid {
+    nav.get_or_init(|| NavGrid::build(map))
+}
+
+fn by_tank<'a>(nav: &'a OnceLock<NavGrid>, map: &Map) -> &'a NavGrid {
+    nav.get_or_init(|| NavGrid::build_for(map, TANK_RADIUS + 0.15))
+}
+
+/// Where a bot heads for this tick on its way to `goal`: the goal
 /// itself when the way is straight, else the next corner of a route round
-/// what stands between (nav.rs). `eager`: it checks the straight way every
-/// half second and plans before walking (strong bots); otherwise it plans
-/// only once it has got stuck (`b.replan`).
-fn route(
-    nav: &crate::nav::NavGrid,
-    b: &mut Bot,
-    pos: Vec3,
-    goal: Vec3,
-    eager: bool,
-    dt: f32,
-) -> Vec3 {
+/// what stands between (nav.rs). `careful`: it looks at the way every half
+/// second and plans before walking (strong bots, and whoever has just walked
+/// into something); otherwise it plans only once it has got stuck
+/// (`b.replan`).
+fn route(nav: &NavGrid, b: &mut Bot, pos: Vec3, goal: Vec3, careful: bool, dt: f32) -> Vec3 {
     b.path_check -= dt;
     b.path_fail = (b.path_fail - dt).max(0.0);
-    // A route to somewhere else is no use.
-    if !b.path.is_empty() && (b.path_to - goal).length_xz() > 4.0 {
-        b.path.clear();
-        b.replan = eager;
-    }
-    if b.path.is_empty() && b.path_fail <= 0.0 {
-        let mut want = b.replan;
-        if !want && eager && b.path_check <= 0.0 {
-            b.path_check = 0.5;
-            want = !nav.clear_line(pos, goal);
+    let look = b.path_check <= 0.0;
+    if look {
+        b.path_check = 0.5;
+        // A route to somewhere else is no use, nor one it has come off (in a
+        // fight, or pushed by a tank). Who was on one wants a new one.
+        if let Some(next) = b.path.first()
+            && ((b.path_to - goal).length_xz() > 4.0 || !nav.clear_line(pos, *next))
+        {
+            b.path.clear();
+            b.replan = true;
         }
-        if want {
-            b.replan = false;
-            match nav.path(pos, goal, crate::nav::BUDGET) {
+    }
+    if b.path.is_empty() && b.path_fail <= 0.0 && (b.replan || (careful && look)) {
+        b.replan = false;
+        if !nav.clear_line(pos, goal) {
+            match nav.path(pos, goal) {
                 Some(p) => {
                     b.path = p;
                     b.path_to = goal;
@@ -4264,18 +4537,103 @@ fn route(
             }
         }
     }
-    // Corners reached are behind it.
+    // Corners reached are behind it, and so is one from near which the way to
+    // the next is clear (not before: it would get caught at that corner).
     while let Some(next) = b.path.first() {
-        if (*next - pos).length_xz() < 0.9 && b.path.len() > 1 {
+        let d = (*next - pos).length_xz();
+        if d < 0.25 || (d < 3.0 && b.path.len() > 1 && nav.clear_line(pos, b.path[1])) {
             b.path.remove(0);
         } else {
             break;
         }
     }
-    if b.path.len() == 1 && (b.path[0] - pos).length_xz() < 0.9 {
-        b.path.clear();
-    }
     b.path.first().copied().unwrap_or(goal)
+}
+
+/// From `yaw` toward `want` by `step` at the most, and how far it was off.
+fn turned(yaw: f32, want: f32, step: f32) -> (f32, f32) {
+    let off = wrap_angle(want - yaw);
+    (wrap_angle(yaw + off.clamp(-step, step)), off)
+}
+
+/// Whether a few steps along `yaw` lead any nearer to `to` (along a wall,
+/// maybe), and not just up against something.
+fn gets_on(map: &Map, pos: Vec3, yaw: f32, to: Vec3) -> bool {
+    let step = Vec3::new(-yaw.sin(), 0.0, -yaw.cos()) * 0.3;
+    if !map.blocked(pos + step, crate::map::PLAYER_RADIUS) {
+        return true;
+    }
+    let then = map.slide(pos, step);
+    (to - pos).length_xz() - (to - then).length_xz() > 0.05
+}
+
+/// On the way to `to`, past a tank that stands in it (those are on no map).
+fn round_tanks(tanks: &[Tank], pos: Vec3, to: Vec3, goal: Vec3) -> Vec3 {
+    const ROOM: f32 = TANK_RADIUS + 1.1;
+    let dir = Vec3::new(to.x - pos.x, 0.0, to.z - pos.z).normalize();
+    for t in tanks.iter().filter(|t| t.alive) {
+        let at = Vec3::new(t.pos.x - pos.x, 0.0, t.pos.z - pos.z);
+        let d = at.length_xz();
+        let ahead = at.dot(dir);
+        // (One it wants to get into, or behind, is not in its way.)
+        if d > 0.05 && d < ROOM && ahead > 0.0 && (goal - t.pos).length_xz() > ROOM {
+            let n = at * (1.0 / d);
+            let side = Vec3::new(-n.z, 0.0, n.x);
+            let s = if side.dot(dir) >= 0.0 { 1.0 } else { -1.0 };
+            return pos + (side * s - n * 0.25).normalize() * 2.0;
+        }
+    }
+    to
+}
+
+impl Bot {
+    /// One moment on foot toward `to`, turning by `step` at the most: where
+    /// it looks then, and whether it walks (1). Who is careful does not run
+    /// up against what is beside the way while still turning into it.
+    fn walk(
+        &mut self,
+        map: &Map,
+        pos: Vec3,
+        yaw: f32,
+        to: Vec3,
+        step: f32,
+        careful: bool,
+    ) -> (f32, i8) {
+        let d = to - pos;
+        let (yaw, off) = turned(yaw, (-d.x).atan2(-d.z), step);
+        self.going = true;
+        self.turning = off.abs() >= 0.6;
+        let walks = !self.turning && (!careful || gets_on(map, pos, yaw, to));
+        (yaw, walks as i8)
+    }
+
+    /// Whether something keeps it from getting on, this long already that it
+    /// has to do something about it. `speed`: how fast it really was.
+    fn held_up(&mut self, pos: Vec3, speed: f32, careful: bool, dt: f32) -> bool {
+        if !self.going {
+            self.held = 0.0;
+            self.mark = (pos, 0.0);
+            return false;
+        }
+        if speed >= 1.0 {
+            self.held = 0.0;
+        } else if !self.turning {
+            self.held += dt;
+        }
+        // (To and fro, or round and round, is no way to get on, either.)
+        self.mark.1 += dt;
+        let (patience, span) = if careful { (0.3, 1.8) } else { (1.3, 2.5) };
+        let mut held = self.held > patience;
+        if self.mark.1 >= span {
+            held |= (pos - self.mark.0).length_xz() < 1.0;
+            self.mark = (pos, 0.0);
+        }
+        if held {
+            self.held = 0.0;
+            self.mark = (pos, 0.0);
+        }
+        held
+    }
 }
 
 #[cfg(test)]
@@ -4465,7 +4823,7 @@ mod tests {
             targets: Vec::new(),
             labels: Vec::new(),
             tanks: Vec::new(),
-            top: Default::default(),
+            index: Default::default(),
         };
         let mut r = Room::with_map(Config::default(), map);
         let a = r.join("a", None, PROTOCOL, false).unwrap();
@@ -4589,7 +4947,7 @@ mod tests {
                 .into_iter()
                 .find_map(|(to, m)| match m {
                     ServerMsg::Snap { players, .. } if to == Target::One(id) => {
-                        players.into_iter().find(|p| p.id == a)
+                        players.iter().find(|p| p.id == a).cloned()
                     }
                     _ => None,
                 })
@@ -4645,7 +5003,7 @@ mod tests {
                 .into_iter()
                 .find_map(|(to, m)| match m {
                     ServerMsg::Snap { players, .. } if to == Target::One(id) => {
-                        players.into_iter().find(|p| p.id == a).map(|p| p.scope)
+                        players.iter().find(|p| p.id == a).map(|p| p.scope)
                     }
                     _ => None,
                 })
@@ -5230,7 +5588,7 @@ mod tests {
             targets: Vec::new(),
             labels: Vec::new(),
             tanks: Vec::new(),
-            top: Default::default(),
+            index: Default::default(),
         };
         Room::with_map(Config::default(), map)
     }
@@ -5269,6 +5627,124 @@ mod tests {
         let b = r.join("bob", None, PROTOCOL, false).unwrap();
         r.spawn(b);
         assert_eq!(r.player_pos(b), Some(open));
+    }
+
+    /// What the bots look at and where people come back, against the plain way
+    /// of finding it: everybody, one after the other.
+    #[test]
+    fn looking_only_where_it_counts_changes_nothing() {
+        let mut r = Room::new(Config {
+            seed: 5,
+            bots: 300,
+            bot_skill: 4,
+            frag_limit: u32::MAX,
+            ..Default::default()
+        });
+        let (mut saw, mut heard, mut places) = (0, 0, 0);
+        for t in 0..900 {
+            r.tick(1.0 / 60.0);
+            r.drain();
+            if t % 20 != 0 {
+                continue;
+            }
+            let crowd = Crowd::new(r.players.values().filter(|p| p.alive));
+            for me in r.players.values().filter(|p| p.alive) {
+                let eye = me.pos + Vec3::new(0.0, 1.6, 0.0);
+                let sight = bot_skill(4).sight;
+                let mut seen: Option<(ClientId, Vec3, f32)> = None;
+                let mut steps: Option<(Vec3, f32)> = None;
+                for o in r.players.values().filter(|o| o.id != me.id && o.alive) {
+                    let sneak = o.input.sneak;
+                    let chest = o.pos + Vec3::new(0.0, if sneak { 0.8 } else { 1.2 }, 0.0);
+                    let d = chest.distance(eye);
+                    if d < BOT_FOOTSTEPS
+                        && !sneak
+                        && o.vel.length_xz() > 3.0
+                        && steps.is_none_or(|s| s.1 > d)
+                    {
+                        steps = Some((chest, d));
+                    }
+                    if d <= sight
+                        && seen.is_none_or(|s| s.2 >= d)
+                        && r.map.line_of_sight(eye, chest)
+                        && !tank_between(&r.tanks, eye, chest, [me.tank, o.tank])
+                    {
+                        seen = Some((o.id, chest, d));
+                    }
+                }
+                let (map, tanks) = (&*r.map, &r.tanks[..]);
+                let crowd = &crowd;
+                let n = Scene { map, tanks, crowd }.notice(&Looker {
+                    id: me.id,
+                    eye,
+                    sight,
+                    tank: me.tank,
+                });
+                assert_eq!((n.seen, n.steps), (seen, steps));
+                saw += seen.is_some() as u32;
+                heard += steps.is_some() as u32;
+            }
+            // Where to come back, with few and with many around.
+            let all: Vec<Vec3> = crowd.id.iter().map(|id| r.players[id].pos).collect();
+            let points = r.map.spawns.clone();
+            let luck: Vec<f32> = points.iter().map(|_| r.rng.range(0.0, 20.0)).collect();
+            for others in [&all[..all.len() / 10], &all[..]] {
+                let mut best = (f32::MIN, points[0]);
+                for (s, luck) in points.iter().zip(&luck) {
+                    let d = others.iter().map(|o| o.distance(*s));
+                    let d = d.fold(1000.0f32, f32::min);
+                    let seen = others.iter().any(|o| {
+                        let (eye, chest) = (Vec3::new(0.0, 1.6, 0.0), Vec3::new(0.0, 1.2, 0.0));
+                        o.distance(*s) < SPAWN_SIGHT && r.map.line_of_sight(*o + eye, *s + chest)
+                    });
+                    let score = d + luck
+                        - if seen { 1000.0 } else { 0.0 }
+                        - if d < SPAWN_GAP { 2000.0 } else { 0.0 };
+                    if score > best.0 {
+                        best = (score, *s);
+                    }
+                }
+                assert_eq!(r.best_spawn(&points, &luck, others), best.1);
+                places += 1;
+            }
+        }
+        assert!(
+            saw > 2000 && heard > 20 && places > 80,
+            "{saw} {heard} {places}"
+        );
+    }
+
+    /// However many help: the very same match, word by word.
+    #[test]
+    fn many_hands_play_the_same_match() {
+        for (seed, skill, bots) in [(5, 5, 260), (6, 1, 160), (8, 3, 480)] {
+            let play = |hands: usize| {
+                let mut r = Room::new(Config {
+                    seed,
+                    bots,
+                    bot_skill: skill,
+                    frag_limit: u32::MAX,
+                    ..Default::default()
+                });
+                r.hands = hands;
+                let _ = r.join_as("who watches", None, PROTOCOL, true, false);
+                let mut said = Vec::new();
+                for _ in 0..360 {
+                    r.tick(1.0 / TICK_RATE);
+                    said.extend(
+                        r.drain()
+                            .iter()
+                            .map(|m| serde_json::to_string(&m.1).unwrap()),
+                    );
+                }
+                said
+            };
+            let one = play(1);
+            assert!(one.iter().filter(|m| m.contains("\"kill\"")).count() > 5);
+            for hands in [2, 3, 8] {
+                assert!(one == play(hands), "seed {seed}, {hands} hands");
+            }
+        }
     }
 
     #[test]
@@ -5356,7 +5832,7 @@ mod tests {
             targets: Vec::new(),
             labels: Vec::new(),
             tanks: Vec::new(),
-            top: Default::default(),
+            index: Default::default(),
         };
         Room::with_map(
             Config {
@@ -5502,7 +5978,7 @@ mod tests {
             targets: Vec::new(),
             labels: Vec::new(),
             tanks: vec![Vec3::new(20.0, 0.0, 0.0)],
-            top: Default::default(),
+            index: Default::default(),
         };
         let cfg = Config {
             ring: false,
@@ -5837,7 +6313,7 @@ mod tests {
             targets: Vec::new(),
             labels: Vec::new(),
             tanks: Vec::new(),
-            top: Default::default(),
+            index: Default::default(),
         };
         let mut r = Room::with_map(
             Config {
@@ -5898,6 +6374,51 @@ mod tests {
         assert!(times[2] < 4.0, "{times:?}");
     }
 
+    /// Matches on fields of all kinds: nobody gets caught at a wall or a
+    /// corner and stays there.
+    #[test]
+    fn no_bot_gets_stuck() {
+        const DT: f32 = 1.0 / TICK_RATE;
+        for seed in 300..310 {
+            let skill = (seed % 5) as u8 + 1;
+            let mut r = Room::new(Config {
+                seed,
+                bots: 24,
+                bot_skill: skill,
+                ring: seed % 2 == 0,
+                frag_limit: u32::MAX,
+                ..Default::default()
+            });
+            // For how long each has been around one spot: on its way all the
+            // while, and with nobody to fight.
+            let mut walks: BTreeMap<ClientId, (Vec3, f32)> = BTreeMap::new();
+            let mut idles = walks.clone();
+            let mut far = 0.0;
+            for _ in 0..90 * 60 {
+                r.tick(DT);
+                r.drain();
+                for p in r.players.values() {
+                    let b = p.bot.as_ref().unwrap();
+                    let up = p.alive && p.tank.is_none() && !p.input.ads && !p.input.sneak;
+                    let longest = |of: &mut BTreeMap<ClientId, (Vec3, f32)>, on: bool| {
+                        let e = of.entry(p.id).or_insert((p.pos, 0.0));
+                        let here = on && (p.pos - e.0).length_xz() < 1.0;
+                        *e = if here { (e.0, e.1 + DT) } else { (p.pos, 0.0) };
+                        e.1
+                    };
+                    // (The weak ones walk into things before they think.)
+                    let walk = longest(&mut walks, up && p.input.mz != 0);
+                    let most = if skill >= 3 { 2.5 } else { 5.0 };
+                    assert!(walk < most, "seed {seed}: {} at {:?}", p.name, p.pos);
+                    let idle = longest(&mut idles, up && b.target.is_none());
+                    assert!(idle < 10.0, "seed {seed}: {} at {:?}", p.name, p.pos);
+                    far += p.vel.length_xz() * DT * (up && p.input.mz != 0) as u8 as f32;
+                }
+            }
+            assert!(far > 1000.0, "seed {seed}: they walked {far} m");
+        }
+    }
+
     #[test]
     fn bots_take_tanks() {
         // One bot alone on a flat field, a tank parked 20 m from where it
@@ -5917,7 +6438,7 @@ mod tests {
             targets: Vec::new(),
             labels: Vec::new(),
             tanks: vec![Vec3::new(20.0, 0.0, 0.0), Vec3::new(50.0, 0.0, 30.0)],
-            top: Default::default(),
+            index: Default::default(),
         };
         let mut r = Room::with_map(
             Config {
@@ -5988,7 +6509,7 @@ mod tests {
             targets: Vec::new(),
             labels: Vec::new(),
             tanks: vec![Vec3::new(20.0, 0.0, 0.0)],
-            top: Default::default(),
+            index: Default::default(),
         };
         let mut r = Room::with_map(
             Config {
@@ -6024,7 +6545,7 @@ mod tests {
                 r.players.get_mut(&bot).unwrap().hp = 40.0;
                 let eye = r.player_pos(a).unwrap() + Vec3::new(0.0, 1.6, 0.0);
                 let chest = r.player_pos(bot).unwrap() + Vec3::new(0.0, 1.2, 0.0);
-                if r.tank_between(eye, chest, [None, None]) {
+                if tank_between(&r.tanks, eye, chest, [None, None]) {
                     hidden += 1;
                 }
             }
@@ -6375,7 +6896,7 @@ mod tests {
         r.join("alice", None, PROTOCOL, false).unwrap();
         r.join("watcher", None, PROTOCOL, true).unwrap();
         let said = r.admin_bots(MAX_BOTS + 1).unwrap_err();
-        assert!(said.contains("500") && said.contains("501"), "{said}");
+        assert!(said.contains("2000") && said.contains("2001"), "{said}");
         assert_eq!(r.bots_wanted, 5, "as it was");
         assert_eq!(
             r.admin_start(0.0).unwrap(),

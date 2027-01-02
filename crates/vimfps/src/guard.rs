@@ -272,8 +272,8 @@ impl Guard {
             ai: Tally::new(Most {
                 one: 100,
                 area: 200,
-                through: 500,
-                all: 500,
+                through: 1000,
+                all: 1000,
             }),
             lines: Tally::new(Most {
                 one: 5,

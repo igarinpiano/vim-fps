@@ -120,7 +120,14 @@ export const byName = new Intl.Collator('ja', { numeric: true, sensitivity: 'bas
 export const phase = () => (S.state ? S.state.phase : 'none');
 /// Nobody is on the field yet.
 export const waiting = () => phase() === 'lobby' || phase() === 'countdown';
-export const person = (id) => (id != null && S.state ? S.state.players.find((p) => p.id === id) || null : null);
+/// Everybody in the state there is, by their number.
+const known = { of: null, by: new Map() };
+export function person(id) {
+  if (id == null || !S.state) return null;
+  const { players } = S.state;
+  if (known.of !== players) Object.assign(known, { of: players, by: new Map(players.map((p) => [p.id, p])) });
+  return known.by.get(id) || null;
+}
 
 /// A player as everyone is told: an AI is one by its name, too.
 export const label = (p) => (p.ai ? `${p.name} (AI)` : p.name);

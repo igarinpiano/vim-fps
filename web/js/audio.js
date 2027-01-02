@@ -26,6 +26,10 @@ export const EVENT_SOUNDS = {
 };
 const SOUND_EXTS = ['wav', 'mp3', 'ogg'];
 
+/// Among so many sounds that are as loud or louder nobody makes out one more.
+/// (Hundreds who shoot would hold the page up with what is not heard.)
+export const DIN = 48;
+
 export class Sound {
   constructor(settings) {
     this.s = settings;
@@ -42,6 +46,8 @@ export class Sound {
     // What to play once its file has loaded (asked for before that).
     this.queued = null;
     this.playing = null;
+    // The sounds around that are still playing: { loud, until }.
+    this.din = [];
   }
 
   /// Browsers allow audio only after a user gesture; call on a key press.
@@ -685,7 +691,20 @@ export class Sound {
     if (v.lfe) set(v.lfe.gain, near * LFE_LEVEL);
   }
 
-  burst({ pos, dur = 0.12, freq = 1200, q = 0.7, gain = 0.6, type = 'lowpass', world = false }) {
+  /// Whether a sound at `pos` (null: one's own) is made out among the others.
+  heard(pos, gain, dur) {
+    if (!this.ctx) return false;
+    if (!pos) return true;
+    const now = this.ctx.currentTime;
+    const loud = gain * distanceGain(Math.hypot(pos.x - this.lx, pos.y - this.ly, pos.z - this.lz));
+    this.din = this.din.filter((v) => v.until > now);
+    if (this.din.length >= DIN && this.din.filter((v) => v.loud >= loud).length >= DIN) return false;
+    this.din.push({ loud, until: now + dur });
+    return true;
+  }
+
+  /// `into`: where it goes in (out), when it is a part of one sound.
+  burst({ pos, dur = 0.12, freq = 1200, q = 0.7, gain = 0.6, type = 'lowpass', world = false, into = null }) {
     if (!this.ctx) return;
     const t = this.ctx.currentTime;
     const src = this.ctx.createBufferSource();
@@ -697,12 +716,12 @@ export class Sound {
     const g = this.ctx.createGain();
     g.gain.setValueAtTime(gain, t);
     g.gain.exponentialRampToValueAtTime(0.001, t + dur);
-    src.connect(f).connect(g).connect(this.out(pos, dur, world));
+    src.connect(f).connect(g).connect(into || this.out(pos, dur, world));
     src.start(t, Math.random() * 0.5);
     src.stop(t + dur + 0.02);
   }
 
-  tone({ pos, freq = 800, dur = 0.06, gain = 0.25, type = 'square', to = null, world = false }) {
+  tone({ pos, freq = 800, dur = 0.06, gain = 0.25, type = 'square', to = null, world = false, into = null }) {
     if (!this.ctx) return;
     const t = this.ctx.currentTime;
     const o = this.ctx.createOscillator();
@@ -712,35 +731,43 @@ export class Sound {
     const g = this.ctx.createGain();
     g.gain.setValueAtTime(gain, t);
     g.gain.exponentialRampToValueAtTime(0.001, t + dur);
-    o.connect(g).connect(this.out(pos, dur, world));
+    o.connect(g).connect(into || this.out(pos, dur, world));
     o.start(t);
     o.stop(t + dur + 0.02);
   }
 
   shot(gun, pos) {
     const p = { ar: [1800, 0.12, 0.7], smg: [2200, 0.08, 0.55], sg: [900, 0.25, 0.9], sr: [700, 0.45, 1.0] }[gun] || [1500, 0.1, 0.6];
-    this.burst({ pos, freq: p[0], dur: p[1], gain: p[2], world: true });
-    this.tone({ pos, freq: 140, to: 50, dur: p[1], gain: p[2] * 0.5, type: 'sine', world: true });
+    if (!this.heard(pos, p[2], p[1])) return;
+    const into = this.out(pos, p[1], true);
+    this.burst({ into, freq: p[0], dur: p[1], gain: p[2] });
+    this.tone({ into, freq: 140, to: 50, dur: p[1], gain: p[2] * 0.5, type: 'sine' });
   }
 
   /// A tank gun.
   cannon(pos) {
-    this.burst({ pos, freq: 500, dur: 0.6, gain: 1.3, world: true });
-    this.tone({ pos, freq: 110, to: 35, dur: 0.55, gain: 0.9, type: 'sine', world: true });
+    if (!this.heard(pos, 1.3, 0.6)) return;
+    const into = this.out(pos, 0.6, true);
+    this.burst({ into, freq: 500, dur: 0.6, gain: 1.3 });
+    this.tone({ into, freq: 110, to: 35, dur: 0.55, gain: 0.9, type: 'sine' });
   }
 
   footstep(pos, quiet) {
-    this.burst({ pos, freq: 300, dur: 0.07, gain: quiet ? 0.08 : 0.35, q: 1.2, world: true });
+    const gain = quiet ? 0.08 : 0.35;
+    if (this.heard(pos, gain, 0.07)) this.burst({ pos, freq: 300, dur: 0.07, gain, q: 1.2, world: true });
   }
 
   /// A tank's engine and tracks, once per "step" while it moves.
   rumble(pos) {
-    this.burst({ pos, freq: 160, dur: 0.16, gain: pos ? 0.5 : 0.12, q: 0.8, world: true });
+    const gain = pos ? 0.5 : 0.12;
+    if (this.heard(pos, gain, 0.16)) this.burst({ pos, freq: 160, dur: 0.16, gain, q: 0.8, world: true });
   }
 
   explosion(pos) {
-    this.burst({ pos, freq: 400, dur: 0.9, gain: 1.2, world: true });
-    this.tone({ pos, freq: 90, to: 30, dur: 0.8, gain: 0.8, type: 'sine', world: true });
+    if (!this.heard(pos, 1.2, 0.9)) return;
+    const into = this.out(pos, 0.9, true);
+    this.burst({ into, freq: 400, dur: 0.9, gain: 1.2 });
+    this.tone({ into, freq: 90, to: 30, dur: 0.8, gain: 0.8, type: 'sine' });
   }
 
   hit(head) {

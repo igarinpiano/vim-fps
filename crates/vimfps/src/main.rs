@@ -14,6 +14,7 @@ mod codespace;
 mod firewall;
 mod flow;
 mod guard;
+mod post;
 mod provenance;
 mod rc;
 mod replay;
@@ -23,6 +24,7 @@ mod tunnel;
 mod uninstall;
 mod update;
 mod webclient;
+mod wire;
 
 use clap::{Parser, Subcommand};
 

@@ -6,6 +6,7 @@ use crate::map::{Map, PickupKind};
 use crate::math::Vec3;
 use crate::weapons::{Gun, Inventory, Slot};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// Bumped whenever a message changes shape. Client and server must agree.
 pub const PROTOCOL: u32 = 6;
@@ -35,6 +36,10 @@ pub enum ClientMsg {
         /// Join to watch only (no body, not in the match).
         #[serde(default)]
         spectate: bool,
+        /// Which short form of what it is told it can read (the host's
+        /// wire.rs); 0: none, as with clients that predate it.
+        #[serde(default)]
+        wire: u32,
     },
     /// `:watch`: stop playing and watch.
     Watch,
@@ -349,7 +354,8 @@ pub enum ServerMsg {
         left: f32,
         /// Seconds until the next match during the result screen.
         intermission: Option<f32>,
-        players: Vec<PlayerState>,
+        /// (One list for everybody who is told the same.)
+        players: Arc<[PlayerState]>,
         grenades: Vec<GrenadeState>,
         /// None while watching.
         me: Option<MeState>,
@@ -493,8 +499,12 @@ pub enum BotOrder {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum AdminMsg {
-    /// First message: the admin key.
-    Hello { key: String },
+    /// First message: the admin key (and `wire` as in `ClientMsg::Join`).
+    Hello {
+        key: String,
+        #[serde(default)]
+        wire: u32,
+    },
     /// Start the match after `countdown` seconds (from the waiting room or
     /// the result screen).
     Start {

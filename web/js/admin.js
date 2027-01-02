@@ -19,6 +19,7 @@ import { SHARED, candidates, fullName, inviteAi, optionOf } from './admincmd.js'
 import { Row, rows, paintChips } from './adminform.js';
 import { letter, meantKey } from './adminkeys.js';
 import { $, S, SKILLS, own, keep, bots, byName, clamp, emit, esc, fmtTime, gunName, hpClass, label, nameOf, on, person, phase, pingClass, players, setText, urlPieces, waiting, watchers } from './adminstate.js';
+import { Reader, WIRE } from './wire.js';
 import { CAM, MAP, birdsEye, layoutTiles, setCam, startWatch, takeMap, toggleSolo, updateTiles, watchKey, watchMessage, watchState, watchTitle, wearTheme } from './adminwatch.js';
 
 // ---------------------------------------------------------------- log on
@@ -80,16 +81,20 @@ function connect() {
   asked.length = 0;
   sent.clear();
   setLink('接続中…', false);
-  sock.onopen = () => sock.send(JSON.stringify({ t: 'hello', key }));
+  sock.binaryType = 'arraybuffer';
+  const reader = new Reader();
+  sock.onopen = () => sock.send(JSON.stringify({ t: 'hello', key, wire: WIRE }));
   sock.onmessage = (ev) => {
     if (ws !== sock) return;
-    let m;
+    let all;
     try {
-      m = JSON.parse(ev.data);
+      all = reader.read(ev.data);
     } catch {
+      // (What comes after a piece that could not be read cannot be, either.)
+      if (typeof ev.data !== 'string') sock.close();
       return;
     }
-    onMessage(m);
+    for (const m of all) onMessage(m);
   };
   sock.onclose = () => {
     if (ws !== sock) return;
@@ -717,7 +722,7 @@ function renderCaptions() {
   const n = mix().reduce((a, c) => a + c, 0);
   setText($('bots-cap'), n ? `bot ${n} 体` : 'bot');
   $('bots-none').hidden = !n;
-  setText($('bots-note'), n > 150 ? '150 体を超えると、ホストが追いつかず試合が遅くなります' : '');
+  setText($('bots-note'), n > 150 ? '遅いパソコンでは試合がゆっくりになることがあります (vimfps bench で測れます)' : '');
   $('g-look').classList.toggle('old', !S.state.shared);
 }
 
@@ -968,7 +973,7 @@ function renderPeople() {
   const body = $('people').tBodies[0];
   const before = waiting();
   $('people').classList.toggle('before', before);
-  const ranked = players().map((p) => p.id);
+  const ranked = new Map(players().map((p, i) => [p.id, i + 1]));
   ids.forEach((id) => {
     const tr = personRow(id);
     const [rank, name, hp, k, d, ping] = tr.children;
@@ -985,7 +990,7 @@ function renderPeople() {
     if (!p) return;
     tr.classList.toggle('bot', !!p.bot);
     tr.classList.toggle('away', p.spectator || (!before && !p.alive));
-    setText(rank, p.spectator || before ? '' : String(ranked.indexOf(id) + 1));
+    setText(rank, p.spectator || before ? '' : String(ranked.get(id) ?? 0));
     setText(name, label(p));
     const n = p.alive ? Math.max(0, Math.round(p.hp)) : 0;
     hp.classList.toggle('out', before || p.spectator || !p.alive);
@@ -1131,6 +1136,9 @@ function clearNote() {
 
 setInterval(() => notedUntil && performance.now() > notedUntil && clearNote(), 250);
 
+/// The log goes on to its end, if that is where it was: once before the next
+/// picture, however many lines come at a time.
+let toEnd = null;
 function log(html, cls) {
   const ol = $('log');
   // (What the host answers here and tells everyone is one thing.)
@@ -1141,10 +1149,15 @@ function log(html, cls) {
   li.className = cls;
   const t = new Date();
   li.innerHTML = `<time>${t.getHours()}:${String(t.getMinutes()).padStart(2, '0')}</time><span>${html}</span>`;
-  const atEnd = ol.scrollTop + ol.clientHeight >= ol.scrollHeight - 24;
+  if (toEnd == null) {
+    toEnd = ol.scrollTop + ol.clientHeight >= ol.scrollHeight - 24;
+    requestAnimationFrame(() => {
+      if (toEnd) ol.scrollTop = ol.scrollHeight;
+      toEnd = null;
+    });
+  }
   ol.append(li);
   while (ol.children.length > 300) ol.firstChild.remove();
-  if (atEnd) ol.scrollTop = ol.scrollHeight;
 }
 
 // ---------------------------------------------------------------- windows over the page

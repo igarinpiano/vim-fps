@@ -721,11 +721,13 @@ export function watchMessage(m) {
 /// A new state: where everyone is drawn starts from the first position seen
 /// (and from a respawn).
 export function watchState(st, prev) {
+  const before = new Map((prev ? prev.players : []).map((p) => [p.id, p]));
+  const now = new Set(st.players.map((p) => p.id));
   for (const p of st.players) {
-    const was = prev && prev.players.find((q) => q.id === p.id);
+    const was = before.get(p.id);
     if (!S.view.has(p.id) || (was && !was.alive && p.alive)) S.view.set(p.id, { x: p.x, y: p.y, z: p.z, yaw: p.yaw, pitch: p.pitch });
   }
-  for (const id of [...S.view.keys()]) if (!st.players.some((p) => p.id === id)) S.view.delete(id);
+  for (const id of [...S.view.keys()]) if (!now.has(id)) S.view.delete(id);
   if (renderer) {
     renderer.setGrenades(st.grenades);
     renderer.setRing(st.ring);
@@ -779,7 +781,9 @@ function wall() {
 
 function drawTiles(dt) {
   const st = S.state;
+  const drawn = new Set();
   for (const p of st.players) {
+    if (!p.spectator) drawn.add(p.id);
     const v = S.view.get(p.id);
     if (!v || p.spectator) {
       renderer.hidePlayer(p.id);
@@ -787,7 +791,7 @@ function drawTiles(dt) {
     }
     renderer.setPlayer(p.id, { ...p, ...v, hp: p.hp }, label(p));
   }
-  for (const id of [...renderer.players.keys()]) if (!st.players.some((p) => p.id === id && !p.spectator)) renderer.removePlayer(id);
+  for (const id of [...renderer.players.keys()]) if (!drawn.has(id)) renderer.removePlayer(id);
   renderer.setTanks(st.tanks, S.specs && S.specs.tank_hp, null, (t) => (t.driver != null ? `戦車 ${nameOf(t.driver)}` : '戦車'));
   renderer.updateEffects(dt);
   const r = renderer.renderer;

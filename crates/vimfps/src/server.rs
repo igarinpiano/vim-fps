@@ -5,8 +5,10 @@
 //! Lines typed into the terminal are admin commands (`help`).
 
 use crate::guard::{Guard, No, Visitor, Waiting};
+use crate::post::{AdminConn, Admins, Clients, Letter, Line, Post};
 use crate::shared::Catalog;
 use crate::tunnel::Sure;
+use crate::wire::{Out, json};
 use axum::Router;
 use axum::extract::ws::{Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
@@ -35,6 +37,9 @@ pub enum Via {
     Codespaces,
 }
 
+/// How many may play unless the host says otherwise.
+const MAX_PLAYERS: usize = 1000;
+
 #[derive(clap::Args, Clone)]
 pub struct HostArgs {
     /// 待ち受けポート
@@ -49,14 +54,14 @@ pub struct HostArgs {
     /// 合言葉 (招待 URL の #pw=... に入る)
     #[arg(long)]
     pub password: Option<String>,
-    /// bot の数 (0〜500。150 を超えるとホストの処理が追いつかず試合が遅くなります)
+    /// bot の数 (0〜2000。何体まで遅れないかは vimfps bench で測れます)
     #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=vimfps_core::sim::MAX_BOTS as i64))]
     pub bots: u32,
     /// bot の強さ: 1 とても弱い / 2 弱い / 3 普通 / 4 強い (偏差撃ち) / 5 とても強い
     #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u8).range(1..=5))]
     pub bot_skill: u8,
     /// 最大人数 (bot・観戦を除く)
-    #[arg(long, default_value_t = 100)]
+    #[arg(long, default_value_t = MAX_PLAYERS)]
     pub max_players: usize,
     /// 1 試合の長さ (分。0.5 以上)
     #[arg(long, default_value_t = 10.0, value_parser = minutes)]
@@ -167,7 +172,7 @@ impl Default for HostArgs {
             password: None,
             bots: 0,
             bot_skill: 3,
-            max_players: 100,
+            max_players: MAX_PLAYERS,
             time_limit: 10.0,
             frag_limit: 25,
             seed: None,
@@ -197,57 +202,6 @@ impl Default for HostArgs {
     }
 }
 
-/// How somebody in the match is told what happens.
-pub enum Line {
-    /// At the other end of a connection: as text.
-    Far(mpsc::Sender<Arc<str>>),
-    /// An AI player, who is in this very program: as it is. (Hundreds of them
-    /// would keep the machine busy with writing and reading alone.)
-    Near(mpsc::Sender<Arc<ServerMsg>>),
-}
-
-/// One message on its way out: written down once, if at all.
-struct Letter {
-    msg: Arc<ServerMsg>,
-    text: Option<Option<Arc<str>>>,
-}
-
-impl Letter {
-    fn new(msg: ServerMsg) -> Letter {
-        Letter {
-            msg: Arc::new(msg),
-            text: None,
-        }
-    }
-
-    fn text(&mut self) -> Option<Arc<str>> {
-        self.text.get_or_insert_with(|| json(&*self.msg)).clone()
-    }
-}
-
-impl Line {
-    /// false: they cannot keep up, or are gone.
-    fn send(&self, letter: &mut Letter) -> bool {
-        match self {
-            Line::Far(tx) => letter.text().is_none_or(|t| tx.try_send(t).is_ok()),
-            Line::Near(tx) => tx.try_send(letter.msg.clone()).is_ok(),
-        }
-    }
-}
-
-type Clients = HashMap<ClientId, Line>;
-
-/// To every admin; `gone` gets those who have left. (A full queue only loses
-/// the message.)
-fn tell_admins(admins: &HashMap<u32, AdminConn>, letter: &mut Letter, gone: &mut Vec<u32>) {
-    for (id, a) in admins {
-        let Some(json) = letter.text() else { continue };
-        if let Err(mpsc::error::TrySendError::Closed(_)) = a.tx.try_send(json) {
-            gone.push(*id);
-        }
-    }
-}
-
 pub enum Event {
     Join {
         name: String,
@@ -266,7 +220,9 @@ pub enum Event {
     /// An admin page signed in (its key checked).
     AdminJoin {
         name: String,
-        tx: mpsc::Sender<Arc<str>>,
+        /// The short form it can read (wire.rs).
+        wire: u32,
+        tx: mpsc::Sender<Out>,
         reply: oneshot::Sender<u32>,
     },
     AdminMsg(u32, AdminMsg),
@@ -491,7 +447,7 @@ async fn host(args: HostArgs) -> i32 {
         None => None,
     };
 
-    let (ev_tx, ev_rx) = mpsc::channel::<Event>(1024);
+    let (ev_tx, ev_rx) = mpsc::channel::<Event>(8192);
     let info = serde_json::json!({
         "name": args.name,
         "version": vimfps_core::VERSION,
@@ -544,7 +500,7 @@ async fn host(args: HostArgs) -> i32 {
         args.ai_range,
         crate::ai::See::parse(&args.ai_see).unwrap_or(crate::ai::See::Both),
     ));
-    tokio::spawn(game_loop(
+    let game = Game::start(game_loop(
         cfg.clone(),
         ev_rx,
         server_name,
@@ -556,6 +512,13 @@ async fn host(args: HostArgs) -> i32 {
             replay: replay.clone(),
         },
     ));
+    let _game = match game {
+        Ok(game) => game,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
     let door = crate::ai::mcp::Door {
         hub: Arc::new(crate::ai::Hub::new(ev_tx.clone(), ai, guard)),
         join: join.clone(),
@@ -1143,7 +1106,7 @@ async fn admin_client(mut socket: WebSocket, st: AppState, who: Visitor, waiting
     let Some(text) = first_word(&mut socket, waiting).await else {
         return;
     };
-    let Ok(AdminMsg::Hello { key }) = serde_json::from_str::<AdminMsg>(&text) else {
+    let Ok(AdminMsg::Hello { key, wire }) = serde_json::from_str::<AdminMsg>(&text) else {
         return;
     };
     let name = match st.gate.check(who, &key) {
@@ -1159,12 +1122,13 @@ async fn admin_client(mut socket: WebSocket, st: AppState, who: Visitor, waiting
             return;
         }
     };
-    let (tx, mut rx) = mpsc::channel::<Arc<str>>(8192);
+    let (tx, mut rx) = mpsc::channel::<Out>(8192);
     let (reply_tx, reply_rx) = oneshot::channel();
     if st
         .events
         .send(Event::AdminJoin {
             name: name.clone(),
+            wire,
             tx,
             reply: reply_tx,
         })
@@ -1201,7 +1165,7 @@ async fn admin_client(mut socket: WebSocket, st: AppState, who: Visitor, waiting
             }
             out = rx.recv() => {
                 let Some(out) = out else { break };
-                if socket.send(Message::Text(out.as_ref().into())).await.is_err() {
+                if socket.send(out.into()).await.is_err() {
                     break;
                 }
             }
@@ -1220,6 +1184,7 @@ async fn client(mut socket: WebSocket, st: AppState, who: Visitor, waiting: Wait
         password,
         protocol,
         spectate,
+        wire,
     }) = serde_json::from_str::<ClientMsg>(&text)
     else {
         return;
@@ -1236,7 +1201,7 @@ async fn client(mut socket: WebSocket, st: AppState, who: Visitor, waiting: Wait
     }
     // Roomy: a crowded match sends many messages a tick (a client is
     // dropped only when this fills).
-    let (tx, mut rx) = mpsc::channel::<Arc<str>>(4096);
+    let (tx, mut rx) = mpsc::channel::<Out>(4096);
     let (reply_tx, reply_rx) = oneshot::channel();
     if st
         .events
@@ -1246,7 +1211,7 @@ async fn client(mut socket: WebSocket, st: AppState, who: Visitor, waiting: Wait
             protocol,
             spectate,
             ai: false,
-            tx: Line::Far(tx),
+            tx: Line::far(tx, wire),
             reply: reply_tx,
         })
         .await
@@ -1295,7 +1260,7 @@ async fn client(mut socket: WebSocket, st: AppState, who: Visitor, waiting: Wait
             }
             out = rx.recv() => {
                 let Some(out) = out else { break };
-                if socket.send(Message::Text(out.as_ref().into())).await.is_err() {
+                if socket.send(out.into()).await.is_err() {
                     break;
                 }
             }
@@ -1310,15 +1275,6 @@ async fn turn_away(mut socket: WebSocket, st: &AppState, who: Visitor, text: Str
     st.guard.turned_away(who, &text);
     let msg = serde_json::to_string(&ServerMsg::Error { text }).unwrap_or_default();
     let _ = socket.send(Message::Text(msg.into())).await;
-}
-
-struct AdminConn {
-    name: String,
-    tx: mpsc::Sender<Arc<str>>,
-}
-
-fn json<T: serde::Serialize>(v: &T) -> Option<Arc<str>> {
-    serde_json::to_string(v).ok().map(Arc::from)
 }
 
 /// The room's state for admins, with each player's ping.
@@ -1390,6 +1346,47 @@ fn run_line(
     }
 }
 
+/// The match has a thread of its own: among hundreds of AI players and
+/// connections, who take turns on the others, it would have to wait for its
+/// own. It is over when this is dropped.
+struct Game {
+    end: Option<oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Game {
+    fn start(game: impl Future<Output = ()> + Send + 'static) -> std::io::Result<Game> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        let (end, ended) = oneshot::channel();
+        let thread = std::thread::Builder::new()
+            .name("match".into())
+            .spawn(move || {
+                rt.block_on(async {
+                    tokio::select! {
+                        () = game => {}
+                        _ = ended => {}
+                    }
+                });
+            })?;
+        Ok(Game {
+            end: Some(end),
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Game {
+    /// (What it records is written to the end first.)
+    fn drop(&mut self) {
+        drop(self.end.take());
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 pub async fn game_loop(
     cfg: Config,
     mut events: mpsc::Receiver<Event>,
@@ -1400,7 +1397,8 @@ pub async fn game_loop(
     let mut recorder = crate::replay::Recorder::new(around.replay.clone(), server_name.clone());
     let mut room = Room::new(cfg);
     let mut clients = Clients::new();
-    let mut admins: HashMap<u32, AdminConn> = HashMap::new();
+    let mut admins = Admins::new();
+    let mut post = Post::default();
     let mut next_admin = 1u32;
     let mut pings: HashMap<ClientId, f32> = HashMap::new();
     let mut interval = tokio::time::interval(Duration::from_secs_f32(1.0 / TICK_RATE));
@@ -1439,7 +1437,7 @@ pub async fn game_loop(
                         pings.remove(&id);
                         room.leave(id);
                     }
-                    Event::AdminJoin { name, tx, reply } => {
+                    Event::AdminJoin { name, wire, tx, reply } => {
                         let aid = next_admin;
                         next_admin += 1;
                         let (addresses, here) = around.join.now();
@@ -1447,16 +1445,16 @@ pub async fn game_loop(
                             name: name.clone(),
                             server: server_name.clone(),
                             version: vimfps_core::VERSION.into(),
-                            map: Box::new(room.map.clone()),
+                            map: Box::new((*room.map).clone()),
                             specs: Box::new(Specs::current()),
                             max_bots: vimfps_core::sim::MAX_BOTS,
                             join: addresses,
                             join_here: here,
                         };
                         if let Some(m) = json(&welcome) {
-                            let _ = tx.try_send(m);
+                            let _ = tx.try_send(Out::Text(m));
                         }
-                        admins.insert(aid, AdminConn { name, tx });
+                        admins.insert(aid, AdminConn::new(name, tx, wire));
                         room.refresh();
                         let _ = reply.send(aid);
                     }
@@ -1467,7 +1465,7 @@ pub async fn game_loop(
                         let (addresses, here) = around.join.now();
                         if let Some(m) = json(&AdminOut::AdminJoin { join: addresses, join_here: here }) {
                             for a in admins.values() {
-                                let _ = a.tx.try_send(m.clone());
+                                let _ = a.tx.try_send(Out::Text(m.clone()));
                             }
                         }
                     }
@@ -1492,7 +1490,7 @@ pub async fn game_loop(
                         let shown: Vec<String> = text.lines().map(vimfps_core::sim::printable).collect();
                         println!("[管理] {name}: {}", shown.join("\n"));
                         if let (Some(a), Some(m)) = (admins.get(&aid), json(&AdminOut::AdminReply { ok, text })) {
-                            let _ = a.tx.try_send(m);
+                            let _ = a.tx.try_send(Out::Text(m));
                         }
                     }
                     Event::Terminal { line, reply } => {
@@ -1508,42 +1506,16 @@ pub async fn game_loop(
                 let now = Instant::now();
                 let dt = now.duration_since(last).as_secs_f32();
                 last = now;
+                room.hands = crate::ai::film::idle();
                 room.tick(dt);
                 ticks += 1;
-                let mut slow = Vec::new();
-                let mut gone = Vec::new();
-                let mut said = Vec::new();
-                for (to, msg) in room.drain() {
-                    if recorder.listens() && !matches!(to, Target::One(_)) {
-                        said.push(msg.clone());
-                    }
-                    let mut letter = Letter::new(msg);
-                    match to {
-                        Target::All => {
-                            for (id, line) in &clients {
-                                if !line.send(&mut letter) {
-                                    slow.push(*id);
-                                }
-                            }
-                            // Admins see all that happens.
-                            tell_admins(&admins, &mut letter, &mut gone);
-                        }
-                        Target::One(id) => {
-                            if let Some(line) = clients.get(&id)
-                                && !line.send(&mut letter) {
-                                    slow.push(id);
-                                }
-                        }
-                        Target::Watchers => {
-                            for (id, line) in &clients {
-                                if room.is_watching(*id) && !line.send(&mut letter) {
-                                    slow.push(*id);
-                                }
-                            }
-                            tell_admins(&admins, &mut letter, &mut gone);
-                        }
-                    }
-                }
+                let out = room.drain();
+                let said = out
+                    .iter()
+                    .filter(|(to, _)| recorder.listens() && !matches!(to, Target::One(_)))
+                    .map(|(_, m)| m.clone())
+                    .collect();
+                post.deliver(&room, &mut clients, &mut admins, out);
                 if let Some(text) = recorder.tick(&room, dt, said) {
                     room.news(Target::All, text);
                 }
@@ -1552,30 +1524,25 @@ pub async fn game_loop(
                     && let Some(s) = json(&room.match_status())
                     && let Ok(mut w) = status.write()
                 {
-                    *w = s;
+                    *w = s.as_str().into();
                 }
                 // Admins: the whole state 20 times a second.
-                if !admins.is_empty() && ticks.is_multiple_of(3)
-                    && let Some(m) = json(&AdminOut::AdminState { state: Box::new(vimfps_core::protocol::AdminState {
+                if !admins.is_empty() && ticks.is_multiple_of(3) {
+                    post.state(&admins, vimfps_core::protocol::AdminState {
                         ai_skill: Some(around.ai.skill.load(Ordering::Relaxed)),
                         ai_range: Some(around.ai.range.load(Ordering::Relaxed)),
                         ai_see: Some(around.ai.see().word().into()),
                         replay: Some(around.replay.on.load(Ordering::Relaxed)),
                         ..admin_state(&room, &pings)
-                    }) })
-                {
-                    for (aid, a) in &admins {
-                        if let Err(mpsc::error::TrySendError::Closed(_)) = a.tx.try_send(m.clone()) {
-                            gone.push(aid.to_owned());
-                        }
-                    }
+                    });
                 }
-                for aid in gone {
+                let lost = post.lost();
+                for aid in lost.admins {
                     admins.remove(&aid);
                 }
                 // A client that cannot keep up is dropped (its socket task
                 // ends when the sender goes away).
-                for id in slow {
+                for id in lost.clients {
                     if clients.remove(&id).is_some() {
                         pings.remove(&id);
                         room.leave(id);
@@ -1589,6 +1556,32 @@ pub async fn game_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The match is over when the host is, and what it still had to do is done.
+    #[test]
+    fn the_match_ends_with_the_host() {
+        struct Last(std::sync::mpsc::Sender<Option<String>>);
+        impl Drop for Last {
+            fn drop(&mut self) {
+                std::thread::sleep(Duration::from_millis(50));
+                let on = std::thread::current().name().map(String::from);
+                let _ = self.0.send(on);
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (going, goes) = std::sync::mpsc::channel();
+        let game = Game::start(async move {
+            let _last = Last(tx);
+            loop {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                let _ = going.send(());
+            }
+        })
+        .unwrap();
+        goes.recv().unwrap();
+        drop(game);
+        assert_eq!(rx.try_recv().unwrap().as_deref(), Some("match"));
+    }
 
     #[test]
     fn encodes() {

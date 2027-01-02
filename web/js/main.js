@@ -231,7 +231,8 @@ function balloon(head, body = '', cls = '') {
   const box = $('balloons');
   box.appendChild(b);
   while (box.children.length > 5) box.firstChild.remove();
-  wholeBalloons();
+  // (Once before the next picture, however many come at a time.)
+  wholeBalloons.soon ||= requestAnimationFrame(wholeBalloons);
   const life = cls === 'err' ? 6000 : 3500;
   setTimeout(() => {
     if (settings.get('uianim')) {
@@ -244,6 +245,7 @@ function balloon(head, body = '', cls = '') {
 /// Where there is little room for them (layoutHud), an older one that would
 /// be cut in two is not shown at all.
 function wholeBalloons() {
+  wholeBalloons.soon = 0;
   const all = [...$('balloons').children];
   const cut = all.map((b, i) => i < all.length - 1 && b.offsetTop < 0);
   all.forEach((b, i) => (b.style.visibility = cut[i] ? 'hidden' : ''));
@@ -602,11 +604,11 @@ function scoreboard() {
   const rows = [...game.roster.values()];
   if (!rows.length) return ['(試合に参加していません)'];
   const playing = rows.filter((r) => !r.spectator);
-  const at = places(playing, game.respawnMode);
+  const at = new Map(places(playing, game.respawnMode).map((p, i) => [playing[i], p]));
   return [
     ['   順位', '名前', 'キル', 'デス'],
     ...rows.map((r) => {
-      const p = at[playing.indexOf(r)];
+      const p = at.get(r);
       const tag = r.spectator ? '観戦' : r.out ? '脱落' : r.bot ? 'bot' : r.ai ? 'AI' : '';
       return [`${r.id === game.myId ? '%' : ' '}  ${p ? placeText(p) : '—'}`, r.name, String(r.kills), String(r.deaths), tag];
     }),
@@ -4469,7 +4471,7 @@ function closeBench() {
 
 const SKILL_NAMES = ['とても弱い', '弱い', '普通', '強い (偏差撃ち)', 'とても強い (偏差撃ち)'];
 const CUSTOM_ROWS = [
-  { key: 'bots', label: 'bot の数', values: [...Array(MAX_BOTS_BROWSER + 1).keys()], fmt: (v) => `${v} 体${v > 40 ? ' (重くなります)' : ''}` },
+  { key: 'bots', label: 'bot の数', values: [...Array(MAX_BOTS_BROWSER + 1).keys()], fmt: (v) => `${v} 体${v > 300 ? ' (重くなります)' : ''}` },
   { key: 'skill', label: 'bot の強さ', values: [1, 2, 3, 4, 5], fmt: (v) => `${v} · ${SKILL_NAMES[v - 1]}` },
   { key: 'rule', label: 'ルール', values: ['ffa', 'last'], fmt: (v) => (v === 'ffa' ? '個人戦 (復活あり)' : '復活なし (最後の 1 人が勝ち)') },
   { key: 'time', label: '時間', values: [3, 5, 10, 15, 20, 30, 60], fmt: (v) => `${v} 分` },

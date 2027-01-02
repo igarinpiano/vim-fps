@@ -5,7 +5,7 @@
 use super::field::Field;
 use vimfps_core::ClientId;
 use vimfps_core::math::{Vec3, wrap_angle};
-use vimfps_core::nav::{BUDGET, NavGrid};
+use vimfps_core::nav::NavGrid;
 use vimfps_core::protocol::TankState;
 use vimfps_core::rng::Rng;
 use vimfps_core::sim::{GRAVITY, TANK_RADIUS, throw_speed};
@@ -206,7 +206,7 @@ impl Walker {
             self.path = if grid.clear_line(pos, goal) {
                 vec![goal]
             } else {
-                match grid.path(pos, goal, BUDGET) {
+                match grid.path(pos, goal) {
                     Some(p) => p,
                     None => {
                         self.lost = true;
@@ -436,8 +436,8 @@ mod tests {
     fn a_grenade_lands_near_what_it_is_thrown_at() {
         let mut m = Map::generate(1);
         m.heights.iter_mut().for_each(|h| *h = 0.0);
-        let _ = m.top.take();
         m.solids.clear();
+        m.changed();
         let f = Field::new(m);
         let eye = Vec3::new(0.0, 1.6, 0.0);
         for d in [10.0f32, 15.0, 20.0, 26.0] {
