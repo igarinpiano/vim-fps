@@ -1,7 +1,7 @@
 // Connections. Both kinds look the same to the game: send(obj), and
 // onmessage(msg) / onclose(reason) callbacks.
 
-import { EVERY, Room, loadWasm, messages } from './practice.js';
+import { Room, every, loadWasm, messages } from './practice.js';
 import { Reader, WIRE } from './wire.js';
 
 export const PROTOCOL = 6;
@@ -195,7 +195,7 @@ export class LocalConnection extends Practice {
     this.ex = ex;
     this.room = new Room(ex, seed, bots, mode);
     if (mode.bench) return;
-    this.timer = setInterval(() => this.tick(), EVERY);
+    this.timer = setInterval(() => this.tick(), every(mode));
     setTimeout(() => this.onopen(), 0);
   }
 

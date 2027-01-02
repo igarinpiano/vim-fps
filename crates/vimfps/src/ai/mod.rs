@@ -416,6 +416,7 @@ impl Hub {
             protocol: PROTOCOL,
             spectate,
             ai: true,
+            hz: 0.0,
             tx: Line::Near(tx),
             reply,
         };

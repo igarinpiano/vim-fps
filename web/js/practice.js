@@ -29,13 +29,13 @@ const STEPS = 5;
 const CATCH_UP = 0.5;
 const BUDGET = 40;
 /// How often it goes on (ms), and in a page that is hidden.
-export const EVERY = 1000 / 60;
+export const every = (mode) => 1000 / ((mode && mode.pace && mode.pace.tick) || 60);
 const HIDDEN_EVERY = 1000;
 
 /// A match in the wasm `ex`.
 export class Room {
   /// mode: { range, noRespawn, noRing, noTanks }, or { custom, skill, time,
-  /// frags, ... }, or { bench }.
+  /// frags, ... }, or { bench }. pace: { tick, send }, how finely (a second).
   constructor(ex, seed, bots, mode = {}) {
     // (The wasm takes unsigned numbers: -1 would be four billion bots.)
     bots = Math.max(0, Math.min(MAX_BOTS_BROWSER, Math.floor(bots) || 0));
@@ -47,6 +47,8 @@ export class Room {
     else if (mode.custom && ex.vf_new_custom) ex.vf_new_custom(seed >>> 0, bots, bits, mode.skill || 3, mode.time || 600, mode.frags || 0);
     else if (bits && ex.vf_new_mode) ex.vf_new_mode(seed >>> 0, bots, bits);
     else ex.vf_new(seed >>> 0, bots);
+    // (An older wasm has no such thing.)
+    if (mode.pace && ex.vf_pace) ex.vf_pace(mode.pace.tick, mode.pace.send);
     this.last = performance.now();
   }
 
@@ -127,7 +129,7 @@ export function serve(port, load = loadWasm) {
       case 'start':
         try {
           room = new Room(await load(), m.seed, m.bots, m.mode);
-          timer = setInterval(turn, EVERY);
+          timer = setInterval(turn, every(m.mode));
           port.postMessage({ t: 'ready' });
         } catch (e) {
           port.postMessage({ t: 'failed', why: String(e.message || e) });

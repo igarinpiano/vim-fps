@@ -124,6 +124,9 @@ vimfps host --no-config # 設定ファイルを読まずに起動
 | `no-respawn` | `no-respawn` | 復活なし (最後の 1 人が勝つラウンド制) |
 | `no-ring` | `no-ring` | リングなし |
 | `no-tanks` | `no-tanks` | 戦車なし |
+| `quality` | `quality=xhigh` | 試合の細かさ (`low` `medium` `high` `xhigh` `max`、既定 `high`) |
+| `tick` | `tick=120` | 1 秒に試合を計算する回数 (30〜1000。`quality` の値の代わりに) |
+| `send` | `send=60` | 1 秒に全員の位置を送る回数 (5〜1000。`quality` の値の代わりに) |
 | `max-ai` | `max-ai=50` | 参加できる AI (MCP) の数 (1〜1000、既定 1000) |
 | `ai-skill` | `ai-skill=4` | AI の参加者 (MCP) の腕前 (1〜5、既定 3) |
 | `ai-range` | `ai-range=25` | AI の参加者に、敵の手がかり (文字・赤い ▼・地図・銃声の方角など) を出す距離 (m、0〜250、既定 10) |
@@ -165,7 +168,7 @@ host set nouserskin            " 各自のスキンと :texture を使わせな�
 | 動きの滑らかさ | `adsanim` `moveaccel` `turnanim` `interp` (まとめて `smooth` / `nosmooth`) |
 | 観戦 | `killcam` `autocam` `autopip` `pips` |
 
-人や端末によって違うものは、いつも各自のままです: `name` `forward` `invert` `timeoutlen` `touch` `autojoin`、音 (`volume` `speakers` `spatial` `reverb` `eq`)、揺れとアニメーション (`bob` `uianim`)。
+人や端末によって違うものは、いつも各自のままです: `name` `forward` `invert` `timeoutlen` `touch` `autojoin`、細かさ (`quality`)、音 (`volume` `speakers` `spatial` `reverb` `eq`)、揺れとアニメーション (`bob` `uianim`)。
 
 **スキンもそろえる**とき:
 

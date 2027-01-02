@@ -23,8 +23,9 @@ use std::sync::atomic::Ordering;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
-use vimfps_core::protocol::{AdminMsg, AdminOut, JoinUrl, Reach, Specs};
-use vimfps_core::{ClientId, ClientMsg, Config, Room, ServerMsg, Target, sim::TICK_RATE};
+use vimfps_core::protocol::{AdminMsg, AdminOut, JoinUrl, Reach};
+use vimfps_core::quality::{self, Pace};
+use vimfps_core::{ClientId, ClientMsg, Config, Room, ServerMsg, Target};
 
 /// `--tunnel`: by which way people come in from the internet.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,6 +104,17 @@ pub struct HostArgs {
     /// 管理コマンドの ai see で変えられます
     #[arg(long, value_name = "both|picture|text", default_value = "both", value_parser = ["both", "picture", "text"])]
     pub ai_see: String,
+    /// 試合の細かさ: low / medium (軽い、回線が細い) / high (ふつう) / xhigh (計算 120 回・送信 60 回) /
+    /// max (計算はこのパソコンのできるかぎり、送信は参加者の画面に合わせて)。
+    /// 細かいほど動きが新しくなめらかで、そのぶん CPU と通信量を使います。武器や bot の強さは同じです
+    #[arg(long, value_name = "段階", default_value = quality::HIGH, value_parser = quality::LEVELS)]
+    pub quality: String,
+    /// 1 秒に試合を計算する回数 (--quality の値の代わりに)
+    #[arg(long, value_name = "回", value_parser = clap::value_parser!(u32).range(30..=1000))]
+    pub tick: Option<u32>,
+    /// 1 秒に全員の位置を送る回数 (--quality の値の代わりに。計算の回数まで)
+    #[arg(long, value_name = "回", value_parser = clap::value_parser!(u32).range(5..=1000))]
+    pub send: Option<u32>,
     /// 起動時に新しいバージョンを確認しない
     #[arg(long)]
     pub no_update_check: bool,
@@ -185,6 +197,9 @@ impl Default for HostArgs {
             ai_skill: crate::ai::DEFAULT_SKILL,
             ai_range: crate::ai::DEFAULT_RANGE,
             ai_see: "both".into(),
+            quality: quality::HIGH.into(),
+            tick: None,
+            send: None,
             no_update_check: false,
             no_network_check: false,
             web: crate::webclient::DEFAULT_WEB.into(),
@@ -210,6 +225,8 @@ pub enum Event {
         spectate: bool,
         /// Played by an AI (ai/), which everyone is told.
         ai: bool,
+        /// How often their screen shows a picture (0: not known).
+        hz: f32,
         tx: Line,
         /// Who they are now, and what they are called: names are cleaned, and
         /// no two are alike.
@@ -255,6 +272,8 @@ struct AppState {
     admin_root: bool,
     /// `/match.json`: the match's phase (kept up to date by the game loop).
     status: Status,
+    /// So many messages a second one may send: two for each tick.
+    words: f32,
 }
 
 pub type Status = Arc<std::sync::RwLock<Arc<str>>>;
@@ -370,6 +389,20 @@ fn more_files() {
     }
 }
 
+impl HostArgs {
+    /// How finely the match is worked out and told.
+    fn pace(&self) -> Pace {
+        let mut pace = Pace::of(&self.quality).unwrap_or_default();
+        if let Some(n) = self.tick {
+            pace.tick = n as f32;
+        }
+        if let Some(n) = self.send {
+            pace.send = Some(n as f32);
+        }
+        pace
+    }
+}
+
 async fn host(args: HostArgs) -> i32 {
     let seed = args.seed.unwrap_or_else(|| {
         std::time::SystemTime::now()
@@ -393,6 +426,7 @@ async fn host(args: HostArgs) -> i32 {
         tanks: !args.no_tanks,
         managed: !args.autostart,
         shared: Vec::new(),
+        pace: args.pace(),
     };
     let admins = match crate::admin::parse_admins(&args.admin) {
         Ok(a) => a,
@@ -490,6 +524,7 @@ async fn host(args: HostArgs) -> i32 {
         admin: admin_listener.is_none(),
         admin_root: false,
         status: status.clone(),
+        words: cfg.pace.tick.max(60.0) * 2.0,
     };
     let server_name = args.name.clone();
     let join = Join::relayed(space.as_ref().map(|s| s.url(args.port)));
@@ -561,6 +596,9 @@ async fn host(args: HostArgs) -> i32 {
     });
 
     println!("vim-fps v{} — マップ seed {seed}", vimfps_core::VERSION);
+    if cfg.pace != Pace::default() {
+        println!("  細かさ:   {}", fineness(&args.quality, &cfg.pace));
+    }
     let pw_frag = cfg
         .password
         .as_ref()
@@ -1185,6 +1223,7 @@ async fn client(mut socket: WebSocket, st: AppState, who: Visitor, waiting: Wait
         protocol,
         spectate,
         wire,
+        hz,
     }) = serde_json::from_str::<ClientMsg>(&text)
     else {
         return;
@@ -1211,6 +1250,7 @@ async fn client(mut socket: WebSocket, st: AppState, who: Visitor, waiting: Wait
             protocol,
             spectate,
             ai: false,
+            hz,
             tx: Line::far(tx, wire),
             reply: reply_tx,
         })
@@ -1230,8 +1270,9 @@ async fn client(mut socket: WebSocket, st: AppState, who: Visitor, waiting: Wait
         who.ip
     );
 
-    // Token bucket: 120 messages per second, bursts of 240.
-    let mut tokens = 240.0f32;
+    // Token bucket: 120 messages per second (more when the match is finer),
+    // bursts of twice as many.
+    let mut tokens = st.words * 2.0;
     let mut last = Instant::now();
     loop {
         tokio::select! {
@@ -1243,7 +1284,7 @@ async fn client(mut socket: WebSocket, st: AppState, who: Visitor, waiting: Wait
                     _ => continue,
                 };
                 let now = Instant::now();
-                tokens = (tokens + now.duration_since(last).as_secs_f32() * 120.0).min(240.0);
+                tokens = (tokens + now.duration_since(last).as_secs_f32() * st.words).min(st.words * 2.0);
                 last = now;
                 if tokens < 1.0 {
                     continue;
@@ -1390,11 +1431,123 @@ impl Drop for Game {
 }
 
 /// The ticks of the match. One that is late does not put off the next ones
-/// (the clock of Windows alone would make 42 a second of them).
-fn pace() -> tokio::time::Interval {
-    let mut each = tokio::time::interval(Duration::from_secs_f32(1.0 / TICK_RATE));
-    each.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    each
+/// (the clock of Windows alone would make 42 a second of 60).
+enum Clock {
+    Timer(tokio::time::Interval),
+    /// More than 60 a second: the timers here are too coarse for that on some
+    /// systems, so a thread of its own says when.
+    Fine {
+        bell: Arc<tokio::sync::Notify>,
+        /// When the last one came, and when the next may.
+        last: Instant,
+        rested: Instant,
+    },
+}
+
+impl Clock {
+    fn new(rate: f32) -> Clock {
+        let each = Duration::from_secs_f32(1.0 / rate);
+        if rate <= 60.0 {
+            let mut each = tokio::time::interval(each);
+            each.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            return Clock::Timer(each);
+        }
+        let bell = Arc::new(tokio::sync::Notify::new());
+        let to = Arc::downgrade(&bell);
+        std::thread::spawn(move || {
+            let mut next = Instant::now();
+            while let Some(bell) = to.upgrade() {
+                // (Nobody listens: this one is left out.)
+                bell.notify_one();
+                drop(bell);
+                let now = Instant::now();
+                next += each;
+                if next < now {
+                    next = now;
+                }
+                std::thread::sleep(next - now);
+            }
+        });
+        let now = Instant::now();
+        Clock::Fine {
+            bell,
+            last: now,
+            rested: now,
+        }
+    }
+
+    async fn tick(&mut self) {
+        match self {
+            Clock::Timer(each) => {
+                each.tick().await;
+            }
+            Clock::Fine { bell, last, rested } => {
+                loop {
+                    bell.notified().await;
+                    // As many as it can, but with a rest after each: the
+                    // others here need some time, too. Never fewer than 60 a
+                    // second for that.
+                    let now = Instant::now();
+                    if now >= *rested || now.duration_since(*last) >= Duration::from_millis(16) {
+                        *last = now;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// What the tick that came last was for is done.
+    fn done(&mut self) {
+        if let Clock::Fine { last, rested, .. } = self {
+            let now = Instant::now();
+            *rested = now + now.duration_since(*last) / 2;
+        }
+    }
+}
+
+/// What the host is told of it at the start.
+fn fineness(level: &str, pace: &Pace) -> String {
+    let tick = if pace.tick >= quality::MOST {
+        "できるかぎり (1 秒に最大 1000 回)".into()
+    } else {
+        format!("1 秒に {} 回", pace.tick)
+    };
+    let send = match pace.send {
+        Some(n) => format!("{} 回", n.min(pace.tick)),
+        None => "いちばん速い参加者の画面に合わせて".into(),
+    };
+    let own = Pace::of(level) != Some(*pace);
+    let level = if own { "個別の指定" } else { level };
+    format!("{level} (計算: {tick}、送信: {send})")
+}
+
+/// Something done so often a second, at the end of a tick.
+struct Every {
+    each: f32,
+    wait: f32,
+}
+
+impl Every {
+    fn new(rate: f32) -> Every {
+        Every {
+            each: 1.0 / rate,
+            wait: 0.0,
+        }
+    }
+
+    /// After `dt` more seconds: the time since the last one, if it is time.
+    /// (A little too soon is better than a tick too late.)
+    fn due(&mut self, dt: f32) -> Option<f32> {
+        self.wait += dt;
+        (self.wait >= self.each * 0.9).then(|| std::mem::take(&mut self.wait))
+    }
+}
+
+/// The fastest screen of all.
+fn fastest(screens: &HashMap<ClientId, f32>) -> f32 {
+    let all = screens.values().filter(|hz| hz.is_finite());
+    all.fold(0.0f32, |a, b| a.max(*b)).min(quality::MOST)
 }
 
 pub async fn game_loop(
@@ -1405,28 +1558,44 @@ pub async fn game_loop(
     around: Around,
 ) {
     let mut recorder = crate::replay::Recorder::new(around.replay.clone(), server_name.clone());
+    let pace = cfg.pace;
     let mut room = Room::new(cfg);
     let mut clients = Clients::new();
     let mut admins = Admins::new();
     let mut post = Post::default();
     let mut next_admin = 1u32;
     let mut pings: HashMap<ClientId, f32> = HashMap::new();
-    let mut interval = pace();
+    // How often their screens show a picture.
+    let mut screens: HashMap<ClientId, f32> = HashMap::new();
+    let mut clock = Clock::new(pace.tick);
     let mut last = Instant::now();
-    let mut ticks = 0u64;
+    // What is done only so often, however many ticks there are: writing down
+    // the match, the status, the admins' state.
+    let mut recorded = Every::new(if pace.tick > 60.0 {
+        60.0
+    } else {
+        f32::INFINITY
+    });
+    let mut news_of_it = Vec::new();
+    let mut status_due = Every::new(6.0);
+    let mut admins_due = Every::new(20.0);
     loop {
         tokio::select! {
             ev = events.recv() => {
                 let Some(ev) = ev else { break };
                 match ev {
-                    Event::Join { name, password, protocol, spectate, ai, tx, reply } => {
+                    Event::Join { name, password, protocol, spectate, ai, hz, tx, reply } => {
+                        // (Before: they are told how often they will hear.)
+                        room.screens = fastest(&screens).max(hz.clamp(0.0, quality::MOST));
                         let r = room.join_as(&name, password.as_deref(), protocol, spectate, ai);
                         if let Ok(id) = r {
                             clients.insert(id, tx);
+                            screens.insert(id, hz);
                             if recorder.runs() {
                                 room.news(Target::One(id), crate::replay::RECORDED);
                             }
                         }
+                        room.screens = fastest(&screens);
                         let called = |id| room.name_of(id).unwrap_or_default().to_string();
                         let _ = reply.send(r.map(|id| (id, called(id))));
                     }
@@ -1445,6 +1614,8 @@ pub async fn game_loop(
                         clients.remove(&id);
                         pings.remove(&id);
                         room.leave(id);
+                        screens.remove(&id);
+                        room.screens = fastest(&screens);
                     }
                     Event::AdminJoin { name, wire, tx, reply } => {
                         let aid = next_admin;
@@ -1455,7 +1626,7 @@ pub async fn game_loop(
                             server: server_name.clone(),
                             version: vimfps_core::VERSION.into(),
                             map: Box::new((*room.map).clone()),
-                            specs: Box::new(Specs::current()),
+                            specs: Box::new(room.specs()),
                             max_bots: vimfps_core::sim::MAX_BOTS,
                             join: addresses,
                             join_here: here,
@@ -1511,32 +1682,33 @@ pub async fn game_loop(
                     }
                 }
             }
-            _ = interval.tick() => {
+            () = clock.tick() => {
                 let now = Instant::now();
                 let dt = now.duration_since(last).as_secs_f32();
                 last = now;
                 room.hands = crate::ai::film::idle();
                 room.tick(dt);
-                ticks += 1;
                 let out = room.drain();
-                let said = out
-                    .iter()
-                    .filter(|(to, _)| recorder.listens() && !matches!(to, Target::One(_)))
-                    .map(|(_, m)| m.clone())
-                    .collect();
+                news_of_it.extend(
+                    out.iter()
+                        .filter(|(to, _)| recorder.listens() && !matches!(to, Target::One(_)))
+                        .map(|(_, m)| m.clone()),
+                );
                 post.deliver(&room, &mut clients, &mut admins, out);
-                if let Some(text) = recorder.tick(&room, dt, said) {
+                if let Some(dt) = recorded.due(dt)
+                    && let Some(text) = recorder.tick(&room, dt, std::mem::take(&mut news_of_it))
+                {
                     room.news(Target::All, text);
                 }
                 // The public status, a few times a second.
-                if ticks.is_multiple_of(10)
+                if status_due.due(dt).is_some()
                     && let Some(s) = json(&room.match_status())
                     && let Ok(mut w) = status.write()
                 {
                     *w = s.as_str().into();
                 }
                 // Admins: the whole state 20 times a second.
-                if !admins.is_empty() && ticks.is_multiple_of(3) {
+                if admins_due.due(dt).is_some() && !admins.is_empty() {
                     post.state(&admins, vimfps_core::protocol::AdminState {
                         ai_skill: Some(around.ai.skill.load(Ordering::Relaxed)),
                         ai_range: Some(around.ai.range.load(Ordering::Relaxed)),
@@ -1557,6 +1729,7 @@ pub async fn game_loop(
                         room.leave(id);
                     }
                 }
+                clock.done();
             }
         }
     }
@@ -1597,7 +1770,7 @@ mod tests {
     fn the_match_keeps_its_pace() {
         let (tx, rx) = std::sync::mpsc::channel();
         let _game = Game::start(async move {
-            let mut each = pace();
+            let mut each = Clock::new(60.0);
             each.tick().await;
             let from = Instant::now();
             for _ in 0..90 {
@@ -1610,6 +1783,89 @@ mod tests {
         // 1.5 s, and some more on a busy machine.
         let fine = Duration::from_millis(1400)..Duration::from_millis(2300);
         assert!(fine.contains(&took), "{took:?}");
+    }
+
+    /// Finer than the timers of some systems: still as many, and not one after
+    /// the other for those that were missed.
+    #[test]
+    fn a_fine_match_keeps_its_pace_too() {
+        for rate in [120.0, 240.0] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _game = Game::start(async move {
+                let mut each = Clock::new(rate);
+                each.tick().await;
+                let from = Instant::now();
+                for _ in 0..rate as u32 {
+                    each.tick().await;
+                    each.done();
+                }
+                let _ = tx.send(from.elapsed());
+            })
+            .unwrap();
+            let took = rx.recv().unwrap();
+            let fine = Duration::from_millis(930)..Duration::from_millis(1400);
+            assert!(fine.contains(&took), "{rate}: {took:?}");
+        }
+    }
+
+    /// A tick that takes long is followed by a rest, half as long.
+    #[test]
+    fn there_is_time_for_others_however_fine_it_is() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _game = Game::start(async move {
+            let mut each = Clock::new(quality::MOST);
+            let (from, mut n) = (Instant::now(), 0);
+            while from.elapsed() < Duration::from_millis(600) {
+                each.tick().await;
+                std::thread::sleep(Duration::from_millis(4));
+                each.done();
+                n += 1;
+            }
+            let _ = tx.send(n);
+        })
+        .unwrap();
+        // 4 ms and 2 ms each, at the very best.
+        let n = rx.recv().unwrap();
+        assert!((20..=101).contains(&n), "{n}");
+    }
+
+    #[test]
+    fn what_is_done_every_now_and_then() {
+        let times = |rate: f32, dt: f32| {
+            let mut e = Every::new(rate);
+            (0..(10.0 / dt).round() as u32)
+                .filter(|_| e.due(dt).is_some())
+                .count()
+        };
+        // Each tick, as ever, where there is no end to it.
+        assert_eq!(times(f32::INFINITY, 1.0 / 60.0), 600);
+        assert!((199..=201).contains(&times(20.0, 1.0 / 60.0)));
+        assert!((590..=610).contains(&times(60.0, 1.0 / 120.0)));
+        assert!((190..=225).contains(&times(20.0, 0.001)));
+    }
+
+    #[test]
+    fn how_fine_the_host_wants_it() {
+        let args = |q: &str, tick, send| HostArgs {
+            quality: q.into(),
+            tick,
+            send,
+            ..Default::default()
+        };
+        assert_eq!(HostArgs::default().pace(), Pace::default());
+        let own = args("xhigh", None, Some(30)).pace();
+        assert_eq!((own.tick, own.send), (120.0, Some(30.0)));
+        let said = |q: &str, tick, send| fineness(q, &args(q, tick, send).pace());
+        assert_eq!(
+            said("xhigh", None, None),
+            "xhigh (計算: 1 秒に 120 回、送信: 60 回)"
+        );
+        assert!(said("max", None, None).contains("画面に合わせて"));
+        // (No more than there are ticks.)
+        assert!(said("high", None, Some(240)).ends_with("送信: 60 回)"));
+        let screens = HashMap::from([(1, 60.0), (2, 144.0), (3, f32::NAN), (4, 1e9)]);
+        assert_eq!(fastest(&screens), 1000.0);
+        assert_eq!(fastest(&HashMap::new()), 0.0);
     }
 
     #[test]

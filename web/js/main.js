@@ -22,6 +22,7 @@ import { halfWidth } from './lens.js';
 import { Callouts, RING, freeArea, project, windowSize } from './callout.js';
 import { BOOT_TIME, deathScreen } from './death.js';
 import { EQ_PRESETS, EQ_TYPE_NAMES, parseEq, formatEq, eqGraph, apoToEq, looksLikeApo } from './eq.js';
+import { Screen, lagFor, practicePace } from './quality.js';
 import { THEMES, DEFAULT_THEME, findTheme } from './themes.js';
 import { ThemeHud } from './themehud.js';
 import { decorate, lettering } from './themedeco.js';
@@ -61,6 +62,8 @@ const game = {
   world: null,
   roster: new Map(),
   snaps: [],
+  /// How far behind the newest of them the others are shown (ms).
+  lag: 100,
   grenades: [],
   me: null,
   left: 0,
@@ -191,6 +194,7 @@ function resetGame() {
   game.seen = new Map();
   netStats.rtts = [];
   netStats.snaps = [];
+  game.lag = 100;
   netStats.last = null;
   game.held = { fwd: false, back: false, left: false, right: false, up: false, down: false, tiltUp: false, tiltDown: false };
 }
@@ -1851,7 +1855,7 @@ function hostLines() {
     ...(lines.length ? lines.map((l) => `  ${l}`) : ['  (なし)']),
     '',
     '  書ける項目: port bind tunnel password bots bot-skill max-players time-limit frag-limit seed name',
-    '              no-respawn no-ring no-tanks max-ai ai-skill ai-range ai-see no-ai no-update-check no-network-check web',
+    '              no-respawn no-ring no-tanks quality tick send max-ai ai-skill ai-range ai-see no-ai no-update-check no-network-check web',
     '              skin admin admin-port admin-bind admin-tunnel autostart replay',
     '  全員の設定をそろえる: host set theme=95 fov=90 nocompass (:set と同じ書き方)',
     `  くわしくは ${DOC_URL}`,
@@ -2452,7 +2456,7 @@ function attach(conn, practice) {
 }
 
 function joinMsg(password, spectate = false) {
-  return { t: 'join', name: settings.get('name') || '', password: password || null, protocol: PROTOCOL, spectate };
+  return { t: 'join', name: settings.get('name') || '', password: password || null, protocol: PROTOCOL, spectate, hz: display.hz };
 }
 
 /// The server being called: { conn, timer }, or null. What is on goes on
@@ -2639,7 +2643,7 @@ async function startPractice(bots, mode = {}) {
   balloon(`${name.long}を準備中…`);
   try {
     const seed = mode.seed || Math.floor(Math.random() * 100000);
-    const conn = await LocalConnection.create(seed, Number.isFinite(bots) ? bots : 5, mode);
+    const conn = await LocalConnection.create(seed, Number.isFinite(bots) ? bots : 5, { ...mode, pace: practicePace(settings, display.hz) });
     attach(conn, true);
     game.offlineName = name;
     conn.onopen = () => conn.send(joinMsg(null));
@@ -3608,10 +3612,17 @@ function onSnap(m) {
   }
   game.tanks = m.tanks || [];
   game.ring = m.ring || null;
+  const before = game.snaps.at(-1);
   game.snaps.push({ t: now, players, tanks });
   netStats.snaps.push(now);
-  if (netStats.snaps.length > 60) netStats.snaps.shift();
-  if (game.snaps.length > 12) game.snaps.shift();
+  while (netStats.snaps.length > 60 && netStats.snaps[0] < now - 3000) netStats.snaps.shift();
+  while (game.snaps.length > 12 && game.snaps[1].t < now - 300) game.snaps.shift();
+  // How far behind the others are shown. (Farther at once, nearer only bit by
+  // bit: a line that has been unsteady may be so again.)
+  const rate = (game.specs && game.specs.snap_rate) || 20;
+  const lag = lagFor(netStats.snaps.slice(-60).map((t, i, all) => t - all[i - 1]).slice(1), rate);
+  game.lag = rate > 20 && lag < game.lag ? game.lag + (lag - game.lag) / rate : lag;
+  const since = rate > 20 ? Math.min(0.1, before ? (now - before.t) / 1000 : 1 / rate) : 1 / rate;
   const mine = players.get(game.myId);
   const drove = game.myTank;
   game.myTank = mine && mine.alive && mine.tank != null && !m.watching ? mine.tank : null;
@@ -3650,7 +3661,7 @@ function onSnap(m) {
   // Footsteps of others (positional).
   for (const p of m.players) {
     if (p.id === game.myId || !p.alive || !p.mv) continue;
-    const acc = (game.steps.get(p.id) || 0) + (p.sneak ? SNEAK_SPEED : RUN_SPEED) * (m.dt ?? 1 / 20);
+    const acc = (game.steps.get(p.id) || 0) + (p.sneak ? SNEAK_SPEED : RUN_SPEED) * (m.dt ?? since);
     if (acc > 2.2) {
       sound.footstep({ x: p.x, y: p.y, z: p.z }, p.sneak);
       game.steps.set(p.id, 0);
@@ -4000,6 +4011,7 @@ settings.onChange((k, v) => {
     applyWorld();
     refreshLook();
   }
+  if (k === 'quality' && renderer) renderer.unsized = renderer.stale = true;
   // Guns on the ground change at once (players' guns on the next frame).
   if (k === 'cardboard' && renderer) renderer.setPickups(lastPickups);
 });
@@ -4048,7 +4060,10 @@ function sendInput(now, all = false) {
   const held = JSON.stringify(keys);
   const json = JSON.stringify(msg);
   const since = now - game.lastSend;
-  if (json === game.lastInput ? since <= 250 : held === game.lastHeld && since < 12 && !all) return;
+  // (Where one looks goes out 80 times a second, or as often as a finer match
+  // has a use for.)
+  const gap = Math.max(2, Math.min(12, 720 / ((game.specs && game.specs.tick_rate) || 60)));
+  if (json === game.lastInput ? since <= 250 : held === game.lastHeld && since < gap && !all) return;
   game.conn.send(msg);
   game.lastInput = json;
   game.lastHeld = held;
@@ -4063,13 +4078,13 @@ function aimed(msg) {
   game.conn.send(msg);
 }
 
-/// The two snapshots around "100 ms ago" and how far between them that is.
+/// The two snapshots around a tenth of a second ago (game.lag) and how far between them that is.
 function snapPair(now) {
   // (A replay has all of them: it is as it was at this very moment.)
   const exact = game.replay && game.replay.pair();
   if (exact) return exact;
   const snaps = game.snaps;
-  const t = now - 100;
+  const t = now - game.lag;
   let a = snaps[0];
   let b = snaps[snaps.length - 1];
   for (let i = snaps.length - 1; i > 0; i--) {
@@ -4123,7 +4138,9 @@ function myTank() {
 /// How fast the tank you drive rolls along its hull (m/s, back: negative),
 /// by the last two snapshots.
 function tankSpeed() {
-  const [a, b] = game.snaps.slice(-2);
+  // (Not two that are nearly the same moment: how far it came is rounded.)
+  const b = game.snaps.at(-1);
+  const a = b && (game.snaps.findLast((s) => s.t <= b.t - 45) || game.snaps[0]);
   const ta = a && a.tanks.get(game.myTank);
   const tb = b && b.tanks.get(game.myTank);
   if (!ta || !tb || b.t <= a.t) return 0;
@@ -4191,12 +4208,15 @@ function heldGun() {
   return inv.guns[i];
 }
 
+/// What this screen can show.
+const display = new Screen();
 let last = performance.now();
 let fpsAcc = 0;
 let fpsN = 0;
 let pingTimer = 0;
 
 function frame(now) {
+  display.see(now);
   const passed = (now - last) / 1000;
   const dt = Math.min(0.1, passed);
   last = now;
@@ -4413,7 +4433,7 @@ function netLines(now, short = false) {
     ['通信量', `下り ${fmtBytes(Math.round(netStats.rateIn))}/s · 上り ${fmtBytes(Math.round(netStats.rateOut))}/s · ${netStats.msgRate.toFixed(0)} メッセージ/秒`],
     ['合計', `下り ${fmtBytes(st.bytesIn)} (${st.msgsIn}) · 上り ${fmtBytes(st.bytesOut)} (${st.msgsOut})`],
   ];
-  if (sp) rows.push(['サーバー', `${sp.tick_rate} Hz で計算 · ${sp.snap_rate} Hz で送信 · 補間の遅れ ${settings.get('interp') ? '100 ms' : 'なし'}`]);
+  if (sp) rows.push(['サーバー', `${sp.tick_rate >= 1000 ? 'できるかぎり' : `${sp.tick_rate} Hz で`}計算 · ${Math.round(sp.snap_rate)} Hz で送信${sn && sn.rate < sp.snap_rate * 0.8 ? ' (間に合っていません)' : ''} · 補間の遅れ ${settings.get('interp') ? `${Math.round(game.lag)} ms` : 'なし'}`]);
   return rows;
 }
 

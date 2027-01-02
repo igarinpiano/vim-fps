@@ -7,6 +7,7 @@
 // EVENT_SOUNDS).
 
 import { parseEq, isFlat, biquad } from './eq.js';
+import { quality } from './quality.js';
 import { LAYOUTS, resolveMode, azimuth, panGains, distanceGain, spreadAt, DISTANCE } from './surround.js';
 import { airCutoff, OCCLUDED, wetLevel, ROOMS, impulse, underRoof, SOUND_BLOCKERS } from './acoustics.js';
 import { rayBox } from './world.js';
@@ -25,10 +26,6 @@ export const EVENT_SOUNDS = {
   shutdown: '試合終了時 (システム終了音)',
 };
 const SOUND_EXTS = ['wav', 'mp3', 'ogg'];
-
-/// Among so many sounds that are as loud or louder nobody makes out one more.
-/// (Hundreds who shoot would hold the page up with what is not heard.)
-export const DIN = 48;
 
 export class Sound {
   constructor(settings) {
@@ -692,13 +689,15 @@ export class Sound {
   }
 
   /// Whether a sound at `pos` (null: one's own) is made out among the others.
+  /// (Hundreds who shoot would hold the page up with what is not heard.)
   heard(pos, gain, dur) {
     if (!this.ctx) return false;
     if (!pos) return true;
     const now = this.ctx.currentTime;
     const loud = gain * distanceGain(Math.hypot(pos.x - this.lx, pos.y - this.ly, pos.z - this.lz));
     this.din = this.din.filter((v) => v.until > now);
-    if (this.din.length >= DIN && this.din.filter((v) => v.loud >= loud).length >= DIN) return false;
+    const most = quality(this.s).sounds;
+    if (this.din.length >= most && this.din.filter((v) => v.loud >= loud).length >= most) return false;
     this.din.push({ loud, until: now + dur });
     return true;
   }

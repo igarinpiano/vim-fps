@@ -1,8 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { DIN, Sound } from '../../web/js/audio.js';
+import { Sound } from '../../web/js/audio.js';
 import { Director, FEW, NEAR } from '../../web/js/director.js';
+import { quality } from '../../web/js/quality.js';
 import { Settings } from '../../web/js/settings.js';
+
+const DIN = quality(new Settings(null)).sounds;
 
 /// Ears at the origin, with a clock to be set.
 function ears() {
