@@ -5,6 +5,7 @@ use crate::map::{Map, PickupKind};
 use crate::math::{Aabb, Vec3, ray_sphere, wrap_angle};
 use crate::nav::NavGrid;
 use crate::protocol::*;
+use crate::quality::Pace;
 use crate::rng::Rng;
 use crate::weapons::*;
 use std::collections::BTreeMap;
@@ -12,7 +13,6 @@ use std::sync::{Arc, OnceLock};
 
 pub const TICK_RATE: f32 = 60.0;
 pub const SNAP_RATE: f32 = 20.0;
-const SNAP_EVERY: f32 = 1.0 / SNAP_RATE;
 pub const RUN_SPEED: f32 = 6.0;
 pub const SNEAK_SPEED: f32 = 2.6;
 pub const ACCEL: f32 = 40.0;
@@ -42,9 +42,8 @@ pub const DROP_TTL: f32 = 30.0;
 /// on this one). Past that the match slows down.
 pub const MAX_BOTS: u32 = 2000;
 /// More players than this (people and bots) make a crowd: the roster and the
-/// pickups are sent at most every CROWD_LIST_EVERY seconds.
+/// pickups are sent only every now and then (`Pace::lists`).
 pub const CROWD: usize = 32;
-pub const CROWD_LIST_EVERY: f32 = 0.5;
 
 /// So many bots that it pays to have others help them look (crew.rs), and how
 /// many are looked after together.
@@ -135,6 +134,11 @@ pub fn throw_speed(power: u32) -> f32 {
 
 impl Specs {
     pub fn current() -> Specs {
+        Specs::at(TICK_RATE, SNAP_RATE)
+    }
+
+    /// In a room of this pace.
+    fn at(tick_rate: f32, snap_rate: f32) -> Specs {
         Specs {
             guns: Gun::ALL
                 .iter()
@@ -178,8 +182,8 @@ impl Specs {
             throw_speeds: (1..=MAX_THROW).map(throw_speed).collect(),
             head_radius: HEAD_RADIUS,
             gravity: GRAVITY,
-            tick_rate: TICK_RATE,
-            snap_rate: SNAP_RATE,
+            tick_rate,
+            snap_rate,
             tank_hp: TANK_HP,
             tank_speed: TANK_SPEED,
             tank_reverse: TANK_REVERSE,
@@ -233,6 +237,8 @@ pub struct Config {
     /// What the host sets for everyone: `:set` words, checked by the host
     /// (`ServerMsg::Shared`). The room only passes them on.
     pub shared: Vec<String>,
+    /// How finely it is worked out and told.
+    pub pace: Pace,
 }
 
 impl Default for Config {
@@ -252,6 +258,7 @@ impl Default for Config {
             tanks: true,
             managed: false,
             shared: Vec::new(),
+            pace: Pace::default(),
         }
     }
 }
@@ -779,6 +786,9 @@ pub struct Room {
     /// How many cores it may take for what can be shared out (crew.rs). What
     /// happens in the match is the same with any number.
     pub hands: usize,
+    /// How often the fastest screen in the match shows a picture (Hz; 0: nobody
+    /// has said).
+    pub screens: f32,
     rng: Rng,
     players: BTreeMap<ClientId, Player>,
     next_id: ClientId,
@@ -803,7 +813,7 @@ pub struct Room {
     next: Option<MatchSettings>,
     snap_acc: f32,
     /// Since the roster and the list of pickups were last sent (a crowded
-    /// room sends them at most every CROWD_LIST_EVERY seconds).
+    /// room sends them at most every `Pace::lists` seconds).
     roster_wait: f32,
     pickups_wait: f32,
     out: Vec<(Target, ServerMsg)>,
@@ -999,6 +1009,7 @@ impl Room {
             cfg,
             map: Arc::new(map),
             hands: 1,
+            screens: 0.0,
             players: BTreeMap::new(),
             next_id: 1,
             next_obj,
@@ -2414,15 +2425,16 @@ impl Room {
         // (What is left over counts for the next one, or they would come
         // late by half a tick each time. Ones missed are left out.)
         self.snap_acc += dt;
-        if self.snap_acc >= SNAP_EVERY - 1e-4 {
-            self.snap_acc = (self.snap_acc - SNAP_EVERY).max(0.0) % SNAP_EVERY;
+        let every = 1.0 / self.send_rate();
+        if self.snap_acc >= every - 1e-4 {
+            self.snap_acc = (self.snap_acc - every).max(0.0) % every;
             self.snapshot();
         }
         // The roster and the pickups go whole. In a crowd they change on
         // almost every tick (hundreds of bots dying and dropping guns): at
         // most twice a second there, at once otherwise.
         let every = if self.players.len() > CROWD {
-            CROWD_LIST_EVERY
+            self.cfg.pace.lists
         } else {
             0.0
         };
@@ -2440,6 +2452,17 @@ impl Room {
             let list = self.lying();
             self.send(Target::All, ServerMsg::Pickups { list });
         }
+    }
+
+    /// Snapshots a second: no more than there are ticks.
+    pub fn send_rate(&self) -> f32 {
+        let pace = &self.cfg.pace;
+        pace.send.unwrap_or(self.screens.max(60.0)).min(pace.tick)
+    }
+
+    /// The numbers of the game, in this room.
+    pub fn specs(&self) -> Specs {
+        Specs::at(self.cfg.pace.tick, self.send_rate())
     }
 
     /// No-respawn: the round is over when at most one of those who started
@@ -3295,7 +3318,7 @@ impl Room {
             return;
         }
         p.inv.guns[i].ammo -= 1;
-        p.cooldown = st.interval;
+        p.cooldown = self.cfg.pace.between(st.interval);
         p.protect = 0.0;
         let eye = p.pos + Vec3::new(0.0, eye_height(p.input.sneak), 0.0);
         let moving = p.vel.length_xz() > 0.5;
@@ -3683,7 +3706,7 @@ impl Room {
             time_limit: self.cfg.time_limit,
             frag_limit: self.cfg.frag_limit,
             practice: self.cfg.practice,
-            specs: Box::new(Specs::current()),
+            specs: Box::new(self.specs()),
             respawn: self.cfg.respawn,
             range: self.cfg.range,
             spectator,
@@ -3744,17 +3767,26 @@ impl Room {
     }
 
     fn snapshot(&mut self) {
+        // (Told more often they move less each time: a centimetre would show.)
+        let fine = self.send_rate() > 30.0;
+        let r = |v: f32| {
+            if fine {
+                (v * 1000.0).round() / 1000.0
+            } else {
+                r2(v)
+            }
+        };
         let players: Arc<[PlayerState]> = self
             .players
             .values()
             .filter(|p| !p.spectator)
             .map(|p| PlayerState {
                 id: p.id,
-                x: r2(p.pos.x),
-                y: r2(p.pos.y),
-                z: r2(p.pos.z),
-                yaw: r2(p.yaw),
-                pitch: r2(p.pitch),
+                x: r(p.pos.x),
+                y: r(p.pos.y),
+                z: r(p.pos.z),
+                yaw: r(p.yaw),
+                pitch: r(p.pitch),
                 alive: p.alive,
                 sneak: p.input.sneak,
                 ads: p.input.ads,
@@ -5712,6 +5744,49 @@ mod tests {
             saw > 2000 && heard > 20 && places > 80,
             "{saw} {heard} {places}"
         );
+    }
+
+    /// As many snapshots as the host wants, or as the fastest screen shows, and
+    /// never more than there are ticks.
+    #[test]
+    fn snapshots_go_by_the_pace() {
+        let count = |level: &str, screens: f32| {
+            let pace = Pace::of(level).unwrap();
+            let mut r = Room::new(Config {
+                bots: 3,
+                pace,
+                ..Default::default()
+            });
+            let id = r.join("a", None, PROTOCOL, false).unwrap();
+            r.screens = screens;
+            r.drain();
+            let mut n = 0;
+            for _ in 0..(2.0 * pace.tick) as u32 {
+                r.tick(1.0 / pace.tick);
+                let all = r.drain();
+                let snap = |(to, m): &&(Target, ServerMsg)| {
+                    *to == Target::One(id) && matches!(m, ServerMsg::Snap { .. })
+                };
+                n += all.iter().filter(snap).count();
+            }
+            assert_eq!(r.specs().tick_rate, pace.tick);
+            (n, r.specs().snap_rate)
+        };
+        for (level, screens, want) in [
+            ("low", 144.0, 10.0),
+            ("high", 144.0, 20.0),
+            ("xhigh", 144.0, 60.0),
+            ("max", 0.0, 60.0),
+            ("max", 144.0, 144.0),
+            ("max", 5000.0, 1000.0),
+        ] {
+            let (n, rate) = count(level, screens);
+            assert_eq!(rate, want, "{level} {screens}");
+            assert!(
+                (n as f32 - 2.0 * want).abs() <= 2.0,
+                "{level} {screens}: {n}"
+            );
+        }
     }
 
     /// However many help: the very same match, word by word.

@@ -2,6 +2,7 @@
 // `:set sens?`, `:set sens&`, `:set all&`, `:set sens+=10`, `:set nosmooth`.
 // Pure module (storage is passed in) so it can be tested with node --test.
 
+import { LEVELS } from './quality.js';
 import { eqError } from './eq.js';
 import { SPEAKER_MODES } from './surround.js';
 import { DEFAULT_THEME, THEME_NAMES, findTheme } from './themes.js';
@@ -67,6 +68,7 @@ export const OPTIONS = {
   reverb: { own: true, type: 'number', def: 100, min: 0, max: 200, desc: '響き (残響) の大きさ (%)。0 で響きなし。spatial のときだけ' },
   eq: { own: true, type: 'string', def: 'off', maxlen: 600, validate: eqError, desc: 'イコライザー: プリセット名 (bass / steps など) か ls100:+6,pk3k:+3:1.4 のようなフィルターの並び (:eq で一覧とグラフ)' },
   showcmd: { type: 'bool', def: true, alias: ['sc'], desc: '入力途中のキーを表示' },
+  quality: { own: true, type: 'enum', values: LEVELS, def: 'high', alias: ['qual'], desc: '細かさ: low / medium (軽い) / high (ふつう) / xhigh / max (画面の解像度のまま、省くものなし)。細かいほどきれいで、そのぶん重い。見える距離や当たりやすさは同じ。練習の計算の細かさは次の練習から' },
   showfps: { type: 'bool', def: false, desc: 'FPS を表示' },
   compass: { type: 'bool', def: true, desc: '索敵コンパス (銃声・足音・発見した敵の方向)' },
   markers: { type: 'bool', def: true, desc: '見えている敵の頭上に ▼ を表示' },

@@ -2,6 +2,7 @@
 // gun in your hands.
 
 import * as THREE from '../vendor/three.module.min.js';
+import { quality } from './quality.js';
 import { PERSPECTIVE_MAX, isFisheye, lensStrength, lensScale, maxAngle } from './lens.js';
 import { cardboardGun } from './cardboard.js';
 import { Post } from './post.js';
@@ -158,10 +159,10 @@ const PICKUP_STYLE = {
 /// are a plain box.
 const WORLD_GUN = { hands: 0.6, ground: 0.85, item: 1.9 };
 
-/// So many guns in a picture are all drawn as they are, however far off. Of
-/// more than that those who look as small as from `small` m (with a field of
+/// Where there are more guns in a picture than are all drawn as they are
+/// (quality.js) those that look as small as from so many m (with a field of
 /// view of 90 degrees: through a scope they are nearer) are drawn coarsely.
-const FINE = { guns: 150, small: 60 };
+const SMALL = 60;
 
 /// Marks what several objects use, so that none of them takes it along
 /// (see free). Returns it.
@@ -789,7 +790,7 @@ export class Renderer {
     const el = r.domElement;
     const w = this.fixed ? this.fixed.w : Math.max(1, el.clientWidth);
     const h = this.fixed ? this.fixed.h : Math.max(1, el.clientHeight);
-    const ratio = this.fixed ? 1 : Math.min(2, window.devicePixelRatio || 1);
+    const ratio = this.fixed ? 1 : Math.min(quality(this.s).ratio, window.devicePixelRatio || 1);
     const size = `${w} ${h} ${ratio}`;
     if (size === this.size) return;
     this.size = size;
@@ -1415,8 +1416,9 @@ export class Renderer {
       if (view.frustum.intersectsSphere(view.ball)) guns.push({ kind: gun.kind, ...gun.at, on: gun.matrix });
     }
     const wide = 1 / camera.projectionMatrix.elements[5];
+    const most = quality(this.s).guns;
     for (const g of guns) {
-      const fine = guns.length <= FINE.guns || Math.hypot(g.x - eye.x, g.y - eye.y, g.z - eye.z) * wide < FINE.small;
+      const fine = guns.length <= most || Math.hypot(g.x - eye.x, g.y - eye.y, g.z - eye.z) * wide < SMALL;
       const kind = fine ? g.kind : `${g.kind}~`;
       if (g.on) crowd.lay(kind, g.on);
       else crowd.put(kind, g.x, g.y, g.z, g.c, g.s, WORLD_GUN.hands, 1, 1);

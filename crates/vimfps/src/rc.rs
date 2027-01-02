@@ -39,6 +39,9 @@ const VALUE_KEYS: &[&str] = &[
     "ai-skill",
     "ai-range",
     "ai-see",
+    "quality",
+    "tick",
+    "send",
     "set",
 ];
 /// `host` keys that are switches (`tunnel`, or `tunnel=on` / `tunnel=off`;

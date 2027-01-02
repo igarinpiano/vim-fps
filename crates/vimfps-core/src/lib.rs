@@ -8,6 +8,7 @@ pub mod map;
 pub mod math;
 pub mod nav;
 pub mod protocol;
+pub mod quality;
 pub mod replay;
 pub mod rng;
 pub mod sim;

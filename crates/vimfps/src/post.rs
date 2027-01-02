@@ -4,8 +4,10 @@ use crate::wire::{Out, Stream, json};
 use axum::extract::ws::Utf8Bytes;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use vimfps_core::protocol::{AdminOut, AdminState, MeState};
+use vimfps_core::sim::SNAP_RATE;
 use vimfps_core::{ClientId, Room, ServerMsg, Target};
 
 /// How somebody in the match is told what happens.
@@ -115,7 +117,12 @@ pub struct Post {
     watch: Stream,
     admin: Stream,
     lost: Lost,
+    /// When AI players got their last snapshot.
+    near: Option<Instant>,
 }
+
+/// (A little under a twentieth of a second.)
+const NEAR_EVERY: Duration = Duration::from_millis(45);
 
 /// To an admin. (A full queue only loses the message: not in a stream, where
 /// what comes after it could not be read.)
@@ -192,6 +199,19 @@ impl Post {
             self.admin.restart();
         }
         let listens = admins.values().any(|a| a.on);
+        // (The eyes of AI players are as quick as ever, however fine the match
+        // is: what they see 20 times a second is work enough for hundreds.)
+        let is_snap = |(to, m): &(Target, ServerMsg)| {
+            matches!((to, m), (Target::One(_), ServerMsg::Snap { .. }))
+        };
+        let near = room.send_rate() <= SNAP_RATE || {
+            let now = Instant::now();
+            let due = self.near.is_none_or(|t| now - t >= NEAR_EVERY);
+            if due && said.iter().any(is_snap) {
+                self.near = Some(now);
+            }
+            due
+        };
         // (Of the snapshots for all those who play, or watch, one is enough.)
         let (mut seen_play, mut seen_watch) = (false, false);
         for (to, msg) in said {
@@ -227,6 +247,12 @@ impl Post {
                     let Some(line) = clients.get_mut(&id) else {
                         continue;
                     };
+                    if !near
+                        && matches!(line, Line::Near(_))
+                        && matches!(*m, ServerMsg::Snap { .. })
+                    {
+                        continue;
+                    }
                     let Line::Short(s) = line else {
                         if !line.send(&mut letter) {
                             self.lost.clients.push(id);

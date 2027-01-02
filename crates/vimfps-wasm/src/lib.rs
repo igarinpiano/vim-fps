@@ -7,6 +7,7 @@
 //! for the local player, readable at `vf_out()`.
 
 use std::cell::RefCell;
+use vimfps_core::quality::{self, Pace};
 use vimfps_core::{ClientId, ClientMsg, Config, Room, ServerMsg, Target};
 
 struct State {
@@ -122,6 +123,21 @@ pub extern "C" fn vf_bench(seed: u32) {
             inbuf: Vec::new(),
             outbuf: Vec::new(),
         })
+    });
+}
+
+/// How finely the match is worked out and told: so many ticks and snapshots a
+/// second (what the page then does, with `vf_tick`).
+#[unsafe(no_mangle)]
+pub extern "C" fn vf_pace(tick: f32, send: f32) {
+    STATE.with(|s| {
+        if let Some(st) = s.borrow_mut().as_mut() {
+            st.room.cfg.pace = Pace {
+                tick: tick.clamp(30.0, quality::MOST),
+                send: Some(send.clamp(5.0, quality::MOST)),
+                ..st.room.cfg.pace
+            };
+        }
     });
 }
 

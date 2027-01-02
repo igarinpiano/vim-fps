@@ -25,6 +25,7 @@
 {"name":"reverb","type":"own"},
 {"name":"eq","type":"own"},
 {"name":"showcmd","alias":["sc"],"type":"bool"},
+{"name":"quality","alias":["qual"],"type":"own"},
 {"name":"showfps","type":"bool"},
 {"name":"compass","type":"bool"},
 {"name":"markers","type":"bool"},

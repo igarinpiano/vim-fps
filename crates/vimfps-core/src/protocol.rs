@@ -40,6 +40,9 @@ pub enum ClientMsg {
         /// wire.rs); 0: none, as with clients that predate it.
         #[serde(default)]
         wire: u32,
+        /// How often their screen shows a picture (Hz; 0: not known).
+        #[serde(default)]
+        hz: f32,
     },
     /// `:watch`: stop playing and watch.
     Watch,

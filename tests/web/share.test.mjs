@@ -21,7 +21,7 @@ test('web/options.json (what the host knows of the options) is up to date', () =
   // (What stays each player's own: spelled out, so that no new option gets
   // to be either without a thought.)
   const own = JSON.parse(file).options.filter((o) => o.type === 'own').map((o) => o.name);
-  assert.deepEqual(own, ['name', 'forward', 'invert', 'timeoutlen', 'volume', 'speakers', 'spatial', 'reverb', 'eq', 'touch', 'autojoin', 'bob', 'uianim']);
+  assert.deepEqual(own, ['name', 'forward', 'invert', 'timeoutlen', 'volume', 'speakers', 'spatial', 'reverb', 'eq', 'quality', 'touch', 'autojoin', 'bob', 'uianim']);
 });
 
 test('docs/config.md says of each option whose it is', () => {
