@@ -1356,8 +1356,10 @@ struct Game {
 
 impl Game {
     fn start(game: impl Future<Output = ()> + Send + 'static) -> std::io::Result<Game> {
+        // (With io, which it has no use for: macOS wakes who only waits for a
+        // time some 30 ms late, but not who waits for connections, too.)
         let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
+            .enable_all()
             .build()?;
         let (end, ended) = oneshot::channel();
         let thread = std::thread::Builder::new()
@@ -1387,6 +1389,14 @@ impl Drop for Game {
     }
 }
 
+/// The ticks of the match. One that is late does not put off the next ones
+/// (the clock of Windows alone would make 42 a second of them).
+fn pace() -> tokio::time::Interval {
+    let mut each = tokio::time::interval(Duration::from_secs_f32(1.0 / TICK_RATE));
+    each.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    each
+}
+
 pub async fn game_loop(
     cfg: Config,
     mut events: mpsc::Receiver<Event>,
@@ -1401,8 +1411,7 @@ pub async fn game_loop(
     let mut post = Post::default();
     let mut next_admin = 1u32;
     let mut pings: HashMap<ClientId, f32> = HashMap::new();
-    let mut interval = tokio::time::interval(Duration::from_secs_f32(1.0 / TICK_RATE));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut interval = pace();
     let mut last = Instant::now();
     let mut ticks = 0u64;
     loop {
@@ -1581,6 +1590,26 @@ mod tests {
         goes.recv().unwrap();
         drop(game);
         assert_eq!(rx.try_recv().unwrap().as_deref(), Some("match"));
+    }
+
+    /// On every system: macOS had 20 ticks a second of them once.
+    #[test]
+    fn the_match_keeps_its_pace() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _game = Game::start(async move {
+            let mut each = pace();
+            each.tick().await;
+            let from = Instant::now();
+            for _ in 0..90 {
+                each.tick().await;
+            }
+            let _ = tx.send(from.elapsed());
+        })
+        .unwrap();
+        let took = rx.recv().unwrap();
+        // 1.5 s, and some more on a busy machine.
+        let fine = Duration::from_millis(1400)..Duration::from_millis(2300);
+        assert!(fine.contains(&took), "{took:?}");
     }
 
     #[test]
