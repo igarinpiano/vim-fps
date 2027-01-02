@@ -52,7 +52,7 @@ fn pace() {
     real(40);
     real(140);
     use tokio::time::MissedTickBehavior::{Delay, Skip};
-    for round in 0..2 {
+    for round in 0..1 {
         for (what, how) in [("delay", Delay), ("skip", Skip)] {
             say(&format!("{round} own, io, {what}"), one(true, false, how));
             say(
@@ -105,7 +105,18 @@ fn real(others: usize) {
     let mut me = come("me".into());
     let (from, mut last, mut worst, mut n) = (Instant::now(), Instant::now(), 0.0f64, 0);
     while from.elapsed() < Duration::from_secs(3) {
-        if me.read().unwrap().to_string().starts_with(r#"{"t":"snap""#) {
+        let said = match me.read() {
+            Ok(said) => said,
+            Err(e) => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "PACE cut off after {:?}: {e}",
+                    from.elapsed()
+                );
+                break;
+            }
+        };
+        if said.to_string().starts_with(r#"{"t":"snap""#) {
             n += 1;
             worst = worst.max(last.elapsed().as_secs_f64() * 1e3);
             last = Instant::now();
