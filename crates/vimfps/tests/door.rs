@@ -201,6 +201,12 @@ fn guesses_are_few() {
 /// are in nobody's way.
 #[test]
 fn a_crowd_gets_in_and_silence_shuts_nobody_out() {
+    for _ in 0..5 {
+        a_crowd();
+    }
+}
+
+fn a_crowd() {
     let host = Host::start(&["--max-players", "1000"]);
     // All of them are there before the first says who it is.
     let mut school: Vec<_> = (0..150).map(|_| host.connect()).collect();

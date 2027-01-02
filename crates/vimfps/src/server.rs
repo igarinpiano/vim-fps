@@ -1356,8 +1356,10 @@ struct Game {
 
 impl Game {
     fn start(game: impl Future<Output = ()> + Send + 'static) -> std::io::Result<Game> {
+        // (With io, which it has no use for: macOS wakes who only waits for a
+        // time some 30 ms late, but not who waits for connections, too.)
         let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
+            .enable_all()
             .build()?;
         let (end, ended) = oneshot::channel();
         let thread = std::thread::Builder::new()
@@ -1402,7 +1404,8 @@ pub async fn game_loop(
     let mut next_admin = 1u32;
     let mut pings: HashMap<ClientId, f32> = HashMap::new();
     let mut interval = tokio::time::interval(Duration::from_secs_f32(1.0 / TICK_RATE));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // (One that is late does not make the next ones late.)
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last = Instant::now();
     let mut ticks = 0u64;
     loop {

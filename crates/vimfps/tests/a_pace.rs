@@ -4,9 +4,9 @@ use std::time::{Duration, Instant};
 
 const EACH: Duration = Duration::from_micros(16_667);
 
-async fn ticks() -> (f64, f64) {
+async fn ticks(how: tokio::time::MissedTickBehavior) -> (f64, f64) {
     let mut i = tokio::time::interval(EACH);
-    i.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    i.set_missed_tick_behavior(how);
     i.tick().await;
     let (from, mut last, mut worst) = (Instant::now(), Instant::now(), 0.0f64);
     for _ in 0..90 {
@@ -29,7 +29,7 @@ unsafe extern "C" {
     fn pthread_set_qos_class_self_np(class: u32, rel: i32) -> i32;
 }
 
-fn one(io: bool, qos: bool) -> (f64, f64) {
+fn one(io: bool, qos: bool, how: tokio::time::MissedTickBehavior) -> (f64, f64) {
     std::thread::spawn(move || {
         #[cfg(target_os = "macos")]
         if qos {
@@ -40,7 +40,7 @@ fn one(io: bool, qos: bool) -> (f64, f64) {
         let rt = if io { b.enable_all() } else { b.enable_time() }
             .build()
             .unwrap();
-        rt.block_on(ticks())
+        rt.block_on(ticks(how))
     })
     .join()
     .unwrap()
@@ -50,25 +50,23 @@ fn one(io: bool, qos: bool) -> (f64, f64) {
 fn pace() {
     real(0);
     real(40);
-    for round in 0..1 {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        say(
-            &format!("{round} many threads"),
-            rt.block_on(async { tokio::spawn(ticks()).await.unwrap() }),
-        );
-        say(&format!("{round} own, no io"), one(false, false));
-        say(&format!("{round} own, io"), one(true, false));
-        say(&format!("{round} own, no io, qos"), one(false, true));
-        say(&format!("{round} own, io, qos"), one(true, true));
-        let (from, mut next) = (Instant::now(), Instant::now());
-        for _ in 0..90 {
-            next += EACH;
-            std::thread::sleep(next.saturating_duration_since(Instant::now()));
+    real(140);
+    use tokio::time::MissedTickBehavior::{Delay, Skip};
+    for round in 0..2 {
+        for (what, how) in [("delay", Delay), ("skip", Skip)] {
+            say(&format!("{round} own, io, {what}"), one(true, false, how));
+            say(
+                &format!("{round} own, io, qos, {what}"),
+                one(true, true, how),
+            );
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            let t = rt.block_on(async move { tokio::spawn(ticks(how)).await.unwrap() });
+            say(&format!("{round} one worker, {what}"), t);
         }
-        say(
-            &format!("{round} plain sleep, fixed times"),
-            (from.elapsed().as_secs_f64() * 1e3 / 90.0, 0.0),
-        );
     }
 }
 
